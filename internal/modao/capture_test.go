@@ -1,0 +1,403 @@
+package modao
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fakeCaptureBackend struct {
+	scans     []Target
+	screens   []Target
+	pages     []string
+	timeouts  []time.Duration
+	screenErr error
+	scanErr   error
+	epoch     string
+	inferred  [2]int
+}
+
+func (fake *fakeCaptureBackend) CaptureD2C(_ context.Context, target Target, timeout time.Duration) (D2CCapture, error) {
+	fake.scans = append(fake.scans, target)
+	fake.timeouts = append(fake.timeouts, timeout)
+	if fake.scanErr != nil {
+		return D2CCapture{}, fake.scanErr
+	}
+	epoch := fake.epoch
+	if epoch == "" {
+		epoch = fmt.Sprintf("epoch-%d", len(fake.scans))
+	}
+	jsx, css := []byte("<div>"+epoch+"</div>"), []byte(".frame { color: red; }")
+	return D2CCapture{
+		InferredWidth: fake.inferred[0], InferredHeight: fake.inferred[1],
+		Package: D2CPackage{
+			JSX: string(jsx), CSS: string(css), Source: "dsl2code-response",
+			CombinedHash: SHA256Bytes(jsx, css),
+			Binding:      Binding{TargetID: "editor", RequestID: "request-" + epoch, BoardID: target.ID, CaptureEpoch: epoch},
+		},
+	}, nil
+}
+
+func (fake *fakeCaptureBackend) CaptureScreenshot(_ context.Context, target Target, out string) (string, error) {
+	fake.screens = append(fake.screens, target)
+	if fake.screenErr != nil {
+		return "", fake.screenErr
+	}
+	width, height, err := ParseSize(target.Size)
+	if err != nil {
+		return "", err
+	}
+	raw := strings.TrimSuffix(out, ".png") + "-raw.png"
+	for _, file := range []string{out, raw} {
+		if err := writeFixturePNG(file, width, height, uint8(len(fake.scans))); err != nil {
+			return "", err
+		}
+	}
+	return raw, nil
+}
+
+func (fake *fakeCaptureBackend) Close() {}
+
+func (fake *fakeCaptureBackend) SelectPage(_ context.Context, page string) error {
+	fake.pages = append(fake.pages, page)
+	return nil
+}
+
+func writeFixturePNG(filePath string, width, height int, shade uint8) error {
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
+		return err
+	}
+	file, err := os.Create(filePath)
+	if err != nil {
+		return err
+	}
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.Set(x, y, color.RGBA{R: shade, A: 255})
+		}
+	}
+	encodeErr := png.Encode(file, img)
+	closeErr := file.Close()
+	if encodeErr != nil {
+		return encodeErr
+	}
+	return closeErr
+}
+
+func captureFixtureManifest() Manifest {
+	return Manifest{
+		Viewport: "20x20", ShareURL: "https://modao.cc/design/share/document-a",
+		Targets: []Target{{Name: "A", ID: "1:2", Size: "2x1"}, {Name: "B", ID: "1:3", Size: "2x1"}},
+	}
+}
+
+func TestResolvePackRequestMergesOptionsAndDocument(t *testing.T) {
+	config := DefaultConfig()
+	config.Capture.Workers = 3
+	manifest := captureFixtureManifest()
+	manifest.Page = "页面 A"
+	manifest.ExpandID = "4:5"
+	manifest.Targets[1].Page = "页面 B"
+	manifest.Targets[1].ExpandID = "6:7"
+	manifest.Options = CaptureOptions{Resume: true, Serial: true, Workers: 2, TimeoutSeconds: 12, SkipScreens: true}
+	original := cloneCaptureManifest(manifest)
+	effective, mergedConfig, options, err := ResolvePackRequest(config, manifest, PackOptions{TimeoutSeconds: 22, Viewport: "40x30"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !options.Resume || !options.Serial || !options.SkipScreens || options.Workers != 1 ||
+		options.TimeoutSeconds != 22 || mergedConfig.Capture.TimeoutSeconds != 22 || effective.Viewport != "40x30" {
+		t.Fatalf("错误的选项合并：%+v, %+v", options, mergedConfig.Capture)
+	}
+	if mergedConfig.Browser.ShareURL != manifest.ShareURL || effective.Targets[0].Page != manifest.Page ||
+		effective.Targets[0].ExpandID != manifest.ExpandID ||
+		!reflect.DeepEqual(effective.Targets[1], manifest.Targets[1]) {
+		t.Fatalf("文档定位字段未继承：%+v", effective)
+	}
+	if !reflect.DeepEqual(manifest, original) {
+		t.Fatal("合并不应修改调用方的 manifest")
+	}
+	_, againConfig, againOptions, err := ResolvePackRequest(mergedConfig, effective, options)
+	if err != nil || againConfig.Capture != mergedConfig.Capture || againOptions.Workers != options.Workers {
+		t.Fatalf("重复解析与 runtime 不一致：%v", err)
+	}
+	manifest.Options = CaptureOptions{}
+	_, _, defaults, err := ResolvePackRequest(config, manifest, PackOptions{})
+	if err != nil || defaults.Workers != 3 || defaults.TimeoutSeconds != config.Capture.TimeoutSeconds {
+		t.Fatalf("没有使用 config 默认值：%+v，%v", defaults, err)
+	}
+}
+
+func TestResolvePackRequestInheritsExpandPathWithoutAliasing(t *testing.T) {
+	manifest := captureFixtureManifest()
+	manifest.ExpandPath = []string{"1933:49430", "1943:25"}
+	manifest.Targets[1].ExpandPath = []string{"7:8"}
+	original := cloneCaptureManifest(manifest)
+
+	effective, _, _, err := ResolvePackRequest(DefaultConfig(), manifest, PackOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(effective.Targets[0].ExpandPath, manifest.ExpandPath) {
+		t.Fatalf("target without path did not inherit: %v", effective.Targets[0].ExpandPath)
+	}
+	if !reflect.DeepEqual(effective.Targets[1].ExpandPath, []string{"7:8"}) {
+		t.Fatalf("target-owned path was overwritten: %v", effective.Targets[1].ExpandPath)
+	}
+
+	effective.ExpandPath[0] = "mutated-top"
+	effective.Targets[0].ExpandPath[0] = "mutated-inherited"
+	effective.Targets[1].ExpandPath[0] = "mutated-own"
+	if !reflect.DeepEqual(manifest.ExpandPath, []string{"1933:49430", "1943:25"}) ||
+		len(manifest.Targets[0].ExpandPath) != 0 ||
+		!reflect.DeepEqual(manifest.Targets[1].ExpandPath, []string{"7:8"}) {
+		t.Fatal("resolved paths mutated the caller manifest")
+	}
+	if !reflect.DeepEqual(manifest, original) {
+		t.Fatal("expand path clone shares backing storage with the caller")
+	}
+}
+
+func TestCapturePairResumeRecapturesBothHalves(t *testing.T) {
+	for _, damage := range []string{"png-missing", "png-replaced", "raw-png-missing", "css-missing", "epoch-changed", "pair-missing", "document-changed"} {
+		t.Run(damage, func(t *testing.T) {
+			packDir := filepath.Join(t.TempDir(), "pack")
+			manifest := captureFixtureManifest()
+			config := DefaultConfig()
+			first := &fakeCaptureBackend{epoch: "original"}
+			if summary, err := CapturePack(context.Background(), config, manifest, PackOptions{PackDir: packDir, backend: first}); err != nil || summary.Status != "ok" {
+				t.Fatalf("初次采集失败：%+v，%v", summary, err)
+			}
+			target := manifest.Targets[1]
+			d2cDir := filepath.Join(packDir, "d2c", target.DirName())
+			pngPath := filepath.Join(packDir, "design", target.PNGName())
+			var err error
+			switch damage {
+			case "png-missing":
+				err = os.Remove(pngPath)
+			case "png-replaced":
+				err = writeFixturePNG(pngPath, 2, 1, 99)
+			case "raw-png-missing":
+				err = os.Remove(strings.TrimSuffix(pngPath, ".png") + "-raw.png")
+			case "css-missing":
+				err = os.Remove(filepath.Join(d2cDir, "raw.css"))
+			case "pair-missing":
+				err = os.Remove(capturePairPath(d2cDir))
+			case "epoch-changed":
+				metaPath := filepath.Join(d2cDir, "meta.json")
+				var raw []byte
+				raw, err = os.ReadFile(metaPath)
+				var meta CaptureMeta
+				if err == nil {
+					err = json.Unmarshal(raw, &meta)
+				}
+				if err == nil {
+					meta.CaptureEpoch = "replacement"
+					raw, err = json.Marshal(meta)
+				}
+				if err == nil {
+					err = os.WriteFile(metaPath, raw, 0o644)
+				}
+			case "document-changed":
+				manifest.ShareURL = "https://modao.cc/design/share/document-b"
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			second := &fakeCaptureBackend{epoch: "fresh"}
+			summary, err := CapturePack(context.Background(), config, manifest, PackOptions{PackDir: packDir, Resume: true, backend: second})
+			if err != nil || summary.Status != "ok" {
+				t.Fatalf("续采失败：%+v，%v", summary, err)
+			}
+			want := []Target{target}
+			if damage == "document-changed" {
+				want = manifest.Targets
+			}
+			if !reflect.DeepEqual(second.scans, want) || !reflect.DeepEqual(second.screens, want) {
+				t.Fatalf("必须重采同一组证据对，scan=%+v screen=%+v want=%+v", second.scans, second.screens, want)
+			}
+			if !verifyCapturePair(packDir, d2cDir, target, manifest.ShareURL) {
+				t.Fatal("重采后证据对不完整")
+			}
+			var scan []PackResult
+			raw, err := os.ReadFile(filepath.Join(packDir, "d2c", "scan-result.json"))
+			if err != nil || json.Unmarshal(raw, &scan) != nil || len(scan) != 2 || (damage != "document-changed" && !scan[0].Skipped) {
+				t.Fatalf("续采结果没有保留完整两项结果：%s，%v", raw, err)
+			}
+		})
+	}
+}
+
+func TestCapturePackRejectsAllCachedAndEmpty(t *testing.T) {
+	config := DefaultConfig()
+	manifest := captureFixtureManifest()
+	packDir := filepath.Join(t.TempDir(), "pack")
+	if _, err := CapturePack(context.Background(), config, manifest, PackOptions{PackDir: packDir, backend: &fakeCaptureBackend{}}); err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeCaptureBackend{}
+	summary, err := CapturePack(context.Background(), config, manifest, PackOptions{PackDir: packDir, Resume: true, backend: backend})
+	if err == nil || summary.Status != "failed" || !strings.Contains(err.Error(), "没有执行新的") || len(backend.scans)+len(backend.screens) != 0 {
+		t.Fatalf("不能把全缓存当作新采集成功：%+v，%v", summary, err)
+	}
+	manifest.Targets = nil
+	if _, err := CapturePack(context.Background(), config, manifest, PackOptions{backend: backend}); err == nil {
+		t.Fatal("空包不应成功")
+	}
+}
+
+func TestCapturePackSavesD2CButRejectsUnresolvedAutoScreenshot(t *testing.T) {
+	manifest := captureFixtureManifest()
+	manifest.Targets = manifest.Targets[:1]
+	manifest.Targets[0].Size = AutoSize
+	packDir := filepath.Join(t.TempDir(), "pack")
+	backend := &fakeCaptureBackend{}
+	summary, err := CapturePack(context.Background(), DefaultConfig(), manifest, PackOptions{PackDir: packDir, backend: backend})
+	if err == nil || !strings.Contains(err.Error(), "未提供完整画板尺寸") {
+		t.Fatalf("尺寸未解析时应在截图前失败：%+v，%v", summary, err)
+	}
+	if len(backend.scans) != 1 || len(backend.screens) != 0 {
+		t.Fatalf("应保存 D2C 且不执行截图：scan=%d screen=%d", len(backend.scans), len(backend.screens))
+	}
+	d2cDir := filepath.Join(packDir, "d2c", manifest.Targets[0].DirName())
+	for _, name := range []string{"raw.txt", "raw.css", "meta.json"} {
+		if info, statErr := os.Stat(filepath.Join(d2cDir, name)); statErr != nil || info.Size() == 0 {
+			t.Fatalf("D2C 证据 %s 未保存：%v", name, statErr)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(packDir, "design", manifest.Targets[0].PNGName())); !os.IsNotExist(statErr) {
+		t.Fatalf("不应生成无尺寸截图的证据：%v", statErr)
+	}
+}
+
+func TestCapturePackResolvesAutoAndResumesFromOriginalManifest(t *testing.T) {
+	manifest := captureFixtureManifest()
+	manifest.Targets[0].Size = AutoSize
+	packDir := filepath.Join(t.TempDir(), "pack")
+	first := &fakeCaptureBackend{inferred: [2]int{2, 1}}
+	summary, err := CapturePack(context.Background(), DefaultConfig(), manifest, PackOptions{PackDir: packDir, backend: first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Targets[0].Size != "2x1" {
+		t.Fatalf("auto 未解析到证据尺寸：%+v", summary.Targets[0])
+	}
+	if !verifyCapturePair(packDir, filepath.Join(packDir, "d2c", manifest.Targets[0].DirName()), manifest.Targets[0], manifest.ShareURL) {
+		t.Fatal("原始 auto manifest 应接受已解析的完整证据对")
+	}
+	secondPNG := filepath.Join(packDir, "design", manifest.Targets[1].PNGName())
+	if err := os.Remove(secondPNG); err != nil {
+		t.Fatal(err)
+	}
+	second := &fakeCaptureBackend{inferred: [2]int{2, 1}}
+	resumed, err := CapturePack(context.Background(), DefaultConfig(), manifest, PackOptions{PackDir: packDir, Resume: true, backend: second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.scans) != 1 || second.scans[0].ID != manifest.Targets[1].ID ||
+		len(second.screens) != 1 || second.screens[0].ID != manifest.Targets[1].ID {
+		t.Fatalf("续采应只重采损坏的目标：scan=%+v screen=%+v", second.scans, second.screens)
+	}
+	if resumed.Targets[0].Size != "2x1" {
+		t.Fatalf("续采应保留已解析的目标尺寸：%+v", resumed.Targets[0])
+	}
+}
+
+func TestFailedScreenshotCannotBindNewD2CToOldPNG(t *testing.T) {
+	config := DefaultConfig()
+	manifest := captureFixtureManifest()
+	packDir := filepath.Join(t.TempDir(), "pack")
+	if _, err := CapturePack(context.Background(), config, manifest, PackOptions{PackDir: packDir, backend: &fakeCaptureBackend{epoch: "old"}}); err != nil {
+		t.Fatal(err)
+	}
+	target := manifest.Targets[0]
+	d2cDir := filepath.Join(packDir, "d2c", target.DirName())
+	if err := os.Remove(filepath.Join(d2cDir, "raw.css")); err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeCaptureBackend{epoch: "new", screenErr: errors.New("模拟截图失败")}
+	if _, err := CapturePack(context.Background(), config, manifest, PackOptions{PackDir: packDir, Resume: true, backend: backend}); err == nil {
+		t.Fatal("截图失败不应成功")
+	}
+	if verifyCapturePair(packDir, d2cDir, target, manifest.ShareURL) {
+		t.Fatal("新 D2C 与旧 PNG 被错误认可")
+	}
+	if _, err := os.Stat(capturePairPath(d2cDir)); !os.IsNotExist(err) {
+		t.Fatalf("不应残留有效 pair.json：%v", err)
+	}
+}
+
+func TestCapturePackRejectsWrongDocumentAutomation(t *testing.T) {
+	config := DefaultConfig()
+	automation := &Automation{Config: config}
+	_, err := CapturePack(context.Background(), config, captureFixtureManifest(), PackOptions{Automation: automation})
+	if err == nil || !strings.Contains(err.Error(), "错误文档") {
+		t.Fatalf("复用浏览器时必须验证文档：%v", err)
+	}
+}
+
+func TestCapturePackSelectsPageBeforeEachStageAndUsesTimeout(t *testing.T) {
+	manifest := captureFixtureManifest()
+	manifest.Targets[0].Page = "页面 A"
+	manifest.Targets[1].Page = "页面 B"
+	manifest.Options.TimeoutSeconds = 17
+	backend := &fakeCaptureBackend{}
+	_, err := CapturePack(context.Background(), DefaultConfig(), manifest, PackOptions{PackDir: filepath.Join(t.TempDir(), "pack"), backend: backend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(backend.pages, []string{"页面 A", "页面 B", "页面 A", "页面 B"}) ||
+		!reflect.DeepEqual(backend.timeouts, []time.Duration{17 * time.Second, 17 * time.Second}) {
+		t.Fatalf("页面/超时未真正应用：%+v，%+v", backend.pages, backend.timeouts)
+	}
+}
+
+func TestCaptureDirectoryRejectsWrongBoardAndHashBeforeWriting(t *testing.T) {
+	target := captureFixtureManifest().Targets[0]
+	backend := &fakeCaptureBackend{}
+	capture, err := backend.CaptureD2C(context.Background(), target, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*D2CCapture){
+		func(capture *D2CCapture) { capture.Package.Binding.BoardID = "9:9" },
+		func(capture *D2CCapture) { capture.Package.CombinedHash = "wrong" },
+		func(capture *D2CCapture) { capture.Package.Binding.CaptureEpoch = "" },
+	} {
+		candidate := capture
+		mutate(&candidate)
+		dir := filepath.Join(t.TempDir(), "capture")
+		if err := SaveCaptureDirectory(dir, target, candidate); err == nil {
+			t.Fatal("错误绑定/哈希被接受")
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatal("错误证据不应被写入")
+		}
+	}
+}
+
+func TestManifestDocumentFieldsFailClosed(t *testing.T) {
+	for _, change := range []func(*Manifest){
+		func(manifest *Manifest) { manifest.ExpandID = "wrong" },
+		func(manifest *Manifest) { manifest.ShareURL = "http://modao.cc/insecure" },
+		func(manifest *Manifest) { manifest.ShareURL = "https://example.com/wrong-document" },
+		func(manifest *Manifest) { manifest.Targets[0].Size = "0x0" },
+	} {
+		manifest := captureFixtureManifest()
+		change(&manifest)
+		if _, _, _, err := ResolvePackRequest(DefaultConfig(), manifest, PackOptions{}); err == nil {
+			t.Fatalf("非法文档/尺寸字段未被拒绝：%+v", manifest)
+		}
+	}
+}

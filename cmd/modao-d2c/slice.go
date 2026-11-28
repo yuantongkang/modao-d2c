@@ -1,0 +1,377 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/yuantongkang/modao-d2c/internal/cli"
+	"github.com/yuantongkang/modao-d2c/internal/modao"
+	"github.com/yuantongkang/modao-d2c/internal/securefs"
+)
+
+func runSlice(ctx context.Context, app *cli.App, args []string) error {
+	set := cli.NewFlagSet("modao-d2c slice", app.Stderr)
+	configPath := set.String("config", "", "可选 YAML 配置路径；日常直接用 --url")
+	shareURL := set.String("url", "", "墨刀分享链接；直接覆盖，无需配置文件或 manifest")
+	manifestPath := set.String("manifest", "", "可选采稿 manifest；纯 CLI 可直接传 --url/--page/--expand-path")
+	boardID := set.String("board-id", "", "画板 node id")
+	name := set.String("board", "", "画板名；省略时使用 --board-id")
+	size := set.String("size", "1440x900", "画板尺寸；子图层导出可省略，整板导出提供真实尺寸")
+	page := set.String("page", "", "页面名称；manifest 命中时可省略")
+	expandID := set.String("expand-id", "", "单个需展开的父图层 node id")
+	var expandPath expandPathFlag
+	set.Var(&expandPath, "expand-path", "按顺序展开的父图层 node id；可重复")
+	layerID := set.String("layer-id", "", "目标图层 node id；省略时导出整板")
+	layerSize := set.String("layer-size", "", "子图层已量测逻辑尺寸，例如 120x20；整板使用 --size")
+	diagnostics := set.String("diagnostics", "", "切图面板和点击前后截图的诊断输出目录")
+	format := set.String("format", "svg", "svg|png")
+	scale := set.Float64("scale", 1, "导出倍率")
+	out := set.String("out", "", "输出文件")
+	tag := set.String("tag", "slice", "Chrome profile 标签")
+	headed := set.Bool("headed", false, "显示 Chrome")
+	timeout := set.Duration("timeout", 2*time.Minute, "单次尝试超时")
+	preset := set.String("preset", "", "切图预设：hd = PNG 3x + 可见窗口 + 3m")
+	retries := set.Int("retries", 0, "仅对未产生下载文件的瞬时失败追加重试，最多 3 次")
+	if err := set.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := cli.RejectArgs(set); err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	set.Visit(func(value *flag.Flag) { seen[value.Name] = true })
+	if err := applySlicePreset(*preset, format, scale, headed, timeout, retries, seen); err != nil {
+		return err
+	}
+	applyNativePngDefaults(*format, *scale, headed, timeout, retries, seen)
+	if *retries < 0 || *retries > 3 {
+		return cli.Exit(2, "--retries 必须在 0 到 3 之间")
+	}
+	urlItemID := extractURLNodeID(*shareURL)
+	if strings.TrimSpace(*boardID) == "" {
+		if urlItemID != "" {
+			return cli.Exit(2, "必须提供 --board-id（已识别到 --url 中的 item-id=%s；整板切图请加 --board-id %s --size WxH，子图层切图请加所属画板 --board-id <boardId>）", urlItemID, urlItemID)
+		}
+		return cli.Exit(2, "必须提供 --board-id")
+	}
+	if !seen["layer-id"] && strings.TrimSpace(*layerID) == "" && urlItemID != "" {
+		*layerID = urlItemID
+		if urlItemID != strings.TrimSpace(*boardID) {
+			fmt.Fprintf(app.Stderr, "[slice] 未显式传 --layer-id，自动采用 --url 中的目标图层 %s\n", urlItemID)
+		}
+	}
+	if math.IsNaN(*scale) || math.IsInf(*scale, 0) || *scale <= 0 {
+		return cli.Exit(2, "--scale 必须是有限正数")
+	}
+	if *format != "svg" && *format != "png" {
+		return cli.Exit(2, "--format 只能是 svg 或 png")
+	}
+	if strings.TrimSpace(*layerSize) != "" {
+		if _, _, err := modao.ParseSliceLayerSize(*layerSize); err != nil {
+			return cli.Exit(2, "--layer-size 无效：%w", err)
+		}
+	}
+	if *timeout <= 0 {
+		return cli.Exit(2, "--timeout 必须大于 0")
+	}
+	var manifest *modao.Manifest
+	if strings.TrimSpace(*manifestPath) != "" {
+		loaded, err := modao.LoadManifest(*manifestPath)
+		if err != nil {
+			return cli.Exit(2, "manifest 无效：%w", err)
+		}
+		manifest = &loaded
+	}
+	resolved, err := resolveSliceTargetWithCLI(
+		manifest, *boardID, *name, *size, *layerID, *page, *shareURL,
+		normalizeExpandPath(expandPath), *expandID, seen,
+	)
+	if err != nil {
+		return cli.Exit(2, "%w", err)
+	}
+	config, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	if err := applyShareURLOverride(&config, choose(resolved.ShareURL, os.Getenv("MODAO_SHARE_URL"))); err != nil {
+		return err
+	}
+	config.Browser.ShareURL = ensureSliceShareURLItemID(config.Browser.ShareURL, resolved.Board.ID)
+	profileTag := strings.TrimSpace(*tag)
+	if profileTag == "" {
+		profileTag = "slice"
+	}
+	diagnosticsBase := strings.TrimSpace(*diagnostics)
+	attempts := *retries + 1
+	for attempt := 1; attempt <= attempts; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, *timeout)
+		diagnosticsDir := diagnosticsForAttempt(diagnosticsBase, attempt, attempts)
+		if *preset == "hd" && !seen["diagnostics"] {
+			diagnosticsDir, err = createSliceDiagnosticsDir(config.Paths.OutRoot, resolved.Board.Name, *boardID, *out, *format, *scale)
+			if err != nil {
+				cancel()
+				return err
+			}
+		}
+		result, exportErr := executeSliceAttempt(attemptCtx, config, modao.SliceOptions{
+			Board: resolved.Board, Page: resolved.Page,
+			LayerID: resolved.LayerID, LayerSize: *layerSize, Format: *format, Scale: *scale, Out: *out,
+			DiagnosticsDir: diagnosticsDir,
+		}, *headed, profileTag)
+		cancel()
+		if exportErr == nil {
+			if diagnosticsDir != "" {
+				fmt.Fprintf(app.Stderr, "[diagnostics] %s\n", diagnosticsDir)
+			}
+			return writeEnvelope(app, "slice", result)
+		}
+		if diagnosticsDir != "" {
+			fmt.Fprintf(app.Stderr, "[diagnostics attempt %d] %s\n", attempt, diagnosticsDir)
+		}
+		if shouldRetrySlice(exportErr, attempt, attempts, ctx.Err()) {
+			fmt.Fprintf(app.Stderr, "[retry] 墨刀未产生下载文件，追加第 %d 次尝试\n", attempt+1)
+			continue
+		}
+		if diagnosticsDir != "" {
+			return fmt.Errorf("切图失败（诊断：%s）：%w", diagnosticsDir, exportErr)
+		}
+		return exportErr
+	}
+	return fmt.Errorf("切图重试结束但没有返回结果")
+}
+
+type sliceTargetResolution struct {
+	Board    modao.Target
+	LayerID  string
+	Page     string
+	ShareURL string
+}
+
+func resolveSliceTarget(manifest *modao.Manifest, boardID, boardName, size, layerID, page string, seen map[string]bool) (sliceTargetResolution, error) {
+	return resolveSliceTargetWithCLI(manifest, boardID, boardName, size, layerID, page, "", nil, "", seen)
+}
+
+func resolveSliceTargetWithCLI(
+	manifest *modao.Manifest,
+	boardID, boardName, size, layerID, page, cliShareURL string,
+	cliExpandPath []string,
+	cliExpandID string,
+	seen map[string]bool,
+) (sliceTargetResolution, error) {
+	boardID = strings.TrimSpace(boardID)
+	if boardID == "" {
+		return sliceTargetResolution{}, errors.New("board id 不能为空")
+	}
+	var target *modao.Target
+	if manifest != nil {
+		for index := range manifest.Targets {
+			if manifest.Targets[index].ID == boardID {
+				target = &manifest.Targets[index]
+				break
+			}
+		}
+		if target == nil {
+			return sliceTargetResolution{}, fmt.Errorf("manifest 中没有画板 %s", boardID)
+		}
+	}
+	name := strings.TrimSpace(boardName)
+	if !seen["board"] && target != nil {
+		name = target.Name
+	}
+	if name == "" {
+		name = boardID
+	}
+	resolvedSize := strings.TrimSpace(size)
+	if !seen["size"] && target != nil {
+		resolvedSize = target.KnownSize()
+	}
+	resolvedLayer := strings.TrimSpace(layerID)
+	if resolvedLayer == "" && !seen["layer-id"] {
+		if urlLayer := extractURLNodeID(cliShareURL); urlLayer != "" {
+			resolvedLayer = urlLayer
+		}
+	}
+	if resolvedLayer == "" {
+		resolvedLayer = boardID
+	}
+	if resolvedSize == "" && resolvedLayer == boardID {
+		return sliceTargetResolution{}, errors.New("整板切图必须提供 --size，或通过 --manifest 命中画板尺寸")
+	}
+	if resolvedSize != "" {
+		if _, _, err := modao.ParseSize(resolvedSize); err != nil {
+			return sliceTargetResolution{}, fmt.Errorf("size 无效：%w", err)
+		}
+	}
+	resolvedPage := strings.TrimSpace(page)
+	if !seen["page"] {
+		if target != nil && target.Page != "" {
+			resolvedPage = target.Page
+		} else if manifest != nil {
+			resolvedPage = manifest.Page
+		}
+	}
+	expandPath := []string(nil)
+	expandID := ""
+	shareURL := ""
+	if target != nil {
+		expandPath = append(expandPath, target.ExpandPath...)
+		expandID = target.ExpandID
+	}
+	if manifest != nil {
+		if len(expandPath) == 0 {
+			expandPath = append(expandPath, manifest.ExpandPath...)
+		}
+		if expandID == "" {
+			expandID = manifest.ExpandID
+		}
+		shareURL = manifest.ShareURL
+	}
+	if seen["expand-path"] || len(cliExpandPath) > 0 {
+		expandPath = append([]string(nil), cliExpandPath...)
+	}
+	if seen["expand-id"] || strings.TrimSpace(cliExpandID) != "" {
+		expandID = strings.TrimSpace(cliExpandID)
+	}
+	if seen["url"] || strings.TrimSpace(cliShareURL) != "" {
+		shareURL = strings.TrimSpace(cliShareURL)
+	}
+	probeManifest := modao.Manifest{
+		ExpandPath: expandPath,
+		ExpandID:   expandID,
+		Targets:    []modao.Target{{Name: name, ID: boardID, Size: choose(resolvedSize, "1440x900")}},
+	}
+	if err := probeManifest.Validate(); err != nil {
+		return sliceTargetResolution{}, err
+	}
+	return sliceTargetResolution{
+		Board: modao.Target{
+			Name: name, ID: boardID, Size: resolvedSize, Page: resolvedPage,
+			ExpandPath: probeManifest.ExpandPath, ExpandID: probeManifest.ExpandID,
+		},
+		LayerID:  resolvedLayer,
+		Page:     resolvedPage,
+		ShareURL: shareURL,
+	}, nil
+}
+
+func executeSliceAttempt(ctx context.Context, config modao.Config, options modao.SliceOptions, headed bool, tag string) (modao.SliceResult, error) {
+	automation, err := modao.Open(ctx, config, nil, modao.OpenOptions{Tag: tag, Headless: !headed})
+	if err != nil {
+		return modao.SliceResult{}, err
+	}
+	defer automation.Close()
+	return automation.ExportSlice(ctx, options)
+}
+
+// ensureSliceShareURLItemID attaches item-id=<boardID> to the slice navigation
+// URL when no item-id is present, so Modao pre-focuses the target board in the
+// WebGL viewport and renders its export thumbnail immediately.
+func ensureSliceShareURLItemID(rawURL, boardID string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	boardID = strings.TrimSpace(boardID)
+	if rawURL == "" || boardID == "" {
+		return rawURL
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	query := parsed.Query()
+	if strings.TrimSpace(query.Get("item-id")) != "" {
+		return rawURL
+	}
+	query.Set("item-id", boardID)
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func diagnosticsForAttempt(base string, attempt, attempts int) string {
+	if base == "" {
+		return ""
+	}
+	if attempts <= 1 {
+		return base
+	}
+	return filepath.Join(base, fmt.Sprintf("attempt-%02d", attempt))
+}
+
+func shouldRetrySlice(exportErr error, attempt, attempts int, parentErr error) bool {
+	return parentErr == nil && attempt < attempts && errors.Is(exportErr, modao.ErrSliceDownloadMissing)
+}
+
+func applySlicePreset(preset string, format *string, scale *float64, headed *bool, timeout *time.Duration, retries *int, seen map[string]bool) error {
+	if preset == "" {
+		return nil
+	}
+	if preset != "hd" {
+		return cli.Exit(2, "--preset 只支持 hd")
+	}
+	if !seen["format"] {
+		*format = "png"
+	}
+	if !seen["scale"] {
+		*scale = 3
+	}
+	if !seen["headed"] {
+		*headed = true
+	}
+	if !seen["timeout"] {
+		*timeout = 3 * time.Minute
+	}
+	if !seen["retries"] {
+		*retries = 1
+	}
+	return nil
+}
+
+func applyNativePngDefaults(format string, scale float64, headed *bool, timeout *time.Duration, retries *int, seen map[string]bool) {
+	if format != "png" || scale <= 1 {
+		return
+	}
+	if !seen["headed"] {
+		*headed = true
+	}
+	if !seen["retries"] {
+		*retries = 1
+	}
+	if !seen["timeout"] {
+		*timeout = 3 * time.Minute
+	}
+}
+
+func createSliceDiagnosticsDir(outRoot, boardName, boardID, out, format string, scale float64) (string, error) {
+	if err := os.MkdirAll(outRoot, 0o700); err != nil {
+		return "", fmt.Errorf("创建切图输出根目录失败：%w", err)
+	}
+	parent, err := securefs.ResolveWithin(outRoot, "slices")
+	if err != nil {
+		return "", fmt.Errorf("切图诊断目录逃逸或被符号链接替换：%w", err)
+	}
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", fmt.Errorf("创建切图诊断根目录失败：%w", err)
+	}
+	base := fmt.Sprintf("%s--%s-%s-%gx", boardName, strings.ReplaceAll(boardID, ":", "_"), format, scale)
+	if strings.TrimSpace(out) != "" {
+		base = strings.TrimSuffix(filepath.Base(out), filepath.Ext(out))
+	}
+	dir, err := os.MkdirTemp(parent, modao.SafeName(base)+"-diagnostics-")
+	if err != nil {
+		return "", fmt.Errorf("创建本次切图诊断目录失败：%w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("切图诊断目录不是安全的普通目录：%s", dir)
+	}
+	return dir, nil
+}

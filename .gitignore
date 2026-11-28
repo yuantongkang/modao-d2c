@@ -1,0 +1,8 @@
+/modao-d2c
+/modao-d2c.exe
+/capture/
+/out/
+/config.yaml
+/configs/
+*.log
+session.json
