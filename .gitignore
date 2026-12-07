@@ -6,3 +6,5 @@
 /configs/
 *.log
 session.json
+/dist/
+*.tgz
