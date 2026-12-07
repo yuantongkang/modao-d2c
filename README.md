@@ -4,11 +4,20 @@
 
 ## 安装
 
-需要 Go 1.26 或更新版本和 Google Chrome。
+需要 Google Chrome。从源码安装需要 Go 1.26 或更新版本。
 
 ```sh
 go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.1.0
 ```
+
+npm 包首次发布后，也可以在 Node.js 22 或更新版本上安装，无需安装 Go。包内附带 macOS、Linux（x64 和 arm64）及 Windows x64 的 CLI 二进制。
+
+```sh
+npm install -g @yuantongkang/modao-d2c
+modao-d2c version
+```
+
+`experimental/nativegl/` 是离屏渲染后端实验源码，与当前 CLI 的浏览器采集流程分开。npm 包不包含该实验后端、ANGLE DLL 或第三方 WASM。
 
 ## 采集
 
@@ -34,3 +43,7 @@ modao-d2c slice --url "$share_url" --board-id 1:2 --layer-id 1:3 \
 ## 验证和许可
 
 运行 `go test -race ./...` 和 `go vet ./...`。浏览器测试使用本机 Chrome 和测试页面。源码采用 [MIT 许可](LICENSE)。Go 模块依赖使用各自的许可证。PNG 解码测试的两个灰阶样本来自 Go 标准库 `image/png`，附带其[上游许可](internal/imageops/testdata/LICENSE)。
+
+## npm 发布
+
+GitHub Actions 在 PR 和 `main` 推送时构建、测试并上传 tarball，不会自动发布。在 npm 上取得 `@yuantongkang/modao-d2c` 的发布权限后，为它配置 [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)：组织或用户 `yuantongkang`，仓库 `modao-d2c`，工作流 `npm-publish.yml`，环境 `npm`。如果 npm 要求先创建包，由维护者将构建产物首发一次，再启用 OIDC。此后先更新版本，再从 `main` 手动运行 **npm package**，勾选 `publish`。发布任务不读取长期 npm token。
