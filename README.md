@@ -35,9 +35,18 @@
 
 | 方式 | 需要什么 | 当前状态 |
 | --- | --- | --- |
+| npm registry | Node.js 22+、Google Chrome；无需装 Go | [正式发布 `0.1.0`](https://www.npmjs.com/package/@yuantongkang/modao-d2c) |
 | Go 安装 | Go 1.26+、Google Chrome | 可直接安装 `v0.1.0` |
-| GitHub Actions 安装包 | Node.js 22+、Google Chrome；无需装 Go | 可从成功的 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm`，解压后安装 `.tgz` |
-| npm registry | 同上 | 首次发布待完成；当前请用 Go 或 Actions 安装包 |
+| GitHub Actions 安装包 | 同 npm 安装 | 可从成功的 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm`，解压后安装 `.tgz` |
+
+用 npm 安装后，可以直接运行 `modao-d2c`：
+
+```sh
+npm install -g @yuantongkang/modao-d2c --registry=https://registry.npmjs.org/
+modao-d2c version
+```
+
+也可以用 Go 安装：
 
 ```sh
 go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.1.0
