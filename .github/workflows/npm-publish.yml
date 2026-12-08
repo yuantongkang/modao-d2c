@@ -48,15 +48,22 @@ jobs:
     environment: npm
     permissions:
       actions: read
-      id-token: write
     steps:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
+          registry-url: https://registry.npmjs.org/
           package-manager-cache: false
-      - run: npm install --global npm@11.21.0 --registry=https://registry.npmjs.org/
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: modao-d2c-npm
           path: npm-package
-      - run: npm publish npm-package/*.tgz --access public --registry=https://registry.npmjs.org/
+      - name: 发布到 npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo '::error::GitHub 环境 npm 缺少 NPM_TOKEN。'
+            exit 1
+          fi
+          npm publish npm-package/*.tgz --access public --ignore-scripts --registry=https://registry.npmjs.org/
