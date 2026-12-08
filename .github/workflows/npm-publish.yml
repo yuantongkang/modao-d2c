@@ -57,7 +57,7 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: modao-d2c-npm
-          path: npm-package
+          path: ${{ runner.temp }}/npm-package
       - name: 发布到 npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -66,4 +66,9 @@ jobs:
             echo '::error::GitHub 环境 npm 缺少 NPM_TOKEN。'
             exit 1
           fi
-          npm publish npm-package/*.tgz --access public --ignore-scripts --registry=https://registry.npmjs.org/
+          tarballs=("$RUNNER_TEMP"/npm-package/*.tgz)
+          if [[ ${#tarballs[@]} -ne 1 || ! -f "${tarballs[0]}" ]]; then
+            echo '::error::发布目录必须恰好包含一个 npm tarball。'
+            exit 1
+          fi
+          npm publish "${tarballs[0]}" --access public --ignore-scripts --registry=https://registry.npmjs.org/
