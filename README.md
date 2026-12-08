@@ -114,4 +114,8 @@ modao-d2c slice --url "$share_url" --board-id 1:2 --layer-id 1:3 --format svg --
 
 ## npm 发布
 
-GitHub Actions 在 PR 和 `main` 推送时构建、测试并上传 tarball，不会自动发布。在 npm 上取得 `@yuantongkang/modao-d2c` 的发布权限后，为它配置 [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)：组织或用户 `yuantongkang`，仓库 `modao-d2c`，工作流 `npm-publish.yml`，环境 `npm`。如果 npm 要求先创建包，由维护者将构建产物首发一次，再启用 OIDC。此后先更新版本，再从 `main` 手动运行 **npm package**，勾选 `publish`。发布任务不读取长期 npm token。
+GitHub Actions 在 PR 和 `main` 推送时构建、测试并上传 tarball，不会自动发布。要发布到官方 npm registry：
+
+1. 在 GitHub 仓库 **Settings → Environments → npm** 下添加环境保密变量 `NPM_TOKEN`。使用有权发布 `@yuantongkang/modao-d2c` 的 npm 细粒度令牌；首次发布时令牌也必须有权在 `@yuantongkang` 作用域创建包，并符合 npm 的双重验证策略。
+2. 从 `main` 手动运行 [**npm package**](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml)，勾选 `publish`。发布任务只发布同次构建通过安装验证的 tarball，令牌只传给发布步骤。
+3. 后续发布前先更新 `package.json` 的版本。不要把令牌写进仓库、配置示例或日志。
