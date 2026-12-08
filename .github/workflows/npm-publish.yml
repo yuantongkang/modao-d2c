@@ -48,6 +48,7 @@ jobs:
     environment: npm
     permissions:
       actions: read
+      id-token: write
     steps:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
@@ -59,13 +60,7 @@ jobs:
           name: modao-d2c-npm
           path: ${{ runner.temp }}/npm-package
       - name: 发布到 npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo '::error::GitHub 环境 npm 缺少 NPM_TOKEN。'
-            exit 1
-          fi
           tarballs=("$RUNNER_TEMP"/npm-package/*.tgz)
           if [[ ${#tarballs[@]} -ne 1 || ! -f "${tarballs[0]}" ]]; then
             echo '::error::发布目录必须恰好包含一个 npm tarball。'
