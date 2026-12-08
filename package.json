@@ -1,8 +1,24 @@
 {
   "name": "@yuantongkang/modao-d2c",
-  "version": "0.1.0",
-  "description": "CLI for capturing authorized Modao design files",
+  "version": "0.1.1",
+  "description": "墨刀设计交接 CLI：按画板 ID 打包 JSX/CSS、PNG 截图和采集记录，支持批量、历史预览与 PNG/SVG 切图。npm 稳定版需 Chrome；零浏览器实验见 GitHub。",
+  "keywords": [
+    "modao",
+    "modao-d2c",
+    "墨刀",
+    "设计交接",
+    "design-handoff",
+    "design-to-code",
+    "design-assets",
+    "cli",
+    "jsx",
+    "css",
+    "png",
+    "svg"
+  ],
   "license": "MIT",
+  "homepage": "https://github.com/yuantongkang/modao-d2c#readme",
+  "bugs": { "url": "https://github.com/yuantongkang/modao-d2c/issues" },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yuantongkang/modao-d2c.git"

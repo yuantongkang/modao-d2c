@@ -11,7 +11,7 @@
 
 这是单画板、各一次成功运行的对照：约每 200 ms 采样并加总进程树 RSS，可能重复计算共享页，不代表整机内存增量或批量采集的结果。Windows x64 已验证离线渲染真实画板的 1×/2×/3× PNG 和 SVG，完整在线采稿尚未验收。零浏览器指**采集与渲染阶段**不启动 Chrome，不等于免登录、免授权或零依赖。
 
-**怎么试用：** [查看原生渲染实验源码和构建说明](experimental/nativegl/README.md)。完整零浏览器候选版尚未接入公开 CLI；**当前 npm `0.1.0` 仍需 Chrome**。[安装 npm 稳定版](#安装) · [两版功能对比](#公开-cli-vs-原生渲染实验)
+**怎么试用：** [查看原生渲染实验源码和构建说明](https://github.com/yuantongkang/modao-d2c/tree/main/experimental/nativegl)。完整零浏览器候选版尚未接入公开 CLI；**npm 稳定版仍需 Chrome**。[安装 npm 稳定版](#安装) · [两版功能对比](#公开-cli-vs-原生渲染实验)
 
 ## 为什么做这个工具
 
@@ -48,7 +48,7 @@
 
 | 方式 | 需要什么 | 当前状态 |
 | --- | --- | --- |
-| npm registry | Node.js 22+、Google Chrome；无需装 Go | [正式发布 `0.1.0`](https://www.npmjs.com/package/@yuantongkang/modao-d2c) |
+| npm registry | Node.js 22+、Google Chrome；无需装 Go | [查看已发布版本](https://www.npmjs.com/package/@yuantongkang/modao-d2c) |
 | Go 安装 | Go 1.26+、Google Chrome | 可直接安装 `v0.1.0` |
 | GitHub Actions 安装包 | 同 npm 安装 | 可从成功的 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm`，解压后安装 `.tgz` |
 
@@ -66,7 +66,7 @@ go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.1.0
 modao-d2c version
 ```
 
-Actions 安装包包含 macOS、Linux（x64 和 arm64）及 Windows x64 的 CLI 二进制。下载解压后可在安装包所在目录运行：
+Actions 安装包包含 macOS、Linux（x64 和 arm64）及 Windows x64 的 CLI 二进制。下载解压后，在安装包所在目录运行（文件名以实际下载版本为准）：
 
 ```sh
 npm install -g ./yuantongkang-modao-d2c-0.1.0.tgz
