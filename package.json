@@ -1,12 +1,13 @@
 {
   "name": "@yuantongkang/modao-d2c",
-  "version": "0.1.1",
-  "description": "墨刀设计交接 CLI：按画板 ID 打包 JSX/CSS、PNG 截图和采集记录，支持批量、历史预览与 PNG/SVG 切图。npm 稳定版需 Chrome；零浏览器实验见 GitHub。",
+  "version": "0.2.0",
+  "description": "零浏览器墨刀采稿 CLI：纯 Go Kiwi 协议 + 原生 GPU 离屏渲染，秒级产出 JSX/CSS、1×/2×/3× PNG、SVG、量化规范与历史差异（macOS 开箱内置原生渲染，跨平台支持自动回退 Chrome）。",
   "keywords": [
     "modao",
     "modao-d2c",
     "墨刀",
     "设计交接",
+    "零浏览器",
     "design-handoff",
     "design-to-code",
     "design-assets",
@@ -26,7 +27,12 @@
   "bin": {
     "modao-d2c": "bin/modao-d2c.cjs"
   },
-  "files": ["bin/modao-d2c.cjs", "dist/*/modao-d2c", "dist/*/modao-d2c.exe"],
+  "files": [
+    "bin/modao-d2c.cjs",
+    "dist/*/modao-d2c",
+    "dist/*/modao-d2c.exe",
+    "dist/*/native-gl/*"
+  ],
   "engines": { "node": ">=22" },
   "publishConfig": {
     "access": "public",

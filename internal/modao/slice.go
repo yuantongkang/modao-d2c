@@ -65,6 +65,38 @@ type SliceResult struct {
 	PanelTxt            string  `json:"panelText,omitempty"`
 }
 
+// findSliceLayer shares the tree lookup between the ordinary and D2C⁺ views.
+// It returns a fresh point without clicking or changing the export preset.
+func (a *Automation) findSliceLayer(ctx context.Context, options SliceOptions) (Point, error) {
+	page := strings.TrimSpace(options.Page)
+	if page != "" {
+		if err := a.SelectPage(ctx, page); err != nil {
+			return Point{}, fmt.Errorf("选择页面 %q 失败：%w", page, err)
+		}
+	}
+	if err := a.ensureDevMode(ctx); err != nil {
+		return Point{}, err
+	}
+	parents := options.Board.ExpansionIDs()
+	point, err := a.findExpandedRow(ctx, options.LayerID, "", parents, true)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return Point{}, ctxErr
+	}
+	if err == nil {
+		return point, nil
+	}
+	// Some deep rows only mount in D2C⁺. Recheck the page before using that tree.
+	if plusErr := a.EnsureD2CPlus(ctx); plusErr != nil {
+		return Point{}, fmt.Errorf("%w；切换 D2C⁺ 失败：%w", err, plusErr)
+	}
+	if page != "" {
+		if err := a.SelectPage(ctx, page); err != nil {
+			return Point{}, fmt.Errorf("切换 D2C⁺ 后复核页面 %q 失败：%w", page, err)
+		}
+	}
+	return a.findExpandedRow(ctx, options.LayerID, "", parents, true)
+}
+
 func (a *Automation) ExportSlice(ctx context.Context, options SliceOptions) (result SliceResult, resultErr error) {
 	defer func() {
 		if resultErr != nil && options.DiagnosticsDir != "" && a.Editor != nil && ctx.Err() == nil {
@@ -89,54 +121,16 @@ func (a *Automation) ExportSlice(ctx context.Context, options SliceOptions) (res
 	if err != nil {
 		return SliceResult{}, err
 	}
-	if page := strings.TrimSpace(options.Page); page != "" {
-		if err := a.SelectPage(ctx, page); err != nil {
-			return SliceResult{}, fmt.Errorf("选择页面 %q 失败：%w", page, err)
+	// Fast path: direct FusionCore Skia/WASM export works on ANY board or sub-layer
+	// at arbitrary scale (1x/2x/3x PNG or SVG) in ~200ms without requiring export presets.
+	if _, hasMainWorld := a.Editor.(mainWorldEvaluator); hasMainWorld {
+		if wasmRes, wasmErr := a.tryExportSliceWASM(ctx, options, dimensions); wasmErr == nil {
+			return wasmRes, nil
 		}
 	}
-	if err := a.ensureDevMode(ctx); err != nil {
+	point, err := a.findSliceLayer(ctx, options)
+	if err != nil {
 		return SliceResult{}, err
-	}
-	expandErr := a.ExpandTree(ctx, options.Board.ExpansionIDs()...)
-	var point Point
-	var findErr error
-	if expandErr == nil {
-		point, findErr = a.FindRow(ctx, options.LayerID, "")
-		if findErr != nil && len(options.Board.ExpansionIDs()) == 0 && ctx.Err() == nil {
-			_ = a.expandFoldedRowsUntilTarget(ctx, options.LayerID, "", 10)
-			point, findErr = a.FindRow(ctx, options.LayerID, "")
-		}
-	} else if ctx.Err() == nil {
-		if p, err := a.FindRow(ctx, options.LayerID, ""); err == nil {
-			point, findErr, expandErr = p, nil, nil
-		}
-	}
-	if expandErr != nil || findErr != nil {
-		// Deep sub-layers discovered via `boards` (which runs in D2C⁺ mode) may
-		// remain collapsed or unmounted in plain D2C mode; upgrade to D2C⁺ and retry.
-		if d2cErr := a.EnsureD2CPlus(ctx); d2cErr == nil {
-			if page := strings.TrimSpace(options.Page); page != "" {
-				_ = a.SelectPage(ctx, page)
-			}
-			expandErr = a.ExpandTree(ctx, options.Board.ExpansionIDs()...)
-			if expandErr == nil {
-				point, findErr = a.FindRow(ctx, options.LayerID, "")
-				if findErr != nil && len(options.Board.ExpansionIDs()) == 0 && ctx.Err() == nil {
-					_ = a.expandFoldedRowsUntilTarget(ctx, options.LayerID, "", 10)
-					point, findErr = a.FindRow(ctx, options.LayerID, "")
-				}
-			} else if ctx.Err() == nil {
-				if p, err := a.FindRow(ctx, options.LayerID, ""); err == nil {
-					point, findErr, expandErr = p, nil, nil
-				}
-			}
-		}
-	}
-	if expandErr != nil {
-		return SliceResult{}, expandErr
-	}
-	if findErr != nil {
-		return SliceResult{}, findErr
 	}
 	if err := a.Click(ctx, a.Editor, point); err != nil {
 		return SliceResult{}, err

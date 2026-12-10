@@ -55,6 +55,7 @@ type D2CResponseEvidence struct {
 	URL            string
 	InferredWidth  int
 	InferredHeight int
+	RawDSL         []byte
 }
 
 func BindD2CResponse(evidence D2CResponseEvidence, expected Binding) (D2CPackage, error) {

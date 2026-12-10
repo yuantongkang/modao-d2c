@@ -46,6 +46,8 @@ type virtualTreeFixture struct {
 	targetID              string
 	targetY               float64
 	scrollTop             float64
+	stallScroll           bool
+	scrollRequests        int
 	folded                bool
 	selectedID            string
 	mouseDowns            []Point
@@ -78,7 +80,10 @@ func (fixture *virtualTreeFixture) evaluate(_ context.Context, expression string
 		if err != nil {
 			return nil, err
 		}
-		fixture.scrollTop = top
+		fixture.scrollRequests++
+		if !fixture.stallScroll {
+			fixture.scrollTop = top
+		}
 		return json.RawMessage("true"), nil
 	case strings.Contains(expression, "modao:tree-focus"):
 		for index, row := range fixture.allRows() {
@@ -180,6 +185,55 @@ func newTreeAutomation(fixture *virtualTreeFixture) (*Automation, *treeAutomatio
 		onKeyEvent:         fixture.keyEvent,
 	}
 	return &Automation{Editor: page}, page
+}
+
+func TestTreeLookupsStopWhenTheScrollPositionDoesNotAdvance(t *testing.T) {
+	for _, operation := range []string{"exact-node", "folded-container"} {
+		t.Run(operation, func(t *testing.T) {
+			fixture := &virtualTreeFixture{targetID: "1:5", targetY: 300, folded: true, stallScroll: true}
+			automation, _ := newTreeAutomation(fixture)
+			ctx := context.Background()
+			if operation == "exact-node" {
+				if _, err := automation.FindRow(ctx, fixture.targetID, "主页"); err == nil {
+					t.Fatal("不能命中未挂载的目标图层")
+				}
+			} else if err := automation.expandFoldedRowsUntilTarget(ctx, fixture.targetID, "主页", 10); err != nil {
+				t.Fatal(err)
+			}
+			if fixture.scrollRequests != 1 || len(fixture.mouseDowns) != 0 {
+				t.Fatalf("滚动位置无变化后应立即停止且不点击：scroll=%d clicks=%v", fixture.scrollRequests, fixture.mouseDowns)
+			}
+		})
+	}
+}
+
+func TestFindExpandedRowRecoversStaleParentOnlyWithAnExactMatch(t *testing.T) {
+	fixture := &virtualTreeFixture{targetID: "1:5", targetY: 300, objectRows: 7}
+	automation, _ := newTreeAutomation(fixture)
+	parents := []string{"1:99"}
+	ctx := context.Background()
+	if point, err := automation.findExpandedRow(ctx, fixture.targetID, "主页", parents, false); err != nil || point != (Point{X: 140, Y: 300}) {
+		t.Fatalf("旧父链失效后应重新定位精确 ID：point=%+v err=%v", point, err)
+	}
+	if _, err := automation.findExpandedRow(ctx, "1:8", "主页", parents, false); err == nil || !strings.Contains(err.Error(), "找不到待展开父图层 1:99") {
+		t.Fatalf("找不到精确 ID 时应保留父链错误，不能回退同名节点：%v", err)
+	}
+	if len(fixture.mouseDowns) != 0 {
+		t.Fatalf("定位路径不应点击图层：%v", fixture.mouseDowns)
+	}
+}
+
+func TestFindRowCanceledBeforeTreeReset(t *testing.T) {
+	page := newAutomationTestPage()
+	page.evaluate = func(_ context.Context, expression string) (json.RawMessage, error) {
+		t.Fatalf("已取消的图层查找不应触达 CDP：%s", expression)
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (&Automation{Editor: page}).FindRow(ctx, "1:2", "目标"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("应保留取消原因：%v", err)
+	}
 }
 
 func TestEnsureD2CPlusReturnsAtModeReadyWithoutWaitingForGeneratedCode(t *testing.T) {

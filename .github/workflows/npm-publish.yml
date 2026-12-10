@@ -15,7 +15,41 @@ permissions:
   contents: read
 
 jobs:
+  native-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Build macOS native-gl addons (arm64 + x64)
+        run: |
+          node_inc=$(node -p 'const path=require("node:path"); path.join(path.dirname(process.execPath), "..", "include", "node")')
+          test -f "$node_inc/node_api.h"
+          for pair in "darwin-arm64:arm64" "darwin-x64:x86_64"; do
+            target=${pair%%:*}
+            arch=${pair##*:}
+            mkdir -p "dist/$target/native-gl"
+            clang -O3 -arch "$arch" -shared -undefined dynamic_lookup \
+              -DNODE_GYP_MODULE_NAME=modao_gl -I"$node_inc" \
+              -o "dist/$target/native-gl/modao_gl.node" \
+              experimental/nativegl/modao_gl.c \
+              -framework OpenGL -framework CoreFoundation -framework CoreGraphics -framework ImageIO -lz
+            cp experimental/nativegl/render_worker.mjs "dist/$target/native-gl/render_worker.mjs"
+          done
+          file dist/darwin-arm64/native-gl/modao_gl.node dist/darwin-x64/native-gl/modao_gl.node
+          MODAO_NATIVE_GL_ADDON="$PWD/dist/darwin-arm64/native-gl/modao_gl.node" \
+            node dist/darwin-arm64/native-gl/render_worker.mjs --probe
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: native-gl-darwin
+          path: dist
+          if-no-files-found: error
+
   package:
+    needs: native-macos
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -27,10 +61,19 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
-      - run: go test ./...
+      - run: go vet ./...
+      - run: go test -race ./...
       - run: bash scripts/build-npm.sh
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: native-gl-darwin
+          path: dist
       - name: Verify npm tarball installation
         run: |
+          test -s dist/darwin-arm64/native-gl/modao_gl.node
+          test -s dist/darwin-arm64/native-gl/render_worker.mjs
+          test -s dist/darwin-x64/native-gl/modao_gl.node
+          test -s dist/darwin-x64/native-gl/render_worker.mjs
           mkdir -p "$RUNNER_TEMP/npm-package"
           npm pack --pack-destination "$RUNNER_TEMP/npm-package"
           npm install --prefix "$RUNNER_TEMP/npm-smoke" --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/npm-package/*.tgz

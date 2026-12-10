@@ -51,6 +51,52 @@ type Automation struct {
 	Page                cdp.Page
 	Editor              cdp.Page
 	ephemeralProfileDir string
+	lastViewportW       int
+	lastViewportH       int
+	activePage          string
+	legacyExpandedPages map[string]bool
+	boardImageHashes    map[string][]string
+}
+
+// SetBoardImageHashes caches image SHA-1 hashes for a board/layer so ExportLayerWASM
+// can preload textures via saveTemporaryExportImages without extra JS round-trips.
+func (a *Automation) SetBoardImageHashes(nodeID string, hashes []string) {
+	if a == nil || strings.TrimSpace(nodeID) == "" || len(hashes) == 0 {
+		return
+	}
+	if a.boardImageHashes == nil {
+		a.boardImageHashes = make(map[string][]string)
+	}
+	a.boardImageHashes[strings.TrimSpace(nodeID)] = append([]string(nil), hashes...)
+}
+
+func (a *Automation) resolveNodeImageHashes(nodeID, outPath string, target Target) []string {
+	if a != nil && a.boardImageHashes != nil {
+		if h := a.boardImageHashes[strings.TrimSpace(nodeID)]; len(h) > 0 {
+			return h
+		}
+		if target.ID != "" && target.ID != nodeID {
+			if h := a.boardImageHashes[strings.TrimSpace(target.ID)]; len(h) > 0 {
+				return h
+			}
+		}
+	}
+	// Fallback: inspect sibling d2c/<target>/dsl.json if present in the same pack directory.
+	if outPath != "" && target.ID != "" {
+		dslPath := filepath.Join(filepath.Dir(filepath.Dir(outPath)), "d2c", target.DirName(), "dsl.json")
+		if raw, err := os.ReadFile(dslPath); err == nil && len(raw) > 0 {
+			if spec, sErr := BuildDesignSpec(raw); sErr == nil && len(spec.ImageAssets) > 0 {
+				hashes := make([]string, 0, len(spec.ImageAssets))
+				for _, asset := range spec.ImageAssets {
+					if asset.ImageHash != "" {
+						hashes = append(hashes, asset.ImageHash)
+					}
+				}
+				return hashes
+			}
+		}
+	}
+	return nil
 }
 
 type Board struct {
@@ -72,9 +118,6 @@ type Rect struct {
 }
 
 func Open(ctx context.Context, config Config, auth *session.Document, options OpenOptions) (*Automation, error) {
-	if err := config.validateShareURL(); err != nil {
-		return nil, err
-	}
 	if auth == nil {
 		loaded, err := LoadAuth(config)
 		if err != nil {
@@ -149,6 +192,8 @@ func Open(ctx context.Context, config Config, auth *session.Document, options Op
 		automation.Close()
 		return nil, err
 	}
+	automation.lastViewportW = viewport.Width
+	automation.lastViewportH = viewport.Height
 	// Inject before navigation. The shared browser also installs the origin-
 	// scoped script for every newly attached target.
 	if err := page.InjectSession(ctx, auth); err != nil {
@@ -463,7 +508,7 @@ func waitEditorDocumentReady(ctx context.Context, editor cdp.Page, timeout time.
 		select {
 		case <-ctx.Done():
 			return last, ctx.Err()
-		case <-time.After(750 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
@@ -595,6 +640,12 @@ func (a *Automation) SelectPage(ctx context.Context, pageName string) error {
 			return err
 		}
 	}
+	requiredStreak := 2
+	if pageState.Selected {
+		// Page is already selected; one live readiness verification confirms no
+		// loading overlay or engine error without burning an extra 500ms sleep.
+		requiredStreak = 1
+	}
 	var last editorPageState
 	var lastErr error
 	readyStreak := 0
@@ -605,7 +656,8 @@ func (a *Automation) SelectPage(ctx context.Context, pageName string) error {
 		if err == nil {
 			if pageSelectionMatches(state.SelectedPages, pageName) && state.ObjectRows > 0 && len(state.Loading) == 0 && !state.EngineError {
 				readyStreak++
-				if readyStreak >= 2 {
+				if readyStreak >= requiredStreak {
+					a.activePage = pageName
 					return nil
 				}
 			} else {
@@ -626,7 +678,7 @@ func (a *Automation) SelectPage(ctx context.Context, pageName string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 }
@@ -822,16 +874,35 @@ func (a *Automation) ExpandTree(ctx context.Context, expandIDs ...string) error 
 	if err := a.waitTreeListReady(ctx, treeListReadyTimeout); err != nil {
 		return err
 	}
-	for _, name := range []string{"AI TOOL", "1440", "1280"} {
-		for occurrence := 0; occurrence < 2; occurrence++ {
-			found, err := a.expandRow(ctx, "", name, occurrence)
+	expandedAny := false
+	pageKey := a.activePage
+	if a.legacyExpandedPages == nil {
+		a.legacyExpandedPages = map[string]bool{}
+	}
+	if !a.legacyExpandedPages[pageKey] {
+		// Single virtual-tree walk to find any folded legacy container rows instead of
+		// 6 full top-to-bottom scroll passes on every target.
+		legacyNames := map[string]bool{"AI TOOL": true, "1440": true, "1280": true}
+		var foldedLegacyIDs []string
+		_, scanErr := a.findTreeRowID(ctx, func(row treeRowSnapshot) bool {
+			if row.Folded && legacyNames[row.Name] {
+				foldedLegacyIDs = append(foldedLegacyIDs, row.ID)
+			}
+			return false
+		})
+		if scanErr != nil {
+			return scanErr
+		}
+		for _, legacyID := range foldedLegacyIDs {
+			found, err := a.expandRow(ctx, legacyID, "", 0)
 			if err != nil {
 				return err
 			}
-			if !found {
-				break
+			if found {
+				expandedAny = true
 			}
 		}
+		a.legacyExpandedPages[pageKey] = true
 	}
 	for _, id := range expandIDs {
 		if strings.TrimSpace(id) == "" {
@@ -844,9 +915,12 @@ func (a *Automation) ExpandTree(ctx context.Context, expandIDs ...string) error 
 		if !found {
 			return fmt.Errorf("图层树里找不到待展开父图层 %s", id)
 		}
+		expandedAny = true
 	}
-	if err := a.waitTreeListReady(ctx, treeListReadyTimeout); err != nil {
-		return err
+	if expandedAny {
+		if err := a.waitTreeListReady(ctx, treeListReadyTimeout); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -911,7 +985,7 @@ func (a *Automation) waitTreeListReady(ctx context.Context, timeout time.Duratio
 		}
 		select {
 		case <-waitCtx.Done():
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }
@@ -924,28 +998,28 @@ func (a *Automation) expandRow(ctx context.Context, id, name string, occurrence 
 	if !found {
 		return false, nil
 	}
-	if !row.connected {
-		return false, fmt.Errorf("父图层 %s 的 DOM 节点已断开，拒绝使用旧坐标", row.id)
+	if !row.Connected {
+		return false, fmt.Errorf("父图层 %s 的 DOM 节点已断开，拒绝使用旧坐标", row.ID)
 	}
 	// exbtn_fold is the folded-state control. A row without it is already
 	// expanded (or is a leaf), so it must not be clicked again on a warm run.
-	if !row.folded {
+	if !row.Folded {
 		return true, nil
 	}
-	if row.foldPoint == nil {
-		return false, fmt.Errorf("父图层 %s 的展开按钮不可见，拒绝使用过期坐标", row.id)
+	if row.FoldPoint == nil {
+		return false, fmt.Errorf("父图层 %s 的展开按钮不可见，拒绝使用过期坐标", row.ID)
 	}
-	if err := a.Click(ctx, a.Editor, *row.foldPoint); err != nil {
-		return false, fmt.Errorf("点击父图层 %s 的展开按钮失败：%w", row.id, err)
+	if err := a.Click(ctx, a.Editor, *row.FoldPoint); err != nil {
+		return false, fmt.Errorf("点击父图层 %s 的展开按钮失败：%w", row.ID, err)
 	}
 	if err := a.waitCondition(ctx, 3*time.Second, func() (bool, error) {
-		current, found, err := a.locateTreeRow(ctx, row.id, "", 0)
+		current, found, err := a.locateTreeRow(ctx, row.ID, "", 0)
 		if err != nil {
 			return false, err
 		}
-		return found && !current.folded, nil
+		return found && !current.Folded, nil
 	}); err != nil {
-		return false, fmt.Errorf("父图层 %s 未能展开：%w", row.id, err)
+		return false, fmt.Errorf("父图层 %s 未能展开：%w", row.ID, err)
 	}
 	return true, nil
 }
@@ -970,10 +1044,32 @@ func (a *Automation) FindRow(ctx context.Context, boardID, boardName string) (Po
 	if !found {
 		return Point{}, fmt.Errorf("图层树里找不到 %s (%s)", boardName, boardID)
 	}
-	if row.selectPoint == nil {
+	if row.SelectPoint == nil {
 		return Point{}, fmt.Errorf("图层树已找到 %s (%s)，但虚拟列表没有给出可视点击坐标", boardName, boardID)
 	}
-	return *row.selectPoint, nil
+	return *row.SelectPoint, nil
+}
+
+// findExpandedRow returns a fresh location for an exact ID after expanding its
+// ancestors. Slice keeps its exact-ID recovery on readiness errors; screenshots
+// allow recovery only from a stale explicit parent chain.
+func (a *Automation) findExpandedRow(ctx context.Context, id, name string, parents []string, recoverWithoutParents bool) (Point, error) {
+	expandErr := a.ExpandTree(ctx, parents...)
+	if err := ctx.Err(); err != nil {
+		return Point{}, err
+	}
+	if expandErr != nil && (id == "" || (len(parents) == 0 && !recoverWithoutParents)) {
+		return Point{}, expandErr
+	}
+	point, err := a.FindRow(ctx, id, name)
+	if err != nil && expandErr != nil {
+		return Point{}, expandErr
+	}
+	if err != nil && id != "" && len(parents) == 0 && ctx.Err() == nil {
+		_ = a.expandFoldedRowsUntilTarget(ctx, id, name, 10)
+		return a.FindRow(ctx, id, name)
+	}
+	return point, err
 }
 
 type treeRowSnapshot struct {
@@ -992,16 +1088,6 @@ type treeListSnapshot struct {
 	ScrollHeight float64           `json:"scrollHeight"`
 	ClientHeight float64           `json:"clientHeight"`
 	Rows         []treeRowSnapshot `json:"rows"`
-}
-
-type treeRowLocation struct {
-	id          string
-	name        string
-	connected   bool
-	selected    bool
-	folded      bool
-	selectPoint *Point
-	foldPoint   *Point
 }
 
 const treeScrollerLookup = `
@@ -1089,95 +1175,89 @@ func (a *Automation) focusTreeRow(ctx context.Context, id string) error {
 	return nil
 }
 
-func (a *Automation) locateTreeRow(
-	ctx context.Context,
-	id, name string,
-	occurrence int,
-) (treeRowLocation, bool, error) {
+// findTreeRowID walks the virtual list without retaining coordinates across scrolls.
+func (a *Automation) findTreeRowID(ctx context.Context, match func(treeRowSnapshot) bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	hasScroller, err := a.resetTreeList(ctx)
 	if err != nil {
-		return treeRowLocation{}, false, fmt.Errorf("重置图层虚拟列表失败：%w", err)
+		return "", fmt.Errorf("重置图层虚拟列表失败：%w", err)
 	}
 	seen := map[string]struct{}{}
-	nameOccurrence := 0
-	for iteration := 0; iteration < 500; iteration++ {
+	var scrollFrom float64
+	const maxSnapshots = 500
+	for iteration := 0; iteration < maxSnapshots && ctx.Err() == nil; iteration++ {
 		snapshot, err := a.readTreeListSnapshot(ctx)
 		if err != nil {
-			return treeRowLocation{}, false, fmt.Errorf("读取图层虚拟列表失败：%w", err)
+			return "", fmt.Errorf("读取图层虚拟列表失败：%w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
 		for _, row := range snapshot.Rows {
-			if !row.Connected {
+			if !row.Connected || row.ID == "" {
 				continue
 			}
 			if _, exists := seen[row.ID]; exists {
 				continue
 			}
 			seen[row.ID] = struct{}{}
-			matches := id != "" && row.ID == id
-			if id == "" && row.Name == name {
-				matches = nameOccurrence == occurrence
-				nameOccurrence++
+			if match(row) {
+				return row.ID, nil
 			}
-			if !matches {
-				continue
-			}
-			if err := a.focusTreeRow(ctx, row.ID); err != nil {
-				return treeRowLocation{}, false, err
-			}
-			focused, err := a.readTreeListSnapshot(ctx)
-			if err != nil {
-				return treeRowLocation{}, false, err
-			}
-			for _, candidate := range focused.Rows {
-				if !candidate.Connected || candidate.ID != row.ID {
-					continue
-				}
-				return treeRowLocation{
-					id:          candidate.ID,
-					name:        candidate.Name,
-					connected:   candidate.Connected,
-					selected:    candidate.Selected,
-					folded:      candidate.Folded,
-					selectPoint: candidate.SelectPoint,
-					foldPoint:   candidate.FoldPoint,
-				}, true, nil
-			}
-			return treeRowLocation{}, false, fmt.Errorf(
-				"图层 %s 已命中但滚动后从虚拟列表消失，拒绝使用过期坐标",
-				row.ID,
-			)
 		}
-		if !hasScroller || !snapshot.Scroller {
-			break
-		}
-		remaining := snapshot.ScrollHeight - snapshot.ClientHeight - snapshot.ScrollTop
-		if remaining <= 1 {
-			break
-		}
-		step := snapshot.ClientHeight * 0.75
-		if step < 240 {
-			step = 240
-		}
-		if step > 600 {
-			step = 600
-		}
-		next := snapshot.ScrollTop + step
 		maxTop := snapshot.ScrollHeight - snapshot.ClientHeight
-		if next > maxTop {
-			next = maxTop
-		}
-		if next <= snapshot.ScrollTop+1 {
+		if !hasScroller || !snapshot.Scroller || maxTop-snapshot.ScrollTop <= 1 || iteration+1 == maxSnapshots {
 			break
 		}
-		moved, err := a.scrollTreeList(ctx, next)
+		// scrollTreeList waits for two animation frames, but only the next
+		// snapshot can confirm that assigning scrollTop actually moved the list.
+		if iteration > 0 && snapshot.ScrollTop <= scrollFrom+1 {
+			break
+		}
+		scrollFrom = snapshot.ScrollTop
+		step := max(240, min(600, snapshot.ClientHeight*0.75))
+		moved, err := a.scrollTreeList(ctx, min(maxTop, scrollFrom+step))
 		if err != nil {
-			return treeRowLocation{}, false, fmt.Errorf("滚动图层虚拟列表失败：%w", err)
+			return "", fmt.Errorf("滚动图层虚拟列表失败：%w", err)
 		}
 		if !moved {
 			break
 		}
 	}
-	return treeRowLocation{}, false, nil
+	return "", ctx.Err()
+}
+
+func (a *Automation) locateTreeRow(ctx context.Context, id, name string, occurrence int) (treeRowSnapshot, bool, error) {
+	nameOccurrence := 0
+	matchedID, err := a.findTreeRowID(ctx, func(row treeRowSnapshot) bool {
+		if id != "" {
+			return row.ID == id
+		}
+		if row.Name != name {
+			return false
+		}
+		matches := nameOccurrence == occurrence
+		nameOccurrence++
+		return matches
+	})
+	if err != nil || matchedID == "" {
+		return treeRowSnapshot{}, false, err
+	}
+	if err := a.focusTreeRow(ctx, matchedID); err != nil {
+		return treeRowSnapshot{}, false, err
+	}
+	focused, err := a.readTreeListSnapshot(ctx)
+	if err != nil {
+		return treeRowSnapshot{}, false, err
+	}
+	for _, candidate := range focused.Rows {
+		if candidate.Connected && candidate.ID == matchedID {
+			return candidate, true, nil
+		}
+	}
+	return treeRowSnapshot{}, false, fmt.Errorf("图层 %s 已命中但滚动后从虚拟列表消失，拒绝使用过期坐标", matchedID)
 }
 
 func (a *Automation) selectTreeRow(ctx context.Context, id, name string) error {
@@ -1188,10 +1268,10 @@ func (a *Automation) selectTreeRow(ctx context.Context, id, name string) error {
 	if !found {
 		return fmt.Errorf("图层树里找不到 %s (%s)", name, id)
 	}
-	if !row.connected {
+	if !row.Connected {
 		return fmt.Errorf("图层 %s 的 DOM 节点已断开，拒绝使用旧坐标", id)
 	}
-	if row.selected {
+	if row.Selected {
 		if err := a.clearTreeSelection(ctx, id); err != nil {
 			return err
 		}
@@ -1203,10 +1283,10 @@ func (a *Automation) selectTreeRow(ctx context.Context, id, name string) error {
 			return fmt.Errorf("取消选中后重新定位图层 %s 失败", id)
 		}
 	}
-	if row.selectPoint == nil {
+	if row.SelectPoint == nil {
 		return fmt.Errorf("目标图层 %s 已定位但点击坐标不可见", id)
 	}
-	if err := a.Click(ctx, a.Editor, *row.selectPoint); err != nil {
+	if err := a.Click(ctx, a.Editor, *row.SelectPoint); err != nil {
 		return fmt.Errorf("点击目标图层 %s 失败：%w", id, err)
 	}
 	if err := a.waitCondition(ctx, 10*time.Second, func() (bool, error) {
@@ -1381,14 +1461,21 @@ func (a *Automation) treeSelectionDiagnostic(ctx context.Context) string {
 	)
 }
 
-func (a *Automation) prepareTarget(ctx context.Context, target Target) error {
+// prepareCapturePage verifies the requested page after entering D2C⁺, which
+// can replace the editor tree or its selected page. It never selects a layer.
+func (a *Automation) prepareCapturePage(ctx context.Context, page string) error {
 	if err := a.EnsureD2CPlus(ctx); err != nil {
 		return err
 	}
-	if target.Page != "" {
-		if err := a.SelectPage(ctx, target.Page); err != nil {
-			return err
-		}
+	if page != "" {
+		return a.SelectPage(ctx, page)
+	}
+	return nil
+}
+
+func (a *Automation) prepareTarget(ctx context.Context, target Target) error {
+	if err := a.prepareCapturePage(ctx, target.Page); err != nil {
+		return err
 	}
 	expandIDs := target.ExpansionIDs()
 	expandErr := a.ExpandTree(ctx, expandIDs...)
@@ -1435,63 +1522,11 @@ func (a *Automation) expandFoldedRowsUntilTarget(ctx context.Context, targetID, 
 }
 
 func (a *Automation) nextFoldedTreeRowID(ctx context.Context, skip map[string]struct{}) (string, bool, error) {
-	hasScroller, err := a.resetTreeList(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	seen := map[string]struct{}{}
-	for iteration := 0; iteration < 500; iteration++ {
-		snapshot, err := a.readTreeListSnapshot(ctx)
-		if err != nil {
-			return "", false, err
-		}
-		for _, row := range snapshot.Rows {
-			if !row.Connected || row.ID == "" {
-				continue
-			}
-			if _, exists := seen[row.ID]; exists {
-				continue
-			}
-			seen[row.ID] = struct{}{}
-			if !row.Folded {
-				continue
-			}
-			if _, skipped := skip[row.ID]; skipped {
-				continue
-			}
-			return row.ID, true, nil
-		}
-		if !hasScroller || !snapshot.Scroller {
-			break
-		}
-		remaining := snapshot.ScrollHeight - snapshot.ClientHeight - snapshot.ScrollTop
-		if remaining <= 1 {
-			break
-		}
-		step := snapshot.ClientHeight * 0.75
-		if step < 240 {
-			step = 240
-		}
-		if step > 600 {
-			step = 600
-		}
-		next := snapshot.ScrollTop + step
-		maxTop := snapshot.ScrollHeight - snapshot.ClientHeight
-		if next > maxTop {
-			next = maxTop
-		}
-		if next <= snapshot.ScrollTop+1 {
-			break
-		}
-		moved, err := a.scrollTreeList(ctx, next)
-		if err != nil {
-			return "", false, err
-		}
-		if !moved {
-			break
-		}
-	}
-	return "", false, nil
+	id, err := a.findTreeRowID(ctx, func(row treeRowSnapshot) bool {
+		_, skipped := skip[row.ID]
+		return row.Folded && !skipped
+	})
+	return id, id != "", err
 }
 
 func (a *Automation) SelectTarget(ctx context.Context, target Target) error {
@@ -1508,6 +1543,7 @@ type D2CCapture struct {
 	HTTPStatus     int
 	URL            string
 	ResponseBody   []byte
+	RawDSL         []byte
 	InferredWidth  int
 	InferredHeight int
 }
@@ -1564,6 +1600,7 @@ func (a *Automation) CaptureD2C(ctx context.Context, target Target, timeout time
 			capture := D2CCapture{
 				Binding: expected, RequestID: expected.RequestID,
 				HTTPStatus: evidence.HTTPStatus, URL: evidence.URL, ResponseBody: evidence.Body,
+				RawDSL: evidence.RawDSL,
 				InferredWidth: evidence.InferredWidth, InferredHeight: evidence.InferredHeight,
 			}
 			pkg, bindErr := BindD2CResponse(evidence, expected)
@@ -1598,6 +1635,7 @@ type d2cRequestState struct {
 	bound          bool
 	inferredWidth  int
 	inferredHeight int
+	rawDSL         []byte
 }
 
 func (a *Automation) watchD2C(
@@ -1672,11 +1710,20 @@ func (a *Automation) watchD2C(
 						source = "command-error"
 					}
 				}
-				bound := requestNamesBoard([]byte(postData), boardID)
-				inferredW, inferredH := 0, 0
-				if bound {
-					inferredW, inferredH = extractDSLNodeSize([]byte(postData), boardID)
+				insp := InspectDSLPayload([]byte(postData), boardID)
+				if insp.IsSection {
+					diagnostics.ObserveDSLRequest(
+						event.SessionID, payload.RequestID, fresh, false, source, len(postData),
+						summarizeD2CRequestShape([]byte(postData)),
+					)
+					select {
+					case errCh <- &SectionNodesError{BoardID: boardID, Children: insp.SectionChildren}:
+					case <-ctx.Done():
+					}
+					return
 				}
+				bound := insp.Bound
+				inferredW, inferredH := insp.InferredWidth, insp.InferredHeight
 				diagnostics.ObserveDSLRequest(
 					event.SessionID, payload.RequestID, fresh, bound, source, len(postData),
 					summarizeD2CRequestShape([]byte(postData)),
@@ -1685,6 +1732,7 @@ func (a *Automation) watchD2C(
 					requestID: payload.RequestID, sessionID: event.SessionID,
 					epoch: epoch, boardID: boardID, url: payload.Request.URL, bound: bound,
 					inferredWidth: inferredW, inferredHeight: inferredH,
+					rawDSL: insp.FileJSON,
 				}
 			case "Network.responseReceived":
 				diagnostics.Observe(event.Method)
@@ -1717,15 +1765,24 @@ func (a *Automation) watchD2C(
 				}
 				if !state.bound {
 					postData, source, bound := fetchD2CRequestPostData(ctx, page, state.requestID, state.boardID)
+					insp := InspectDSLPayload([]byte(postData), state.boardID)
 					diagnostics.ObserveLateBinding(
 						event.SessionID, state.requestID, bound, source, len(postData),
 						summarizeD2CRequestShape([]byte(postData)),
 					)
+					if insp.IsSection {
+						select {
+						case errCh <- &SectionNodesError{BoardID: state.boardID, Children: insp.SectionChildren}:
+						case <-ctx.Done():
+						}
+						return
+					}
 					if !bound {
 						continue
 					}
 					state.bound = true
-					state.inferredWidth, state.inferredHeight = extractDSLNodeSize([]byte(postData), state.boardID)
+					state.inferredWidth, state.inferredHeight = insp.InferredWidth, insp.InferredHeight
+					state.rawDSL = insp.FileJSON
 				}
 				var bodyResult struct {
 					Body          string `json:"body"`
@@ -1750,6 +1807,7 @@ func (a *Automation) watchD2C(
 					},
 					HTTPStatus: state.status, Body: body, URL: state.url,
 					InferredWidth: state.inferredWidth, InferredHeight: state.inferredHeight,
+					RawDSL: state.rawDSL,
 				}:
 				case <-ctx.Done():
 				}
@@ -2191,13 +2249,19 @@ func requestJSONNamesBoard(value any, boardID string) bool {
 }
 
 func (a *Automation) CaptureScreenshot(ctx context.Context, target Target, outPath string) (string, error) {
-	if err := a.EnsureD2CPlus(ctx); err != nil {
-		return "", err
-	}
-	if target.Page != "" {
-		if err := a.SelectPage(ctx, target.Page); err != nil {
-			return "", err
+	// Fast path: direct FusionCore Skia/WASM export via ExportInterface.exportLayerWithSettings.
+	// Produces pixel-exact, border-free, crisp PNGs in ~200-500ms without page switching,
+	// viewport resizing, Shift+2 zooming, or progressive tile blur. Falls back automatically
+	// to canvas blue-border capture if unavailable (or on non-mainWorld unit-test stubs).
+	if _, hasMainWorld := a.Editor.(mainWorldEvaluator); hasMainWorld && targetIDPattern.MatchString(target.ID) {
+		if width, height, sErr := ParseSize(target.Size); sErr == nil {
+			if rawPath, wasmErr := a.tryCaptureScreenshotWASM(ctx, target, outPath, width, height); wasmErr == nil {
+				return rawPath, nil
+			}
 		}
+	}
+	if err := a.prepareCapturePage(ctx, target.Page); err != nil {
+		return "", err
 	}
 	width, height, err := ParseSize(target.Size)
 	if err != nil {
@@ -2209,28 +2273,36 @@ func (a *Automation) CaptureScreenshot(ctx context.Context, target Target, outPa
 			baseW, baseH = cfgW, cfgH
 		}
 		reqW, reqH := RequiredCaptureViewport(baseW, baseH, width, height)
-		_ = a.Page.SetViewport(ctx, cdp.Viewport{Width: reqW, Height: reqH, DeviceScaleFactor: 1})
-		_, _ = a.Editor.Evaluate(ctx, `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+		if a.lastViewportW != reqW || a.lastViewportH != reqH {
+			if err := a.Page.SetViewport(ctx, cdp.Viewport{Width: reqW, Height: reqH, DeviceScaleFactor: 1}); err == nil {
+				a.lastViewportW = reqW
+				a.lastViewportH = reqH
+				// Wait for the editor iframe & canvas ResizeObserver to reflect the new viewport
+				// before Shift+2 zoom and canvas clip detection (usually 50-150ms).
+				resizeDeadline := time.Now().Add(900 * time.Millisecond)
+				checkExpr := fmt.Sprintf(`(() => {
+				  const c = document.querySelector('#fic-canvas') || document.querySelector('canvas');
+				  if (window.innerWidth < %d - 24 || window.innerHeight < %d - 24) return false;
+				  if (!c) return true;
+				  const r = c.getBoundingClientRect();
+				  return r.width >= %d + 16 && r.height >= %d + 16 && c.width >= Math.floor(r.width);
+				})()`, reqW, reqH, width, height)
+				for time.Now().Before(resizeDeadline) {
+					if ok, evalErr := a.evaluateBool(ctx, a.Editor, checkExpr); evalErr == nil && ok {
+						break
+					}
+					time.Sleep(35 * time.Millisecond)
+				}
+				_, _ = a.Editor.Evaluate(ctx, `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+			}
+		}
 	}
 	alreadySelected := false
 	if selectedID, selErr := a.readSelectedTreeRowID(ctx); selErr == nil && selectedID == target.ID {
 		alreadySelected = true
 	}
 	if !alreadySelected {
-		expandErr := a.ExpandTree(ctx, target.ExpansionIDs()...)
-		if expandErr != nil && len(target.ExpansionIDs()) > 0 && target.ID != "" && ctx.Err() == nil {
-			if _, found, locErr := a.locateTreeRow(ctx, target.ID, target.Name, 0); locErr == nil && found {
-				expandErr = nil
-			}
-		}
-		if expandErr != nil {
-			return "", expandErr
-		}
-		point, err := a.FindRow(ctx, target.ID, target.Name)
-		if err != nil && len(target.ExpansionIDs()) == 0 && target.ID != "" && ctx.Err() == nil {
-			_ = a.expandFoldedRowsUntilTarget(ctx, target.ID, target.Name, 10)
-			point, err = a.FindRow(ctx, target.ID, target.Name)
-		}
+		point, err := a.findExpandedRow(ctx, target.ID, target.Name, target.ExpansionIDs(), false)
 		if err != nil {
 			return "", err
 		}
@@ -2246,8 +2318,8 @@ func (a *Automation) CaptureScreenshot(ctx context.Context, target Target, outPa
 		}); err != nil {
 			return "", fmt.Errorf("目标画板未被选中：%w", err)
 		}
+		time.Sleep(80 * time.Millisecond)
 	}
-	time.Sleep(150 * time.Millisecond)
 	if err := a.PressShift2(ctx); err != nil {
 		return "", err
 	}

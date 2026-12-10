@@ -19,3 +19,23 @@ for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
     -ldflags "-s -w -X github.com/yuantongkang/modao-d2c/internal/version.Version=$version" \
     -o "dist/$target/$name" ./cmd/modao-d2c
 done
+
+# When building locally on macOS (or via macOS CI job), bundle the MIT-licensed
+# native Metal-GL addon + render worker alongside both darwin binaries so macOS
+# npm users get zero-browser GPU rendering out of the box.
+if [[ $(uname -s) == Darwin ]] && command -v clang >/dev/null 2>&1; then
+  node_inc=$(node -p 'const path=require("node:path"); path.join(path.dirname(process.execPath), "..", "include", "node")')
+  if [[ -f "$node_inc/node_api.h" ]]; then
+    for pair in "darwin-arm64:arm64" "darwin-x64:x86_64"; do
+      target=${pair%%:*}
+      arch=${pair##*:}
+      mkdir -p "dist/$target/native-gl"
+      clang -O3 -arch "$arch" -shared -undefined dynamic_lookup \
+        -DNODE_GYP_MODULE_NAME=modao_gl -I"$node_inc" \
+        -o "dist/$target/native-gl/modao_gl.node" \
+        experimental/nativegl/modao_gl.c \
+        -framework OpenGL -framework CoreFoundation -framework CoreGraphics -framework ImageIO -lz
+      cp experimental/nativegl/render_worker.mjs "dist/$target/native-gl/render_worker.mjs"
+    done
+  fi
+fi

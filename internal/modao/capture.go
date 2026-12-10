@@ -1,14 +1,20 @@
 package modao
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"runtime/debug"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yuantongkang/modao-d2c/internal/browser/cdp"
@@ -32,102 +38,86 @@ type PackOptions struct {
 	Viewport       string
 	Log            io.Writer
 	Auth           *session.Document
-	Automation     *Automation
-	KeepAutomation bool
-	backend        captureBackend
+	Automation     *Automation // Borrowed; the caller owns its lifetime.
+	ZeroBrowserD2C bool        // Run D2C via zero-browser Kiwi -> dsl2code (falls back to browser on error when browser is open).
+	Language       string      // Target D2C language ("react", "vue", "html").
+
+	RequireNative    bool
+	NoCache          bool              // Bypass zero-browser .pixkw disk cache.
+	Offline          bool              // Use most recent local .pixkw cache without network.
+	PreloadedDoc     *KiwiDoc          // Optional already-fetched KiwiDoc to avoid redundant WS/revision fetches.
+	PreloadedDocPath string            // Local .pixkw path matching PreloadedDoc for zero-browser GPU rendering.
+	PreloadedFileKey string            // Modao fileKey matching PreloadedDoc.
+	PrecheckedRev    *DocumentRevision // Optional already-checked revision to avoid duplicate /access HTTP calls.
+	NativePool       *NativeRenderPool // Borrowed persistent zero-browser Metal-GL render pool (optional).
+	backend          captureBackend
 }
 
+// A capture backend verifies the active mode and requested page at each stage.
 type captureBackend interface {
 	CaptureD2C(context.Context, Target, time.Duration) (D2CCapture, error)
 	CaptureScreenshot(context.Context, Target, string) (string, error)
-}
-
-type capturePageSelector interface {
-	SelectPage(context.Context, string) error
 }
 
 // ResolvePackRequest applies manifest inheritance and option precedence once so
 // dry-run and runtime cannot report different effective settings.
 func ResolvePackRequest(config Config, manifest Manifest, options PackOptions) (Manifest, Config, PackOptions, error) {
 	manifest = cloneCaptureManifest(manifest)
-	if options.Viewport != "" {
-		manifest.Viewport = options.Viewport
-	}
+	manifest.Viewport = cmp.Or(options.Viewport, manifest.Viewport)
 	if err := manifest.Validate(); err != nil {
 		return Manifest{}, Config{}, PackOptions{}, err
 	}
-	options.Resume = options.Resume || manifest.Options.Resume
-	options.Serial = options.Serial || manifest.Options.Serial
-	options.SkipScreens = options.SkipScreens || manifest.Options.SkipScreens
 	if options.Workers < 0 || options.Workers > 4 || options.TimeoutSeconds < 0 {
 		return Manifest{}, Config{}, PackOptions{}, fmt.Errorf("workers 或 timeoutSeconds 超出范围")
 	}
-	if manifest.ShareURL != "" {
-		config.Browser.ShareURL = manifest.ShareURL
+	shareURL := cmp.Or(manifest.ShareURL, strings.TrimSpace(config.Browser.ShareURL))
+	if shareURL == "" {
+		return Manifest{}, Config{}, PackOptions{}, fmt.Errorf("shareUrl 不能为空，拒绝未指定文档的采集")
 	}
-	config.Browser.ShareURL = strings.TrimSpace(config.Browser.ShareURL)
-	if err := config.validateShareURL(); err != nil {
-		return Manifest{}, Config{}, PackOptions{}, err
+	parsed, err := url.Parse(shareURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return Manifest{}, Config{}, PackOptions{}, fmt.Errorf("shareUrl 必须是有效的 https 墨刀分享链接")
 	}
-	if options.TimeoutSeconds > 0 {
-		config.Capture.TimeoutSeconds = options.TimeoutSeconds
-	} else if manifest.Options.TimeoutSeconds > 0 {
-		config.Capture.TimeoutSeconds = manifest.Options.TimeoutSeconds
+	origin := parsed.Scheme + "://" + parsed.Host
+	if !slices.Contains(config.Browser.Origins, origin) {
+		return Manifest{}, Config{}, PackOptions{}, fmt.Errorf("shareUrl origin 不在 browser.origins：%s", origin)
 	}
-	for index := range manifest.Targets {
-		if manifest.Targets[index].Page == "" {
-			manifest.Targets[index].Page = manifest.Page
-		}
-		if len(manifest.Targets[index].ExpandPath) == 0 {
-			manifest.Targets[index].ExpandPath = cloneStringSlice(manifest.ExpandPath)
-		}
-		if manifest.Targets[index].ExpandID == "" {
-			manifest.Targets[index].ExpandID = manifest.ExpandID
-		}
-	}
-	if options.OutRoot == "" {
-		options.OutRoot = config.Paths.OutRoot
-	}
-	if options.Workers == 0 {
-		options.Workers = manifest.Options.Workers
-	}
-	if options.Workers == 0 {
-		options.Workers = config.Capture.Workers
-	}
+	config.Browser.ShareURL = shareURL
+	config.Capture.TimeoutSeconds = cmp.Or(options.TimeoutSeconds, manifest.Options.TimeoutSeconds, config.Capture.TimeoutSeconds)
+	options.TimeoutSeconds = config.Capture.TimeoutSeconds
+	options.Resume = options.Resume || manifest.Options.Resume
+	options.Serial = options.Serial || manifest.Options.Serial
+	options.SkipScreens = options.SkipScreens || manifest.Options.SkipScreens
+	options.OutRoot = cmp.Or(options.OutRoot, config.Paths.OutRoot)
+	options.Viewport = cmp.Or(options.Viewport, manifest.Viewport)
+	options.Workers = cmp.Or(options.Workers, manifest.Options.Workers, config.Capture.Workers)
 	if options.Serial {
 		options.Workers = 1
 	}
 	if options.Workers < 1 || options.Workers > 4 {
 		return Manifest{}, Config{}, PackOptions{}, fmt.Errorf("workers 必须在 1 到 4")
 	}
-	if options.TimeoutSeconds <= 0 {
-		options.TimeoutSeconds = config.Capture.TimeoutSeconds
-	}
-	if options.Viewport == "" {
-		options.Viewport = manifest.Viewport
-	}
 	if err := config.Validate(); err != nil {
 		return Manifest{}, Config{}, PackOptions{}, err
+	}
+	for i := range manifest.Targets {
+		target := &manifest.Targets[i]
+		target.Page = cmp.Or(target.Page, manifest.Page)
+		target.ExpandID = cmp.Or(target.ExpandID, manifest.ExpandID)
+		if len(target.ExpandPath) == 0 {
+			target.ExpandPath = slices.Clone(manifest.ExpandPath)
+		}
 	}
 	return manifest, config, options, nil
 }
 
 func cloneCaptureManifest(manifest Manifest) Manifest {
-	manifest.ExpandPath = cloneStringSlice(manifest.ExpandPath)
-	targets := make([]Target, len(manifest.Targets))
-	for index, target := range manifest.Targets {
-		targets[index] = target
-		targets[index].ExpandPath = cloneStringSlice(target.ExpandPath)
+	manifest.ExpandPath = slices.Clone(manifest.ExpandPath)
+	manifest.Targets = slices.Clone(manifest.Targets)
+	for i := range manifest.Targets {
+		manifest.Targets[i].ExpandPath = slices.Clone(manifest.Targets[i].ExpandPath)
 	}
-	manifest.Targets = targets
 	return manifest
-}
-
-func cloneStringSlice(values []string) []string {
-	if values == nil {
-		return nil
-	}
-	return append([]string{}, values...)
 }
 
 func CapturePack(ctx context.Context, config Config, manifest Manifest, options PackOptions) (PackSummary, error) {
@@ -135,23 +125,9 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 	if err != nil {
 		return PackSummary{}, err
 	}
-	selector := any(options.Automation)
-	if options.backend != nil {
-		selector = options.backend
-	}
-	if selector != nil {
-		for _, target := range manifest.Targets {
-			if target.Page != "" {
-				if _, ok := selector.(capturePageSelector); !ok {
-					return PackSummary{}, fmt.Errorf("manifest 指定 page=%q，但当前运行时不支持真实 SelectPage；拒绝忽略页面定位", target.Page)
-				}
-			}
-		}
-	}
-	if options.Automation != nil {
-		if documentSHA256(options.Automation.Config.Browser.ShareURL) != documentSHA256(config.Browser.ShareURL) {
-			return PackSummary{}, fmt.Errorf("已有浏览器与请求的 shareUrl 不属于同一文档，拒绝复用错误文档")
-		}
+	shareURL := config.Browser.ShareURL
+	if options.Automation != nil && documentSHA256(options.Automation.Config.Browser.ShareURL) != documentSHA256(shareURL) {
+		return PackSummary{}, fmt.Errorf("已有浏览器与请求的 shareUrl 不属于同一文档，拒绝复用错误文档")
 	}
 	packDir, err := resolvePackDir(options.OutRoot, options.PackDir, options.Resume)
 	if err != nil {
@@ -159,12 +135,12 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 	}
 	scanDir := filepath.Join(packDir, "d2c")
 	designDir := filepath.Join(packDir, "design")
-	for _, dir := range []string{packDir, scanDir, designDir, filepath.Join(packDir, "shards")} {
+	for _, dir := range []string{scanDir, designDir, filepath.Join(packDir, "shards")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return PackSummary{}, err
 		}
 	}
-	commandLabel := packCommandLabel(manifest)
+	command := packCommandLabel(manifest)
 	summary := PackSummary{
 		SchemaVersion: version.SchemaVersion,
 		ToolVersion:   version.Version,
@@ -177,17 +153,14 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 		Targets:       manifest.Targets,
 		Scan: ScanSummary{Workers: []ScanWorker{{
 			Targets: manifest.Targets,
-			Command: commandLabel,
+			Command: command,
 			Output:  filepath.Join(scanDir, "scan-result.json"),
 		}}},
-		Screenshots: ScreenshotSummary{
-			Command: commandLabel,
-			Output:  filepath.Join(designDir, "capture-result.json"),
-		},
+		Screenshots: ScreenshotSummary{Command: command, Output: filepath.Join(designDir, "capture-result.json")},
 	}
 	summaryPath := filepath.Join(packDir, "pack.json")
 	if options.Resume {
-		if previous, readErr := ReadPackSummary(packDir); readErr == nil {
+		if previous, err := ReadPackSummary(packDir); err == nil {
 			summary.PreviousRun = previous
 		}
 	}
@@ -195,264 +168,453 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 		return summary, err
 	}
 	started := time.Now()
+	finish := func(err error) (PackSummary, error) { return finishPack(summary, summaryPath, started, err) }
 	logf(options.Log, "[pack] %d 个画板；D2C 与高分辨率截图串行执行", len(manifest.Targets))
 
-	scanResults := make([]PackResult, 0, len(manifest.Targets))
-	screenResults := make([]PackResult, 0, len(manifest.Targets))
-	complete := make(map[string]bool, len(manifest.Targets))
-	resolvedTargets := make(map[string]Target, len(manifest.Targets))
-	needScan := false
-	needScreens := false
-	for _, target := range manifest.Targets {
-		dir := filepath.Join(scanDir, target.DirName())
-		if options.Resume {
-			if resolved, ok := verifiedCaptureTarget(packDir, dir, target, config.Browser.ShareURL); ok {
-				complete[target.ID] = true
-				resolvedTargets[target.ID] = resolved
+	cached := make([]bool, len(manifest.Targets))
+	if options.Resume {
+		fresh := len(manifest.Targets)
+		for i, target := range manifest.Targets {
+			if resolved, ok := verifiedCaptureTarget(packDir, filepath.Join(scanDir, target.DirName()), target, shareURL); ok {
+				manifest.Targets[i], cached[i] = resolved, true
+				fresh--
 			}
 		}
-		if !complete[target.ID] {
-			needScan = true
-			if !options.SkipScreens {
-				needScreens = true
-			}
+		if fresh == 0 {
+			return finish(fmt.Errorf("全部结果均来自 resume，没有执行新的采集或截图"))
 		}
 	}
-	for index, target := range manifest.Targets {
-		if resolved, ok := resolvedTargets[target.ID]; ok {
-			manifest.Targets[index] = resolved
-		}
+	width, height, err := ParseSize(options.Viewport)
+	if err != nil {
+		return finish(fmt.Errorf("viewport: %w", err))
 	}
-	summary.Targets = manifest.Targets
-	summary.Scan.Workers[0].Targets = manifest.Targets
-	if !needScan && !needScreens {
-		return finishPack(summary, summaryPath, started, fmt.Errorf("全部结果均来自 resume，没有执行新的采集或截图"))
+	backend := options.backend
+	if backend == nil && options.Automation != nil {
+		backend = options.Automation
 	}
-	var automation captureBackend
-	ownsAutomation := false
-	if needScan || needScreens {
-		viewport := options.Viewport
-		if viewport == "" {
-			viewport = manifest.Viewport
-		}
-		width, height, sizeErr := ParseSize(viewport)
-		if sizeErr != nil {
-			return finishPack(summary, summaryPath, started, fmt.Errorf("viewport: %w", sizeErr))
-		}
-		tag := options.Tag
-		if tag == "" {
-			tag = "pack"
-		}
-		if options.backend != nil {
-			automation = options.backend
-		} else if options.Automation != nil {
-			automation = options.Automation
-		} else {
-			for _, target := range manifest.Targets {
-				if tw, th, tErr := ParseSize(target.Size); tErr == nil {
-					width, height = RequiredCaptureViewport(width, height, tw, th)
-				}
+
+	// Zero-Browser D2C stage: fetch FIC_DOCUMENT once via WebSocket/cache and run pure-Go
+	// KiwiToDSL + direct HTTP dsl2code. Avoids launching Chrome for --skip-screens and
+	// enables 100% zero-browser native Metal-GL screenshots via FusionCore.wasm!
+	var zbDoc *KiwiDoc
+	var zbDocPath string
+	var zbFileKey string
+	zbReady := false
+	transientDoc := options.PreloadedDoc == nil && options.NativePool == nil
+	if options.ZeroBrowserD2C && options.backend == nil {
+		if options.PreloadedDoc != nil {
+			zbDoc = options.PreloadedDoc
+			zbDocPath = options.PreloadedDocPath
+			zbFileKey = options.PreloadedFileKey
+			zbReady = true
+		} else if docRes, zbErr := FetchDocumentZeroBrowser(ctx, config, options.Auth, shareURL, ZeroBrowserDocOptions{
+			NoCache:       options.NoCache,
+			Offline:       options.Offline,
+			Transient:     transientDoc,
+			PrecheckedRev: options.PrecheckedRev,
+		}); zbErr == nil && docRes != nil && docRes.Doc != nil {
+			zbDoc = docRes.Doc
+			zbDocPath = docRes.CachePath
+			zbFileKey = docRes.Revision.FileKey
+			zbReady = true
+			logf(options.Log, "[zero-browser] 已就绪 Kiwi 文档（%d 节点, cache=%v, %dms）", len(zbDoc.Nodes), docRes.CacheHit, docRes.TotalMS)
+		} else if zbErr != nil {
+			if options.RequireNative {
+				return finish(fmt.Errorf("零浏览器文档获取失败：%w", zbErr))
 			}
-			automation, err = Open(ctx, config, options.Auth, OpenOptions{
-				Tag: tag, Headless: options.Headless,
-				Viewport: &cdp.Viewport{Width: width, Height: height, DeviceScaleFactor: 1},
-			})
-			if err != nil {
-				return finishPack(summary, summaryPath, started, err)
-			}
-			ownsAutomation = true
-		}
-		if ownsAutomation && !options.KeepAutomation {
-			if closer, ok := automation.(interface{ Close() }); ok {
-				defer closer.Close()
-			}
+			logf(options.Log, "[zero-browser] Kiwi 拉取回退浏览器：%v", zbErr)
 		}
 	}
 
-	var firstErr error
-	selectedPage := ""
-	selectPage := func(target Target) error {
-		if target.Page == "" || target.Page == selectedPage {
-			return nil
+	if backend == nil && !zbReady {
+		if options.RequireNative {
+			return finish(fmt.Errorf("没有可用的零浏览器文档"))
 		}
-		selector, ok := any(automation).(capturePageSelector)
-		if !ok {
-			return fmt.Errorf("manifest 指定 page=%q，但当前运行时不支持真实 SelectPage；拒绝忽略页面定位", target.Page)
-		}
-		if err := selector.SelectPage(ctx, target.Page); err != nil {
-			return fmt.Errorf("选择页面 %q 失败：%w", target.Page, err)
-		}
-		selectedPage = target.Page
-		return nil
-	}
-	for targetIndex := range manifest.Targets {
-		target := manifest.Targets[targetIndex]
-		targetStart := time.Now()
-		dir := filepath.Join(scanDir, target.DirName())
-		if complete[target.ID] {
-			target = resolvedTargets[target.ID]
-			manifest.Targets[targetIndex] = target
-			summary.Targets = manifest.Targets
-			summary.Scan.Workers[0].Targets = manifest.Targets
-			result := PackResult{Name: target.Name, ID: target.ID, Size: target.Size,
-				OK: true, Skipped: true, Raw: filepath.Join(dir, "raw.txt")}
-			scanResults = append(scanResults, result)
-			logf(options.Log, "↷ %s 已有 epoch/hash 绑定的完整证据对，跳过", target.Name)
-			continue
-		}
-		if err := os.Remove(capturePairPath(dir)); err != nil && !os.IsNotExist(err) {
-			scanResults = append(scanResults, PackResult{
-				Name: target.Name, ID: target.ID, Size: target.Size, Error: err.Error(),
-			})
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		result := PackResult{Name: target.Name, ID: target.ID, Size: target.Size}
-		if err := selectPage(target); err != nil {
-			result.Error = err.Error()
-			scanResults = append(scanResults, result)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("%s: %w", target.Name, err)
-			}
-			continue
-		}
-		capture, captureErr := automation.CaptureD2C(ctx, target, time.Duration(config.Capture.TimeoutSeconds)*time.Second)
-		if captureErr != nil {
-			result.Error = captureErr.Error()
-			result.Duration = time.Since(targetStart).Milliseconds()
-			scanResults = append(scanResults, result)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("%s: %w", target.Name, captureErr)
-			}
-			logf(options.Log, "✗ %s: %v", target.Name, captureErr)
-			continue
-		}
-		if target.IsAutoSize() {
-			if resolved, sizeErr := target.ResolveInferredSize(capture.InferredWidth, capture.InferredHeight); sizeErr == nil {
-				target = resolved
-				result.Size = target.Size
-				logf(options.Log, "ℹ %s 自动推导逻辑尺寸为 %s", target.Name, target.Size)
-			} else {
-				logf(options.Log, "⚠ %s %v", target.Name, sizeErr)
-			}
-		}
-		manifest.Targets[targetIndex] = target
-		summary.Targets = manifest.Targets
-		summary.Scan.Workers[0].Targets = manifest.Targets
-		if writeErr := writeCaptureDir(dir, target, capture); writeErr != nil {
-			result.Error = writeErr.Error()
-			result.Duration = time.Since(targetStart).Milliseconds()
-			scanResults = append(scanResults, result)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("%s: %w", target.Name, writeErr)
-			}
-			continue
-		}
-		result.OK = true
-		result.Raw = filepath.Join(dir, "raw.txt")
-		result.SHA256 = capture.Package.CombinedHash
-		result.Duration = time.Since(targetStart).Milliseconds()
-		scanResults = append(scanResults, result)
-		logf(options.Log, "✓ %s D2C（%dms）", target.Name, result.Duration)
-	}
-	summary.Scan.Workers[0].Result = processResult(scanResults, "scan-failed")
-	decoratePackResults(scanResults)
-	if err := report.WriteJSON(summary.Scan.Workers[0].Output, scanResults); err != nil && firstErr == nil {
-		firstErr = err
-	}
-
-	scanFailed := summary.Scan.Workers[0].Result == nil || summary.Scan.Workers[0].Result.Status != 0
-	if options.SkipScreens {
-		summary.Screenshots.Result = &ProcessResult{Status: 1, Skipped: true, Reason: "skip-screens"}
-	} else if scanFailed {
-		summary.Screenshots.Result = &ProcessResult{Status: 1, Skipped: true, Reason: "scan-failed"}
-	} else {
 		for _, target := range manifest.Targets {
-			targetStart := time.Now()
-			outPath := filepath.Join(designDir, target.PNGName())
-			result := PackResult{Name: target.Name, ID: target.ID, Size: target.Size, Out: outPath}
-			if complete[target.ID] {
-				result.OK = true
-				result.Skipped = true
-				screenResults = append(screenResults, result)
+			if tw, th, err := ParseSize(target.Size); err == nil {
+				width, height = RequiredCaptureViewport(width, height, tw, th)
+			}
+		}
+		browser, err := Open(ctx, config, options.Auth, OpenOptions{
+			Tag: cmp.Or(options.Tag, "pack"), Headless: options.Headless,
+			Viewport: &cdp.Viewport{Width: width, Height: height, DeviceScaleFactor: 1},
+		})
+		if err != nil {
+			return finish(err)
+		}
+		defer browser.Close()
+		backend = browser
+	}
+
+	// Pre-collect subtree image hashes & web font families before D2C so we can overlap
+	// native Metal-GL FusionCore.wasm boot + image/font CDN caching with D2C HTTP calls!
+	var (
+		nativePool         *NativeRenderPool
+		ownNativePool      *NativeRenderPool
+		targetImageHashes  map[string][]string
+		targetFontFamilies map[string][]string
+		warmWG             sync.WaitGroup
+	)
+	if zbDoc != nil {
+		targetImageHashes = make(map[string][]string, len(manifest.Targets))
+		targetFontFamilies = make(map[string][]string, len(manifest.Targets))
+		var allHashes []string
+		var allFamilies []string
+		for i, target := range manifest.Targets {
+			if cached[i] {
 				continue
 			}
-			scanOK := false
-			for _, scanResult := range scanResults {
-				if scanResult.ID == target.ID && scanResult.OK && !scanResult.Skipped {
-					scanOK = true
-					break
+			if hashes := CollectSubtreeImageHashes(zbDoc, target.ID); len(hashes) > 0 {
+				targetImageHashes[target.ID] = hashes
+				allHashes = append(allHashes, hashes...)
+			}
+			if fams := CollectSubtreeFontFamilies(zbDoc, target.ID); len(fams) > 0 {
+				targetFontFamilies[target.ID] = fams
+				allFamilies = append(allFamilies, fams...)
+			}
+		}
+		if !options.SkipScreens && backend == nil && options.ZeroBrowserD2C && fileExistsNonEmpty(zbDocPath) {
+			if options.NativePool != nil {
+				nativePool = options.NativePool
+			} else if p, pErr := NewNativeRenderPool(config); pErr == nil {
+				ownNativePool = p
+				nativePool = p
+			} else {
+				if options.RequireNative {
+					return finish(pErr)
 				}
+				logf(options.Log, "[native-gl] 不可用，回退浏览器截图：%v", pErr)
 			}
-			if !scanOK {
-				continue
+		}
+		if nativePool != nil {
+			warmWG.Add(1)
+			go func() {
+				defer warmWG.Done()
+				_ = nativePool.WarmUp(ctx, zbFileKey, zbDocPath, options.Offline, nil)
+			}()
+			if len(allHashes) > 0 {
+				warmWG.Add(1)
+				go func() {
+					defer warmWG.Done()
+					_ = EnsureCachedImages(ctx, config, options.Auth, allHashes, options.Offline)
+				}()
+			}
+			if len(allFamilies) > 0 {
+				warmWG.Add(1)
+				go func() {
+					defer warmWG.Done()
+					_, shas := BuildWebFontCatalogSubset(allFamilies)
+					if len(shas) > 0 {
+						_ = EnsureCachedFonts(ctx, config, shas, options.Offline)
+					}
+				}()
+			}
+		}
+	}
+	defer func() {
+		warmWG.Wait()
+		if ownNativePool != nil {
+			ownNativePool.Close()
+		}
+	}()
+
+	var chromeFallbackMu sync.Mutex
+	var fallbackBrowsers []*Automation
+	defer func() {
+		for _, br := range fallbackBrowsers {
+			br.Close()
+		}
+	}()
+
+	d2cWorkers := 1
+	if zbReady && zbDoc != nil && !options.Serial && options.Workers > 1 && len(manifest.Targets) > 1 {
+		d2cWorkers = options.Workers
+	}
+	scans, scanStatus, scanErr := runCaptureStageParallel(manifest.Targets, cached, d2cWorkers, options.Log, "D2C", "scan-failed", func(target *Target, result *PackResult) error {
+		dir := filepath.Join(scanDir, target.DirName())
+		if !result.Skipped {
+			// Invalidate the old pair before attempting any new D2C for this target.
+			if err := os.Remove(capturePairPath(dir)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			var capture D2CCapture
+			var err error
+			if zbReady && zbDoc != nil {
+				dslRes, dslErr := KiwiToDSL(zbDoc, target.ID)
+				if dslErr != nil {
+					var secErr *SectionNodesError
+					if errors.As(dslErr, &secErr) {
+						return dslErr
+					}
+					err = dslErr
+				} else {
+					if target.Page == "" && dslRes.PageName != "" {
+						target.Page = dslRes.PageName
+					}
+					if len(target.ExpandPath) == 0 && target.ExpandID == "" && len(dslRes.ExpandPath) > 0 {
+						target.ExpandPath = dslRes.ExpandPath
+					}
+					capture, err = CallDSL2CodeZeroBrowser(ctx, config, options.Auth, shareURL, target.ID, dslRes, ZeroBrowserD2COptions{
+						Language: options.Language,
+					})
+				}
+				if err != nil {
+					if options.RequireNative {
+						return err
+					}
+					chromeFallbackMu.Lock()
+					if backend == nil {
+						for _, t2 := range manifest.Targets {
+							if tw, th, sErr := ParseSize(t2.Size); sErr == nil {
+								width, height = RequiredCaptureViewport(width, height, tw, th)
+							}
+						}
+						if br, oErr := Open(ctx, config, options.Auth, OpenOptions{
+							Tag: cmp.Or(options.Tag, "pack"), Headless: options.Headless,
+							Viewport: &cdp.Viewport{Width: width, Height: height, DeviceScaleFactor: 1},
+						}); oErr == nil {
+							fallbackBrowsers = append(fallbackBrowsers, br)
+							backend = br
+						}
+					}
+					if backend != nil {
+						logf(options.Log, "⚠ %s 零浏览器 D2C 回退浏览器：%v", target.Name, err)
+						capture, err = backend.CaptureD2C(ctx, *target, time.Duration(options.TimeoutSeconds)*time.Second)
+					}
+					chromeFallbackMu.Unlock()
+				}
+			} else {
+				capture, err = backend.CaptureD2C(ctx, *target, time.Duration(options.TimeoutSeconds)*time.Second)
+			}
+			if err != nil {
+				return err
 			}
 			if target.IsAutoSize() {
-				_, sizeErr := target.ResolveInferredSize(0, 0)
-				sizeErr = fmt.Errorf("D2C 已保存 JSX/CSS，但截图未执行：%w", sizeErr)
-				result.Error = sizeErr.Error()
-				screenResults = append(screenResults, result)
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s 截图：%w", target.Name, sizeErr)
+				resolved, err := target.ResolveInferredSize(capture.InferredWidth, capture.InferredHeight)
+				if err == nil {
+					*target = resolved
+					logf(options.Log, "ℹ %s 自动推导逻辑尺寸为 %s", target.Name, target.Size)
+				} else {
+					logf(options.Log, "⚠ %s %v", target.Name, err)
 				}
-				logf(options.Log, "✗ %s 截图: %v", target.Name, sizeErr)
-				continue
 			}
-			if err := selectPage(target); err != nil {
+			if err := SaveCaptureDirectory(dir, *target, capture); err != nil {
+				return err
+			}
+			result.SHA256 = capture.Package.CombinedHash
+		} else {
+			logf(options.Log, "↷ %s 已有 epoch/hash 绑定的完整证据对，跳过", target.Name)
+		}
+		result.Raw = filepath.Join(dir, "raw.txt")
+		return nil
+	})
+	worker := &summary.Scan.Workers[0]
+	worker.Result = scanStatus
+	firstErr := cmp.Or(scanErr, report.WriteJSON(worker.Output, scans))
+	if options.SkipScreens || scanStatus.Status != 0 {
+		reason, cause := "scan-failed", fmt.Errorf("D2C 扫描失败")
+		if options.SkipScreens {
+			reason, cause = "skip-screens", fmt.Errorf("截图失败")
+		}
+		summary.Screenshots.Result = &ProcessResult{Status: 1, Skipped: true, Reason: reason}
+		return finish(cmp.Or(firstErr, cause))
+	}
+
+	if zbDoc != nil && transientDoc {
+		zbDoc = nil
+		debug.FreeOSMemory()
+	}
+	// If nativePool was warmed concurrently during D2C, wait for pre-warmed images/fonts/worker.
+	warmWG.Wait()
+
+	var lazyBrowser *Automation
+	ensureChromeBackend := func() (captureBackend, error) {
+		if backend != nil {
+			return backend, nil
+		}
+		for _, target := range manifest.Targets {
+			if tw, th, err := ParseSize(target.Size); err == nil {
+				width, height = RequiredCaptureViewport(width, height, tw, th)
+			}
+		}
+		browser, err := Open(ctx, config, options.Auth, OpenOptions{
+			Tag: cmp.Or(options.Tag, "pack"), Headless: options.Headless,
+			Viewport: &cdp.Viewport{Width: width, Height: height, DeviceScaleFactor: 1},
+		})
+		if err != nil {
+			return nil, err
+		}
+		lazyBrowser = browser
+		backend = browser
+		for id, hashes := range targetImageHashes {
+			browser.SetBoardImageHashes(id, hashes)
+		}
+		return backend, nil
+	}
+	defer func() {
+		if lazyBrowser != nil {
+			lazyBrowser.Close()
+		}
+	}()
+
+	if backend != nil {
+		if hashSetter, ok := backend.(interface{ SetBoardImageHashes(string, []string) }); ok {
+			for id, hashes := range targetImageHashes {
+				hashSetter.SetBoardImageHashes(id, hashes)
+			}
+		}
+	}
+
+	// A successful scan stage already guarantees D2C for every uncached target.
+	screens, screenStatus, screenErr := runCaptureStage(manifest.Targets, cached, options.Log, "截图", "screenshot-failed", func(target *Target, result *PackResult) error {
+		result.Out = filepath.Join(designDir, target.PNGName())
+		if result.Skipped {
+			return nil
+		}
+		if target.IsAutoSize() {
+			_, err := target.ResolveInferredSize(0, 0)
+			return fmt.Errorf("D2C 已保存 JSX/CSS，但截图未执行：%w", err)
+		}
+		if nativePool != nil {
+			tw, th, sizeErr := ParseSize(target.Size)
+			if sizeErr == nil {
+				rawPath, nRes, nErr := nativePool.CaptureBoardPNGWithFonts(
+					ctx, options.Auth, zbFileKey, zbDocPath,
+					*target, targetImageHashes[target.ID], targetFontFamilies[target.ID],
+					result.Out, tw, th, options.Offline, options.Log,
+				)
+				if nErr == nil {
+					logf(options.Log, "⚡ %s 零浏览器原生 GPU 渲染完成（%dx%d, %dB, boot=%dms, export=%dms, warm=%v, %s）",
+						target.Name, nRes.Width, nRes.Height, nRes.Bytes, nRes.BootMS, nRes.ExportMS, nRes.WarmHit, nRes.Renderer)
+					result.Raw = rawPath
+					var pairErr error
+					result.SHA256, pairErr = writeCapturePair(*target, shareURL, filepath.Join(scanDir, target.DirName()), result.Out, rawPath)
+					return pairErr
+				}
+				if options.RequireNative || !isNativeRenderFallbackErr(nErr) {
+					return nErr
+				}
+				logf(options.Log, "⚠ %s 原生 GPU 渲染回退浏览器：%v", target.Name, nErr)
+			}
+		}
+		if options.RequireNative {
+			return fmt.Errorf("缺少原生渲染池、Kiwi 文档文件或有效画板尺寸")
+		}
+		b, err := ensureChromeBackend()
+		if err != nil {
+			return err
+		}
+		rawPath, err := b.CaptureScreenshot(ctx, *target, result.Out)
+		if err != nil {
+			return err
+		}
+		result.Raw = rawPath
+		result.SHA256, err = writeCapturePair(*target, shareURL, filepath.Join(scanDir, target.DirName()), result.Out, rawPath)
+		return err
+	})
+	summary.Screenshots.Result = screenStatus
+	writeErr := report.WriteJSON(summary.Screenshots.Output, map[string]any{
+		"schemaVersion": version.SchemaVersion,
+		"toolVersion":   version.Version,
+		"metricVersion": version.MetricVersion,
+		"results":       screens,
+	})
+	return finish(cmp.Or(firstErr, screenErr, writeErr))
+}
+
+// runCaptureStage keeps the two passes' report order, status and first error in sync.
+// Failed targets do not prevent the same stage from recording remaining targets.
+func runCaptureStage(targets []Target, cached []bool, log io.Writer, name, failure string, run func(*Target, *PackResult) error) ([]PackResult, *ProcessResult, error) {
+	return runCaptureStageParallel(targets, cached, 1, log, name, failure, run)
+}
+
+func runCaptureStageParallel(targets []Target, cached []bool, workers int, log io.Writer, name, failure string, run func(*Target, *PackResult) error) ([]PackResult, *ProcessResult, error) {
+	results := make([]PackResult, len(targets))
+	status := &ProcessResult{}
+	if workers <= 1 || len(targets) <= 1 {
+		var firstErr error
+		for i := range targets {
+			target, result := &targets[i], &results[i]
+			*result = PackResult{
+				SchemaVersion: version.SchemaVersion,
+				ToolVersion:   version.Version,
+				MetricVersion: version.MetricVersion,
+				Name:          target.Name,
+				ID:            target.ID,
+				Skipped:       cached[i],
+			}
+			started := time.Now()
+			err := run(target, result)
+			result.Size, result.OK = target.Size, err == nil
+			if !result.Skipped {
+				result.Duration = time.Since(started).Milliseconds()
+				status.DurationMS += result.Duration
+			}
+			if err != nil {
 				result.Error = err.Error()
-				screenResults = append(screenResults, result)
+				status.Status, status.Reason = 1, failure
 				if firstErr == nil {
-					firstErr = fmt.Errorf("%s 截图：%w", target.Name, err)
+					firstErr = fmt.Errorf("%s %s：%w", target.Name, name, err)
 				}
-				continue
+				logf(log, "✗ %s %s：%v", target.Name, name, err)
+			} else if !result.Skipped {
+				logf(log, "✓ %s %s（%dms）", target.Name, name, result.Duration)
 			}
-			rawPath, screenErr := automation.CaptureScreenshot(ctx, target, outPath)
-			if screenErr != nil {
-				result.Error = screenErr.Error()
-				result.Duration = time.Since(targetStart).Milliseconds()
-				screenResults = append(screenResults, result)
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s 截图：%w", target.Name, screenErr)
-				}
-				logf(options.Log, "✗ %s 截图: %v", target.Name, screenErr)
-				continue
-			}
-			result.OK = true
-			result.Raw = rawPath
-			result.Duration = time.Since(targetStart).Milliseconds()
-			result.SHA256, _ = FileSHA256(outPath)
-			screenResults = append(screenResults, result)
-			if pairErr := writeCapturePair(target, config.Browser.ShareURL, dirForTarget(scanDir, target), outPath, rawPath); pairErr != nil {
-				result.OK = false
-				result.Error = pairErr.Error()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s 证据对写入失败：%w", target.Name, pairErr)
-				}
-				screenResults[len(screenResults)-1] = result
-				continue
-			}
-			logf(options.Log, "✓ %s 截图（%dms）", target.Name, result.Duration)
 		}
-		summary.Screenshots.Result = processResult(screenResults, "screenshot-failed")
-		decoratePackResults(screenResults)
-		if err := report.WriteJSON(summary.Screenshots.Output, map[string]any{
-			"schemaVersion": version.SchemaVersion,
-			"toolVersion":   version.Version,
-			"metricVersion": version.MetricVersion,
-			"results":       screenResults,
-		}); err != nil && firstErr == nil {
-			firstErr = err
+		return results, status, firstErr
+	}
+
+	errs := make([]error, len(targets))
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	var logMu sync.Mutex
+	stageStart := time.Now()
+	for i := range targets {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			target, result := &targets[idx], &results[idx]
+			*result = PackResult{
+				SchemaVersion: version.SchemaVersion,
+				ToolVersion:   version.Version,
+				MetricVersion: version.MetricVersion,
+				Name:          target.Name,
+				ID:            target.ID,
+				Skipped:       cached[idx],
+			}
+			started := time.Now()
+			err := run(target, result)
+			result.Size, result.OK = target.Size, err == nil
+			if !result.Skipped {
+				result.Duration = time.Since(started).Milliseconds()
+			}
+			if err != nil {
+				result.Error = err.Error()
+				errs[idx] = fmt.Errorf("%s %s：%w", target.Name, name, err)
+				logMu.Lock()
+				logf(log, "✗ %s %s：%v", target.Name, name, err)
+				logMu.Unlock()
+			} else if !result.Skipped {
+				logMu.Lock()
+				logf(log, "✓ %s %s（%dms）", target.Name, name, result.Duration)
+				logMu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	status.DurationMS = time.Since(stageStart).Milliseconds()
+	var firstErr error
+	for i := range errs {
+		if errs[i] != nil {
+			status.Status, status.Reason = 1, failure
+			if firstErr == nil {
+				firstErr = errs[i]
+			}
 		}
 	}
-	if summary.Scan.Workers[0].Result.Status != 0 && firstErr == nil {
-		firstErr = fmt.Errorf("D2C 扫描失败")
-	}
-	if summary.Screenshots.Result != nil && summary.Screenshots.Result.Status != 0 && firstErr == nil {
-		firstErr = fmt.Errorf("截图失败")
-	}
-	return finishPack(summary, summaryPath, started, firstErr)
+	return results, status, firstErr
 }
 
 func resolvePackDir(outRoot, explicit string, resume bool) (string, error) {
@@ -464,113 +626,57 @@ func resolvePackDir(outRoot, explicit string, resume bool) (string, error) {
 		return path, os.MkdirAll(path, 0o755)
 	}
 	if resume {
-		entries, err := os.ReadDir(outRoot)
+		entries, err := os.ReadDir(outRoot) // ReadDir returns entries sorted by name.
 		if err == nil {
-			names := make([]string, 0)
-			for _, entry := range entries {
+			for _, entry := range slices.Backward(entries) {
 				if entry.IsDir() && strings.HasPrefix(entry.Name(), "pack-") {
-					names = append(names, entry.Name())
+					return filepath.Join(outRoot, entry.Name()), nil
 				}
-			}
-			if len(names) > 0 {
-				sort.Strings(names)
-				return filepath.Join(outRoot, names[len(names)-1]), nil
 			}
 		}
 	}
 	return NewRunDir(outRoot)
 }
 
-func writeCaptureDir(dir string, target Target, capture D2CCapture) error {
-	if strings.TrimSpace(capture.Package.JSX) == "" || strings.TrimSpace(capture.Package.CSS) == "" {
+func validateCaptureCode(jsx, css []byte, target Target, binding Binding, source, digest string) error {
+	if len(bytes.TrimSpace(jsx)) == 0 || len(bytes.TrimSpace(css)) == 0 {
 		return fmt.Errorf("拒绝写入空 JSX/CSS")
 	}
-	if err := capture.Package.Binding.Validate(); err != nil {
+	if err := binding.Validate(); err != nil {
 		return err
 	}
-	if capture.Package.Binding.BoardID != target.ID || capture.Package.Source != "dsl2code-response" ||
-		capture.Package.CombinedHash != SHA256Bytes([]byte(capture.Package.JSX), []byte(capture.Package.CSS)) {
-		return fmt.Errorf("D2C 画板、来源或内容 hash 不匹配，拒绝写入")
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	if err := securefs.WriteFileAtomic(filepath.Join(dir, "raw.txt"), []byte(capture.Package.JSX), 0o644); err != nil {
-		return err
-	}
-	if err := securefs.WriteFileAtomic(filepath.Join(dir, "raw.css"), []byte(capture.Package.CSS), 0o644); err != nil {
-		return err
-	}
-	meta := NewCaptureMeta(target, capture.Package, time.Now().UTC().Format(time.RFC3339Nano))
-	if err := report.WriteJSON(filepath.Join(dir, "meta.json"), meta); err != nil {
-		return err
+	if binding.BoardID != target.ID || source != "dsl2code-response" || digest != SHA256Bytes(jsx, css) {
+		return fmt.Errorf("D2C 画板、来源或内容 hash 不匹配")
 	}
 	return nil
 }
 
 func SaveCaptureDirectory(dir string, target Target, capture D2CCapture) error {
-	return writeCaptureDir(dir, target, capture)
-}
-
-func ReadPackSummary(packDir string) (PackSummary, error) {
-	raw, err := os.ReadFile(filepath.Join(packDir, "pack.json"))
-	if err != nil {
-		return PackSummary{}, err
+	pkg := capture.Package
+	jsx, css := []byte(pkg.JSX), []byte(pkg.CSS)
+	if err := validateCaptureCode(jsx, css, target, pkg.Binding, pkg.Source, pkg.CombinedHash); err != nil {
+		return err
 	}
-	var summary PackSummary
-	if err := json.Unmarshal(raw, &summary); err != nil {
-		return PackSummary{}, fmt.Errorf("pack.json 损坏：%w", err)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
-	if summary.Status == "" {
-		return PackSummary{}, fmt.Errorf("pack.json 缺少 status")
+	if err := securefs.WriteFileAtomic(filepath.Join(dir, "raw.txt"), jsx, 0o644); err != nil {
+		return err
 	}
-	return summary, nil
-}
-
-func verifyCaptureDir(dir string, target Target, requirePNG bool) bool {
-	raw, err := os.ReadFile(filepath.Join(dir, "raw.txt"))
-	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
-		return false
+	if err := securefs.WriteFileAtomic(filepath.Join(dir, "raw.css"), css, 0o644); err != nil {
+		return err
 	}
-	css, err := os.ReadFile(filepath.Join(dir, "raw.css"))
-	if err != nil || len(strings.TrimSpace(string(css))) == 0 {
-		return false
+	if len(capture.RawDSL) > 0 {
+		if err := securefs.WriteFileAtomic(filepath.Join(dir, "dsl.json"), capture.RawDSL, 0o644); err != nil {
+			return err
+		}
+		if spec, err := BuildDesignSpec(capture.RawDSL); err == nil && spec != nil {
+			_ = report.WriteJSON(filepath.Join(dir, "design-spec.json"), spec)
+			_ = securefs.WriteFileAtomic(filepath.Join(dir, "design-spec.md"), []byte(FormatDesignSpecMarkdown(spec)), 0o644)
+		}
 	}
-	metaRaw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
-	if err != nil {
-		return false
-	}
-	var meta CaptureMeta
-	if err := json.Unmarshal(metaRaw, &meta); err != nil {
-		return false
-	}
-	if meta.Name != target.Name || meta.ID != target.ID ||
-		meta.ExportSource != "dsl2code-response" || meta.SHA256 == "" {
-		return false
-	}
-	binding := Binding{TargetID: meta.TargetID, RequestID: meta.RequestID, BoardID: meta.BoardID, CaptureEpoch: meta.CaptureEpoch}
-	if err := binding.Validate(); err != nil || binding.BoardID != target.ID {
-		return false
-	}
-	digest := SHA256Bytes(raw, css)
-	if digest != meta.SHA256 {
-		return false
-	}
-	if requirePNG {
-		// raw.txt/raw.css and meta.json are the D2C scan evidence. A PNG is not
-		// required in the scan directory; shot.png is optional diagnostic output.
-		_ = requirePNG
-	}
-	return true
-}
-
-func verifyScreenshot(path string, target Target) bool {
-	width, height, err := ParseSize(target.Size)
-	if err != nil {
-		return false
-	}
-	_, err = imageops.ValidatePNG(path, width, height)
-	return err == nil
+	meta := NewCaptureMeta(target, pkg, time.Now().UTC().Format(time.RFC3339Nano))
+	return report.WriteJSON(filepath.Join(dir, "meta.json"), meta)
 }
 
 const capturePairSchemaVersion = 1
@@ -600,63 +706,70 @@ func capturePairPath(dir string) string {
 	return filepath.Join(dir, "pair.json")
 }
 
-func dirForTarget(root string, target Target) string {
-	return filepath.Join(root, target.DirName())
-}
-
 func documentSHA256(shareURL string) string {
 	return SHA256Bytes([]byte(strings.TrimSpace(shareURL)))
 }
 
-func writeCapturePair(target Target, shareURL, d2cDir, screenshotPath, rawScreenshotPath string) error {
-	metaPath := filepath.Join(d2cDir, "meta.json")
-	metaRaw, err := os.ReadFile(metaPath)
+func readCaptureCodeProof(dir string, target Target) (capturePairD2C, error) {
+	jsx, err := os.ReadFile(filepath.Join(dir, "raw.txt"))
 	if err != nil {
-		return err
+		return capturePairD2C{}, err
+	}
+	css, err := os.ReadFile(filepath.Join(dir, "raw.css"))
+	if err != nil {
+		return capturePairD2C{}, err
+	}
+	metaRaw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err != nil {
+		return capturePairD2C{}, err
 	}
 	var meta CaptureMeta
 	if err := json.Unmarshal(metaRaw, &meta); err != nil {
-		return err
+		return capturePairD2C{}, err
 	}
-	if !verifyCaptureDir(d2cDir, target, true) {
-		return fmt.Errorf("D2C 证据不完整，拒绝写入证据对")
+	binding := Binding{TargetID: meta.TargetID, RequestID: meta.RequestID, BoardID: meta.BoardID, CaptureEpoch: meta.CaptureEpoch}
+	if meta.Name != target.Name || meta.ID != target.ID {
+		return capturePairD2C{}, fmt.Errorf("D2C meta 与目标不匹配")
 	}
-	if !verifyScreenshot(screenshotPath, target) {
-		return fmt.Errorf("最终截图不完整，拒绝写入证据对")
+	if err := validateCaptureCode(jsx, css, target, binding, meta.ExportSource, meta.SHA256); err != nil {
+		return capturePairD2C{}, err
 	}
-	screenshotHash, err := FileSHA256(screenshotPath)
+	return capturePairD2C{
+		CaptureEpoch: meta.CaptureEpoch,
+		SHA256:       meta.SHA256,
+		MetaSHA256:   SHA256Bytes(metaRaw),
+		CapturedAt:   meta.CapturedAt,
+	}, nil
+}
+
+func readCaptureImageProof(target Target, screenshotPath, rawPath string) (capturePairScreenshot, error) {
+	width, height, err := ParseSize(target.Size)
 	if err != nil {
-		return err
+		return capturePairScreenshot{}, err
 	}
-	rawHash, err := FileSHA256(rawScreenshotPath)
+	if _, err := imageops.ValidatePNG(screenshotPath, width, height); err != nil {
+		return capturePairScreenshot{}, fmt.Errorf("最终截图不完整，拒绝写入证据对：%w", err)
+	}
+	digest, err := FileSHA256(screenshotPath)
 	if err != nil {
-		return err
+		return capturePairScreenshot{}, err
 	}
-	metaHash, err := FileSHA256(metaPath)
+	rawDigest, err := FileSHA256(rawPath)
+	return capturePairScreenshot{SHA256: digest, RawSHA256: rawDigest}, err
+}
+
+func writeCapturePair(target Target, shareURL, d2cDir, screenshotPath, rawPath string) (string, error) {
+	code, err := readCaptureCodeProof(d2cDir, target)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("D2C 证据不完整，拒绝写入证据对：%w", err)
 	}
-	pair := capturePair{
-		SchemaVersion: capturePairSchemaVersion,
-		Target:        target,
-		DocumentHash:  documentSHA256(shareURL),
-		D2C: capturePairD2C{
-			CaptureEpoch: meta.CaptureEpoch,
-			SHA256:       meta.SHA256,
-			MetaSHA256:   metaHash,
-			CapturedAt:   meta.CapturedAt,
-		},
-		Screenshot: capturePairScreenshot{
-			SHA256:     screenshotHash,
-			RawSHA256:  rawHash,
-			CapturedAt: time.Now().UTC().Format(time.RFC3339Nano),
-		},
+	image, err := readCaptureImageProof(target, screenshotPath, rawPath)
+	if err != nil {
+		return "", err
 	}
-	if pair.D2C.CaptureEpoch == "" || pair.D2C.SHA256 == "" ||
-		pair.D2C.MetaSHA256 == "" || pair.Screenshot.SHA256 == "" || pair.Screenshot.RawSHA256 == "" {
-		return fmt.Errorf("证据对缺少 epoch 或 hash")
-	}
-	return report.WriteJSON(capturePairPath(d2cDir), pair)
+	image.CapturedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	pair := capturePair{SchemaVersion: capturePairSchemaVersion, Target: target, DocumentHash: documentSHA256(shareURL), D2C: code, Screenshot: image}
+	return image.SHA256, report.WriteJSON(capturePairPath(d2cDir), pair)
 }
 
 func verifyCapturePair(packDir, d2cDir string, target Target, shareURL string) bool {
@@ -670,98 +783,49 @@ func verifiedCaptureTarget(packDir, d2cDir string, target Target, shareURL strin
 		return Target{}, false
 	}
 	var pair capturePair
-	if err := json.Unmarshal(raw, &pair); err != nil {
+	if json.Unmarshal(raw, &pair) != nil || pair.SchemaVersion != capturePairSchemaVersion ||
+		!target.AcceptsResolved(pair.Target) || pair.DocumentHash != documentSHA256(shareURL) {
 		return Target{}, false
 	}
-	if pair.SchemaVersion != capturePairSchemaVersion || !target.AcceptsResolved(pair.Target) ||
-		pair.DocumentHash != documentSHA256(shareURL) {
-		return Target{}, false
-	}
-	if pair.D2C.CaptureEpoch == "" || pair.D2C.SHA256 == "" || pair.D2C.MetaSHA256 == "" ||
-		pair.Screenshot.SHA256 == "" || pair.Screenshot.RawSHA256 == "" {
-		return Target{}, false
-	}
-	if !verifyCaptureDir(d2cDir, pair.Target, true) {
-		return Target{}, false
-	}
-	metaPath := filepath.Join(d2cDir, "meta.json")
-	metaHash, err := FileSHA256(metaPath)
-	if err != nil || metaHash != pair.D2C.MetaSHA256 {
-		return Target{}, false
-	}
-	metaRaw, err := os.ReadFile(metaPath)
-	if err != nil {
-		return Target{}, false
-	}
-	var meta CaptureMeta
-	if err := json.Unmarshal(metaRaw, &meta); err != nil {
-		return Target{}, false
-	}
-	if meta.CaptureEpoch != pair.D2C.CaptureEpoch || meta.SHA256 != pair.D2C.SHA256 {
+	code, err := readCaptureCodeProof(d2cDir, pair.Target)
+	if err != nil || code.MetaSHA256 != pair.D2C.MetaSHA256 || code.SHA256 != pair.D2C.SHA256 || code.CaptureEpoch != pair.D2C.CaptureEpoch {
 		return Target{}, false
 	}
 	screenshotPath := filepath.Join(packDir, "design", target.PNGName())
-	if !verifyScreenshot(screenshotPath, pair.Target) {
-		return Target{}, false
-	}
-	screenshotHash, err := FileSHA256(screenshotPath)
-	if err != nil || screenshotHash != pair.Screenshot.SHA256 {
-		return Target{}, false
-	}
-	rawScreenshotPath := strings.TrimSuffix(screenshotPath, filepath.Ext(screenshotPath)) + "-raw.png"
-	rawHash, err := FileSHA256(rawScreenshotPath)
-	if err != nil || rawHash != pair.Screenshot.RawSHA256 {
+	rawPath := strings.TrimSuffix(screenshotPath, filepath.Ext(screenshotPath)) + "-raw.png"
+	image, err := readCaptureImageProof(pair.Target, screenshotPath, rawPath)
+	if err != nil || image.SHA256 != pair.Screenshot.SHA256 || image.RawSHA256 != pair.Screenshot.RawSHA256 {
 		return Target{}, false
 	}
 	return pair.Target, true
-}
-
-func processResult(results []PackResult, reason string) *ProcessResult {
-	ok := len(results) > 0
-	var duration int64
-	for _, result := range results {
-		duration += result.Duration
-		if !result.OK {
-			ok = false
-		}
-	}
-	status := 0
-	if !ok {
-		status = 1
-	}
-	return &ProcessResult{Status: status, DurationMS: duration, Reason: func() string {
-		if ok {
-			return ""
-		}
-		return reason
-	}()}
-}
-
-func decoratePackResults(results []PackResult) {
-	for index := range results {
-		results[index].SchemaVersion = version.SchemaVersion
-		results[index].ToolVersion = version.Version
-		results[index].MetricVersion = version.MetricVersion
-	}
 }
 
 func finishPack(summary PackSummary, summaryPath string, started time.Time, err error) (PackSummary, error) {
 	summary.CompletedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	summary.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
-		summary.Status = "failed"
-		summary.Error = err.Error()
+		summary.Status, summary.Error = "failed", err.Error()
 	} else {
 		summary.Status = "ok"
 	}
-	if writeErr := report.WriteJSON(summaryPath, summary); writeErr != nil {
-		if err != nil {
-			return summary, fmt.Errorf("%w；写 pack.json 失败：%v", err, writeErr)
-		}
-		return summary, writeErr
+	writeErr := report.WriteJSON(summaryPath, summary)
+	if err != nil && writeErr != nil {
+		return summary, fmt.Errorf("%w；写 pack.json 失败：%v", err, writeErr)
 	}
+	return summary, cmp.Or(err, writeErr)
+}
+
+func ReadPackSummary(packDir string) (PackSummary, error) {
+	raw, err := os.ReadFile(filepath.Join(packDir, "pack.json"))
 	if err != nil {
-		return summary, err
+		return PackSummary{}, err
+	}
+	var summary PackSummary
+	if err := json.Unmarshal(raw, &summary); err != nil {
+		return PackSummary{}, fmt.Errorf("pack.json 损坏：%w", err)
+	}
+	if summary.Status == "" {
+		return PackSummary{}, fmt.Errorf("pack.json 缺少 status")
 	}
 	return summary, nil
 }

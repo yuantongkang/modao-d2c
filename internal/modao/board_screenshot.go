@@ -3,6 +3,8 @@ package modao
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -13,7 +15,7 @@ import (
 	"github.com/yuantongkang/modao-d2c/internal/imageops"
 )
 
-const boardSampleInterval = 250 * time.Millisecond
+const boardSampleInterval = 125 * time.Millisecond
 const boardStableWindow = 500 * time.Millisecond
 const boardScreenshotTimeout = 45 * time.Second
 
@@ -117,9 +119,86 @@ func decodeBoardScreenshot(raw []byte, width, height int) (boardScreenshot, erro
 	return boardScreenshot{raw: raw, board: board, rect: rect, hash: sha256.Sum256(board.Pix)}, nil
 }
 
+type canvasClipBounds struct {
+	clipX, clipY     int
+	editorX, editorY int
+	width, height    int
+	valid            bool
+}
+
+func (a *Automation) detectCanvasClip(ctx context.Context, minWidth, minHeight int) canvasClipBounds {
+	if a.Browser == nil || a.Page == nil || a.Editor == nil {
+		return canvasClipBounds{}
+	}
+	var canvas struct {
+		X int `json:"x"`
+		Y int `json:"y"`
+		W int `json:"w"`
+		H int `json:"h"`
+	}
+	if raw, err := a.Editor.Evaluate(ctx, `(() => {
+	  const c = document.querySelector('#fic-canvas') || document.querySelector('canvas');
+	  if (!c) return null;
+	  const r = c.getBoundingClientRect();
+	  return {x: Math.floor(r.x), y: Math.floor(r.y), w: Math.ceil(r.width), h: Math.ceil(r.height)};
+	})()`); err != nil || json.Unmarshal(raw, &canvas) != nil {
+		return canvasClipBounds{}
+	}
+	if canvas.W < minWidth+4 || canvas.H < minHeight+4 || canvas.X < 0 || canvas.Y < 0 {
+		return canvasClipBounds{}
+	}
+	var iframeOffset struct {
+		X int `json:"x"`
+		Y int `json:"y"`
+	}
+	if raw, err := a.Page.Evaluate(ctx, `(() => {
+	  const f = [...document.querySelectorAll('iframe')].find(n => (n.src || n.getAttribute('src') || '').includes('ps.modao.cc'));
+	  if (!f) return {x: 0, y: 0};
+	  const r = f.getBoundingClientRect();
+	  return {x: Math.round(r.x), y: Math.round(r.y)};
+	})()`); err == nil {
+		_ = json.Unmarshal(raw, &iframeOffset)
+	}
+	return canvasClipBounds{
+		clipX:   iframeOffset.X + canvas.X,
+		clipY:   iframeOffset.Y + canvas.Y,
+		editorX: canvas.X,
+		editorY: canvas.Y,
+		width:   canvas.W,
+		height:  canvas.H,
+		valid:   true,
+	}
+}
+
+func (a *Automation) captureBoardRawPNG(ctx context.Context, clip canvasClipBounds) ([]byte, image.Point, error) {
+	if clip.valid {
+		var resp struct {
+			Data string `json:"data"`
+		}
+		err := a.Page.Call(ctx, "Page.captureScreenshot", map[string]any{
+			"format": "png",
+			"clip": map[string]any{
+				"x":      clip.clipX,
+				"y":      clip.clipY,
+				"width":  clip.width,
+				"height": clip.height,
+				"scale":  1,
+			},
+		}, &resp)
+		if err == nil && resp.Data != "" {
+			if raw, decErr := base64.StdEncoding.DecodeString(resp.Data); decErr == nil && len(raw) > 0 {
+				return raw, image.Pt(clip.editorX, clip.editorY), nil
+			}
+		}
+	}
+	raw, err := a.Page.Screenshot(ctx, false)
+	return raw, image.Point{}, err
+}
+
 func (a *Automation) stableBoardScreenshot(ctx context.Context, target Target, width, height int, timeout time.Duration) (boardScreenshot, error) {
 	missingBlueBorderStreak := 0
 	shift2Retries := 0
+	clip := a.detectCanvasClip(ctx, width, height)
 	return collectStableBoard(ctx, timeout, boardSampleInterval, func(ctx context.Context) (boardScreenshot, error) {
 		state, err := readEditorReadiness(ctx, a.Editor)
 		if err != nil {
@@ -131,15 +210,34 @@ func (a *Automation) stableBoardScreenshot(ctx context.Context, target Target, w
 		if !state.Ready() || state.FontsStatus != "loaded" {
 			return boardScreenshot{}, fmt.Errorf("画板资源或字体尚未就绪")
 		}
+		// Guard fallback canvas captures against progressive mipmap blur right after Shift+2
+		// while embedded bitmap textures (/api/pix/image-url/) are still landing.
+		if settling, _ := a.evaluateBool(ctx, a.Editor, `(() => {
+		  const entries = performance.getEntriesByType('resource') || [];
+		  const now = performance.now();
+		  for (let i = entries.length - 1; i >= 0 && i >= entries.length - 40; i--) {
+		    const e = entries[i];
+		    if (!e || !e.name || !e.name.includes('/image-url/')) continue;
+		    if (e.responseEnd === 0 || (now - e.responseEnd) < 400) return true;
+		  }
+		  return false;
+		})()`); settling {
+			return boardScreenshot{}, fmt.Errorf("画板嵌入式图片纹理仍在解码")
+		}
 		if state.LayerSelected == nil || state.LayerSelected.ID != target.ID {
 			return boardScreenshot{}, fmt.Errorf("截图选中节点与目标 %s 不一致", target.ID)
 		}
-		raw, err := a.Page.Screenshot(ctx, false)
+		raw, offset, err := a.captureBoardRawPNG(ctx, clip)
 		if err != nil {
 			return boardScreenshot{}, err
 		}
 		frame, err := decodeBoardScreenshot(raw, width, height)
 		if err != nil {
+			if clip.valid {
+				// If a clipped frame ever triggers missing-border or aspect mismatch,
+				// immediately disable clipping and re-try full viewport on the next tick.
+				clip = canvasClipBounds{}
+			}
 			if strings.Contains(err.Error(), "找不到画板蓝框") {
 				missingBlueBorderStreak++
 				if missingBlueBorderStreak >= 4 && shift2Retries < 3 {
@@ -151,6 +249,9 @@ func (a *Automation) stableBoardScreenshot(ctx context.Context, target Target, w
 				missingBlueBorderStreak = 0
 			}
 			return boardScreenshot{}, err
+		}
+		if !offset.Eq(image.Point{}) {
+			frame.rect = frame.rect.Add(offset)
 		}
 		missingBlueBorderStreak = 0
 		state, err = readEditorReadiness(ctx, a.Editor)

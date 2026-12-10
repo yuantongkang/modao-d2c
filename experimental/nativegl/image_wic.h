@@ -126,3 +126,67 @@ static napi_value fn_encodeJPEG(napi_env env, napi_callback_info info) {
     if (!result) napi_throw_error(env, "IMG_ENC", "Windows WIC 无法编码 JPEG");
     return result;
 }
+
+static napi_value fn_encodePNG(napi_env env, napi_callback_info info) {
+    size_t argc = 4, length = 0;
+    napi_value args[4], result = NULL;
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    UINT width = argc >= 3 ? arg_u32(env, args[0]) : 0;
+    UINT height = argc >= 3 ? arg_u32(env, args[1]) : 0;
+    const BYTE *rgba = argc >= 3 ? get_ta_ptr(env, args[2], 0, NULL, &length) : NULL;
+    if (!rgba || !width || !height || width > 16384 || height > 16384 || length < (size_t)width * height * 4) {
+        napi_throw_error(env, "PNG_ENC", "PNG 输入尺寸或 RGBA 数据无效");
+        return NULL;
+    }
+    UINT count = width * height;
+    BYTE *bgra = malloc((size_t)count * 4);
+    if (!bgra) {
+        napi_throw_error(env, "PNG_ENC", "无法分配 PNG 像素缓冲区");
+        return NULL;
+    }
+    for (UINT i = 0; i < count; i++) {
+        bgra[i * 4 + 0] = rgba[i * 4 + 2];
+        bgra[i * 4 + 1] = rgba[i * 4 + 1];
+        bgra[i * 4 + 2] = rgba[i * 4 + 0];
+        bgra[i * 4 + 3] = rgba[i * 4 + 3];
+    }
+    HRESULT apartment = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT status = apartment;
+    IWICImagingFactory *factory = NULL;
+    IStream *stream = NULL;
+    IWICBitmapEncoder *encoder = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    HGLOBAL memory = NULL;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (SUCCEEDED(status) || status == RPC_E_CHANGED_MODE)
+        status = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory);
+    if (SUCCEEDED(status)) status = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    if (SUCCEEDED(status)) status = IWICImagingFactory_CreateEncoder(factory, &GUID_ContainerFormatPng, NULL, &encoder);
+    if (SUCCEEDED(status)) status = IWICBitmapEncoder_Initialize(encoder, stream, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(status)) status = IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL);
+    if (SUCCEEDED(status)) status = IWICBitmapFrameEncode_Initialize(frame, NULL);
+    if (SUCCEEDED(status)) status = IWICBitmapFrameEncode_SetSize(frame, width, height);
+    if (SUCCEEDED(status)) status = IWICBitmapFrameEncode_SetPixelFormat(frame, &format);
+    if (SUCCEEDED(status) && !IsEqualGUID(&format, &GUID_WICPixelFormat32bppBGRA)) status = E_FAIL;
+    if (SUCCEEDED(status)) status = IWICBitmapFrameEncode_WritePixels(frame, height, width * 4, count * 4, bgra);
+    if (SUCCEEDED(status)) status = IWICBitmapFrameEncode_Commit(frame);
+    if (SUCCEEDED(status)) status = IWICBitmapEncoder_Commit(encoder);
+    if (SUCCEEDED(status)) status = GetHGlobalFromStream(stream, &memory);
+    STATSTG stat = {0};
+    if (SUCCEEDED(status)) status = IStream_Stat(stream, &stat, STATFLAG_NONAME);
+    if (SUCCEEDED(status) && stat.cbSize.QuadPart && stat.cbSize.QuadPart <= SIZE_MAX) {
+        void *encoded = GlobalLock(memory);
+        if (encoded) {
+            napi_create_buffer_copy(env, (size_t)stat.cbSize.QuadPart, encoded, NULL, &result);
+            GlobalUnlock(memory);
+        }
+    }
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (encoder) IWICBitmapEncoder_Release(encoder);
+    if (stream) IStream_Release(stream);
+    if (factory) IWICImagingFactory_Release(factory);
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    free(bgra);
+    if (!result) napi_throw_error(env, "PNG_ENC", "Windows WIC 无法编码 PNG");
+    return result;
+}
