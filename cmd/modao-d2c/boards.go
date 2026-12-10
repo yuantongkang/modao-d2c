@@ -85,8 +85,14 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	expandID := set.String("expand-id", "", "单个精确父图层 node id；仅展开该节点")
 	var expandPath boardExpandPathFlag
 	set.Var(&expandPath, "expand-path", "按顺序展开的父图层 node id；可重复，多级父节点逐项传入")
+	allPages := set.Bool("all-pages", false, "零浏览器一次性列出文档全部页面的画板")
+	findNode := set.String("find", "", "零浏览器 O(1) 跨全页定位指定 node id（返回所在 page、expandPath 与精确坐标）")
+	offline := set.Bool("offline", false, "仅读取本地 Kiwi 二进制缓存（零网络请求，<60ms）")
+	browserMode := set.Bool("browser", false, "强制使用 Chrome DOM 模式（跳过零浏览器 Kiwi 协议）")
 	tag := set.String("tag", "boards", "Chrome profile 标签")
 	headed := set.Bool("headed", false, "显示 Chrome 窗口")
+	noCache := set.Bool("no-cache", false, "跳过版本指纹缓存，强制实时读取图层树")
+	noDaemon := set.Bool("no-daemon", false, "跳过运行中的热浏览器守护进程")
 	timeout := set.Duration("timeout", 3*time.Minute, "启动与就绪超时")
 	if err := set.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -107,6 +113,115 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+	requestedPage := strings.TrimSpace(*page)
+	requestedExpandPath := normalizeExpandPath(expandPath)
+	requestedExpandID := strings.TrimSpace(*expandID)
+	expansionIDs := (modao.Target{ExpandPath: requestedExpandPath, ExpandID: requestedExpandID}).ExpansionIDs()
+	findID := strings.TrimSpace(*findNode)
+
+	// Fast path 0: O(1) node locator across all pages via zero-browser Kiwi doc.
+	if findID != "" {
+		started := time.Now()
+		docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
+			NoCache: *noCache,
+			Offline: *offline,
+		})
+		if zbErr != nil {
+			return zbErr
+		}
+		loc, locErr := modao.LocateNodeInKiwiDoc(docRes.Doc, findID)
+		if locErr != nil {
+			return locErr
+		}
+		rev := docRes.Revision
+		return writeEnvelope(app, "boards", map[string]any{
+			"find":        findID,
+			"node":        loc,
+			"pages":       modao.ListPagesFromKiwiDoc(docRes.Doc),
+			"cacheHit":    docRes.CacheHit,
+			"zeroBrowser": true,
+			"revision":    &rev,
+			"durationMs":  time.Since(started).Milliseconds(),
+		})
+	}
+
+	// Fast path 1: Warm daemon (RAM-cached KiwiDoc <1ms offline / ~200ms live, or warm tab).
+	if !*headed && !*noDaemon {
+		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil {
+			resp, dErr := daemon.Boards(runCtx, modao.DaemonBoardsRequest{
+				ShareURL:   config.Browser.ShareURL,
+				Page:       requestedPage,
+				ExpandPath: requestedExpandPath,
+				ExpandID:   requestedExpandID,
+				Filter:     *filter,
+				NoCache:    *noCache,
+				AllPages:   *allPages,
+				Offline:    *offline,
+				Browser:    *browserMode,
+			})
+			if dErr == nil {
+				payload := boardsPayload(resp.Page, requestedExpandPath, requestedExpandID, *filter, resp.Boards)
+				if len(resp.Pages) > 0 {
+					payload["pages"] = resp.Pages
+				}
+				payload["cacheHit"] = resp.CacheHit
+				payload["warmTabHit"] = resp.WarmTabHit
+				payload["zeroBrowser"] = resp.ZeroBrowser
+				payload["durationMs"] = resp.DurationMS
+				if resp.Revision != nil {
+					payload["revision"] = resp.Revision
+				}
+				return writeEnvelope(app, "boards", payload)
+			}
+		}
+	}
+
+	// Fast path 2: Direct zero-browser Kiwi binary sync + local disk cache (~40-260ms warm, ~2.2s cold!).
+	if !*headed && !*browserMode {
+		started := time.Now()
+		if docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
+			NoCache: *noCache,
+			Offline: *offline,
+		}); zbErr == nil && docRes != nil && docRes.Doc != nil {
+			boards, resolvedPage, bErr := modao.BoardsFromKiwiDoc(docRes.Doc, requestedPage, expansionIDs, *filter, *allPages)
+			if bErr == nil {
+				payload := boardsPayload(resolvedPage, requestedExpandPath, requestedExpandID, *filter, boards)
+				payload["pages"] = modao.ListPagesFromKiwiDoc(docRes.Doc)
+				payload["cacheHit"] = docRes.CacheHit
+				payload["zeroBrowser"] = true
+				payload["durationMs"] = time.Since(started).Milliseconds()
+				rev := docRes.Revision
+				payload["revision"] = &rev
+				return writeEnvelope(app, "boards", payload)
+			}
+			if *offline {
+				return bErr
+			}
+		} else if *offline {
+			return zbErr
+		} else if zbErr != nil {
+			fmt.Fprintf(app.Stderr, "[zero-browser] boards 回退浏览器模式：%v\n", zbErr)
+		}
+	}
+
+	// Fast path 3: Legacy version-pinned boards cache.
+	cache := modao.OpenDocCache(config)
+	var revPtr *modao.DocumentRevision
+	if !*headed && !*noCache {
+		started := time.Now()
+		if rev, revErr := modao.CheckDocumentRevision(runCtx, config, nil, config.Browser.ShareURL); revErr == nil && rev.Cacheable() {
+			revPtr = &rev
+			if cachedBoards, ok := cache.LookupBoards(rev, requestedPage, expansionIDs); ok {
+				filtered := filterBoardsByQuery(cachedBoards, *filter)
+				payload := boardsPayload(requestedPage, requestedExpandPath, requestedExpandID, *filter, filtered)
+				payload["cacheHit"] = true
+				payload["durationMs"] = time.Since(started).Milliseconds()
+				payload["revision"] = revPtr
+				return writeEnvelope(app, "boards", payload)
+			}
+		}
+	}
+
 	profileTag := strings.TrimSpace(*tag)
 	if profileTag == "" {
 		profileTag = "boards"
@@ -116,23 +231,38 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 		return err
 	}
 	defer automation.Close()
-	requestedPage := strings.TrimSpace(*page)
-	requestedExpandPath := normalizeExpandPath(expandPath)
-	requestedExpandID := strings.TrimSpace(*expandID)
-	boards, err := listBoardsOnPage(
+	allBoards, err := listBoardsOnPage(
 		runCtx,
 		automation,
 		requestedPage,
 		requestedExpandPath,
 		requestedExpandID,
-		*filter,
+		"",
 	)
 	if err != nil {
 		return err
 	}
+	if revPtr != nil {
+		_ = cache.RecordBoards(*revPtr, requestedPage, expansionIDs, allBoards)
+	}
+	boards := filterBoardsByQuery(allBoards, *filter)
 	return writeEnvelope(
 		app,
 		"boards",
 		boardsPayload(requestedPage, requestedExpandPath, requestedExpandID, *filter, boards),
 	)
+}
+
+func filterBoardsByQuery(boards []modao.Board, filter string) []modao.Board {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return boards
+	}
+	out := make([]modao.Board, 0, len(boards))
+	for _, b := range boards {
+		if strings.Contains(b.Name, filter) || strings.Contains(b.ID, filter) {
+			out = append(out, b)
+		}
+	}
+	return out
 }

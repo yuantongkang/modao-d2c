@@ -1,0 +1,226 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/yuantongkang/modao-d2c/internal/cli"
+	"github.com/yuantongkang/modao-d2c/internal/modao"
+)
+
+func runInspect(ctx context.Context, app *cli.App, args []string) error {
+	set := cli.NewFlagSet("modao-d2c inspect", app.Stderr)
+	configPath := set.String("config", "", "可选 YAML 配置路径")
+	shareURL := set.String("url", "", "墨刀分享链接")
+	page := set.String("page", "", "精确页面名称")
+	boardID := set.String("board-id", "", "目标画板/组件 node id（可从 --url item-id 自动提取）")
+	name := set.String("name", "", "目标名称")
+	expandID := set.String("expand-id", "", "单个需展开的父图层 id")
+	var expandPath expandPathFlag
+	set.Var(&expandPath, "expand-path", "按顺序展开的父图层 id；可重复")
+	outDir := set.String("out", "", "可选输出目录（落盘 dsl.json / design-spec.json / design-spec.md，开启 --code 时同时落盘 raw.txt / raw.css）")
+	withCode := set.Bool("code", false, "同时零浏览器直调官方 dsl2code 生成 React/Vue/HTML + CSS 代码")
+	lang := set.String("lang", "react", "D2C 目标语言：react | vue | html（需配合 --code）")
+	offline := set.Bool("offline", false, "仅读取本地 Kiwi 二进制缓存（零网络请求，<60ms）")
+	browserMode := set.Bool("browser", false, "强制使用 Chrome 浏览器采集（跳过零浏览器 Kiwi 协议）")
+	noCache := set.Bool("no-cache", false, "跳过版本缓存强制重新采集")
+	noDaemon := set.Bool("no-daemon", false, "跳过运行中的热守护进程")
+	timeout := set.Duration("timeout", 90*time.Second, "超时时长")
+	if err := set.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := cli.RejectArgs(set); err != nil {
+		return err
+	}
+	config, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	chosenURL := choose(*shareURL, os.Getenv("MODAO_SHARE_URL"))
+	if err := applyShareURLOverride(&config, chosenURL); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(*boardID)
+	if id == "" {
+		id = extractURLNodeID(config.Browser.ShareURL)
+	}
+	if id == "" {
+		return cli.Exit(2, "缺少 --board-id（或 --url 中的 item-id）")
+	}
+	targetName := strings.TrimSpace(*name)
+	if targetName == "" {
+		targetName = id
+	}
+	runCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+
+	// Fast path 1: Warm daemon (RAM-cached KiwiDoc <5ms offline / ~200ms live!).
+	if !*noDaemon {
+		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil {
+			resp, dErr := daemon.Inspect(runCtx, modao.DaemonInspectRequest{
+				ShareURL:       config.Browser.ShareURL,
+				Page:           strings.TrimSpace(*page),
+				BoardID:        id,
+				Name:           targetName,
+				ExpandPath:     normalizeExpandPath(expandPath),
+				ExpandID:       strings.TrimSpace(*expandID),
+				OutDir:         strings.TrimSpace(*outDir),
+				TimeoutSeconds: int(*timeout / time.Second),
+				NoCache:        *noCache,
+				WithCode:       *withCode,
+				Language:       strings.TrimSpace(*lang),
+				Offline:        *offline,
+				Browser:        *browserMode,
+			})
+			if dErr == nil {
+				if resp.Error != "" {
+					_ = writeEnvelope(app, "inspect", resp)
+					return cli.Exit(1, "inspect 失败：%s", resp.Error)
+				}
+				return writeEnvelope(app, "inspect", resp)
+			}
+		}
+	}
+
+	started := time.Now()
+	target := modao.Target{
+		Name: targetName, ID: id, Size: modao.AutoSize,
+		Page: strings.TrimSpace(*page), ExpandPath: normalizeExpandPath(expandPath), ExpandID: strings.TrimSpace(*expandID),
+	}
+	cache := modao.OpenDocCache(config)
+	var revPtr *modao.DocumentRevision
+
+	// Fast path 2: Direct zero-browser Kiwi -> DSL -> DesignSpec (+ optional direct HTTP dsl2code!).
+	if !*browserMode {
+		if docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
+			NoCache: *noCache,
+			Offline: *offline,
+		}); zbErr == nil && docRes != nil && docRes.Doc != nil {
+			rev := docRes.Revision
+			revPtr = &rev
+			dslRes, dslErr := modao.KiwiToDSL(docRes.Doc, id)
+			if dslErr != nil {
+				return cli.Exit(1, "inspect 失败：%w", dslErr)
+			}
+			if targetName == id && dslRes.BoardName != "" {
+				targetName = dslRes.BoardName
+				target.Name = targetName
+			}
+			if dslRes.PageName != "" && target.Page == "" {
+				target.Page = dslRes.PageName
+			}
+			if dslRes.Width > 0 && dslRes.Height > 0 {
+				target.Size = fmt.Sprintf("%dx%d", dslRes.Width, dslRes.Height)
+			}
+			dest := strings.TrimSpace(*outDir)
+			if dest == "" {
+				dest = filepath.Join(config.Paths.Home, "out", "inspect", modao.SafeName(id))
+			}
+			var spec *modao.DesignSpec
+			var jsxBytes, cssBytes int
+			if *withCode {
+				capRes, cErr := modao.CallDSL2CodeZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, id, dslRes, modao.ZeroBrowserD2COptions{
+					Language: strings.TrimSpace(*lang),
+				})
+				if cErr != nil {
+					return cli.Exit(1, "零浏览器 dsl2code 失败：%w", cErr)
+				}
+				if err := modao.SaveCaptureDirectory(dest, target, capRes); err != nil {
+					return err
+				}
+				if revPtr != nil && revPtr.Cacheable() {
+					_ = cache.RecordInspectTarget(*revPtr, target.Page, target, dest)
+				}
+				jsxBytes = capRes.Package.JSXBytes
+				cssBytes = capRes.Package.CSSBytes
+				spec, _ = modao.BuildDesignSpec(dslRes.DSLBytes)
+			} else {
+				var sErr error
+				spec, sErr = modao.SaveDesignSpecDirectory(dest, dslRes.DSLBytes)
+				if sErr != nil {
+					return sErr
+				}
+			}
+			return writeEnvelope(app, "inspect", modao.DaemonInspectResponse{
+				BoardID:     id,
+				Name:        targetName,
+				Page:        dslRes.PageName,
+				ExpandPath:  dslRes.ExpandPath,
+				OutDir:      dest,
+				Spec:        spec,
+				JSXBytes:    jsxBytes,
+				CSSBytes:    cssBytes,
+				CacheHit:    docRes.CacheHit,
+				ZeroBrowser: true,
+				Revision:    revPtr,
+				DurationMS:  time.Since(started).Milliseconds(),
+			})
+		} else if *offline {
+			return zbErr
+		} else if zbErr != nil {
+			fmt.Fprintf(app.Stderr, "[zero-browser] inspect 回退浏览器模式：%v\n", zbErr)
+		}
+	}
+
+	// Fast path 3: Legacy version-pinned cache check (when --browser is used).
+	if !*noCache {
+		if rev, rErr := modao.CheckDocumentRevision(runCtx, config, nil, config.Browser.ShareURL); rErr == nil && rev.Cacheable() {
+			revPtr = &rev
+			if entry, ok := cache.LookupTarget(rev, target.Page, target, true); ok {
+				if rawDSL, readErr := os.ReadFile(filepath.Join(entry.D2CDir, "dsl.json")); readErr == nil {
+					if spec, sErr := modao.BuildDesignSpec(rawDSL); sErr == nil {
+						jsxRaw, _ := os.ReadFile(filepath.Join(entry.D2CDir, "raw.txt"))
+						cssRaw, _ := os.ReadFile(filepath.Join(entry.D2CDir, "raw.css"))
+						return writeEnvelope(app, "inspect", modao.DaemonInspectResponse{
+							BoardID: id, Name: targetName, OutDir: entry.D2CDir, Spec: spec,
+							JSXBytes: len(jsxRaw), CSSBytes: len(cssRaw), CacheHit: true,
+							Revision: revPtr, DurationMS: time.Since(started).Milliseconds(),
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// Cold local Chrome fallback
+	auto, err := modao.Open(runCtx, config, nil, modao.OpenOptions{Tag: "inspect", Headless: true})
+	if err != nil {
+		return err
+	}
+	defer auto.Close()
+	capRes, err := auto.CaptureD2C(runCtx, target, *timeout)
+	if err != nil {
+		return err
+	}
+	if capRes.InferredWidth > 0 && capRes.InferredHeight > 0 {
+		target.Size = fmt.Sprintf("%dx%d", capRes.InferredWidth, capRes.InferredHeight)
+	}
+	dest := strings.TrimSpace(*outDir)
+	if dest == "" {
+		dest = filepath.Join(config.Paths.Home, "out", "inspect", modao.SafeName(id))
+	}
+	if err := modao.SaveCaptureDirectory(dest, target, capRes); err != nil {
+		return err
+	}
+	if revPtr != nil {
+		_ = cache.RecordInspectTarget(*revPtr, target.Page, target, dest)
+	}
+	var spec *modao.DesignSpec
+	if len(capRes.RawDSL) > 0 {
+		spec, _ = modao.BuildDesignSpec(capRes.RawDSL)
+	}
+	return writeEnvelope(app, "inspect", modao.DaemonInspectResponse{
+		BoardID: id, Name: targetName, OutDir: dest, Spec: spec,
+		JSXBytes: capRes.Package.JSXBytes, CSSBytes: capRes.Package.CSSBytes,
+		Revision: revPtr, DurationMS: time.Since(started).Milliseconds(),
+	})
+}

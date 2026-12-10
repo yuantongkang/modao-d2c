@@ -73,6 +73,9 @@ function pngChunk(type, data) {
   return out;
 }
 function encodePNG(width, height, rgba) {
+  if (typeof NATIVE_GL.encodePNG === "function") {
+    return NATIVE_GL.encodePNG(width, height, rgba, 3);
+  }
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
@@ -85,7 +88,7 @@ function encodePNG(width, height, rgba) {
     raw[y * (stride + 1)] = 0;
     Buffer.from(rgba.buffer, rgba.byteOffset + y * stride, stride).copy(raw, y * (stride + 1) + 1);
   }
-  const idat = zlib.deflateSync(raw, { level: 6 });
+  const idat = zlib.deflateSync(raw, { level: 3 });
   return Buffer.concat([sig, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0))]);
 }
 
@@ -175,25 +178,29 @@ function makeWebGL2Adapter(canvas) {
     texStorage2D: (t, l, i, w, h) => NATIVE_GL.texStorage2D(t, l, i, w, h),
     texImage2D(t, l, i, a3, a4, a5, a6, a7, a8, a9) {
       if (arguments.length === 6) {
-        if (a5 && a5.data) NATIVE_GL.texImage2D(t, l, i, a5.width, a5.height, 0, a3, a4, a5.data, 0);
+        if (a5 && a5.data) NATIVE_GL.texImage2D(t, l, i, a5.width, a5.height, 0, a3, a4, a5.data, 0, a5.premultiplied ? 1 : 0);
         return;
       }
       let src = a8;
       let off = a9 || 0;
+      let alreadyPremul = 0;
       if (src && !ArrayBuffer.isView(src) && !(src instanceof ArrayBuffer) && typeof src !== "number" && src.data) {
+        alreadyPremul = src.premultiplied ? 1 : 0;
         src = src.data;
         off = 0;
       }
-      NATIVE_GL.texImage2D(t, l, i, a3, a4, a5, a6, a7, src, off);
+      NATIVE_GL.texImage2D(t, l, i, a3, a4, a5, a6, a7, src, off, alreadyPremul);
     },
     texSubImage2D(t, l, xo, yo, w, h, f, ty, src, so) {
       let data = src;
       let off = so || 0;
+      let alreadyPremul = 0;
       if (data && !ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer) && typeof data !== "number" && data.data) {
+        alreadyPremul = data.premultiplied ? 1 : 0;
         data = data.data;
         off = 0;
       }
-      NATIVE_GL.texSubImage2D(t, l, xo, yo, w, h, f, ty, data, off);
+      NATIVE_GL.texSubImage2D(t, l, xo, yo, w, h, f, ty, data, off, alreadyPremul);
     },
     copyTexSubImage2D: (t, l, xo, yo, x, y, w, h) => NATIVE_GL.copyTexSubImage2D(t, l, xo, yo, x, y, w, h),
 
@@ -334,7 +341,7 @@ class JSMemoryTable {
     if (data === null) return 1;
     let idx = this._free.pop();
     if (idx === undefined) idx = this._slots.length;
-    this._slots[idx] = new Uint8Array(data);
+    this._slots[idx] = data instanceof Uint8Array ? data : new Uint8Array(data);
     return idx;
   }
   delete(h) {
@@ -348,7 +355,7 @@ class JSMemoryTable {
     return v ? v.length : 0;
   }
   memcpyToJS(ptr, len) {
-    return this.write(this._wasm.HEAPU8.subarray(ptr >>> 0, (ptr + len) >>> 0));
+    return this.write(this._wasm.HEAPU8.slice(ptr >>> 0, (ptr + len) >>> 0));
   }
   memcpyFromJS(ptr, h) {
     const v = this._slots[h];
@@ -368,14 +375,26 @@ let currentDocPath = "";
 let docReady = false;
 let exportReply = null;
 
+function traceMemory(stage) {
+  if (process.env.MODAO_RENDER_MEMORY_TRACE !== "1") return;
+  const usage = process.memoryUsage();
+  logErr(JSON.stringify({ stage, ...usage, wasmBytes: mod?.HEAPU8?.byteLength ?? 0 }));
+}
+
+function collectWorkerMemory() {
+  if (typeof globalThis.gc === "function") globalThis.gc();
+}
+
 // Resource tracking across exports in this worker.
 const imagePathMap = new Map();       // sha1 -> local compressed image path
-const decodedImages = new Map();      // sha1 -> { width, height, data }
+const decodedImages = new Map();      // sha1 -> { width, height, data, premultiplied }
 const uploadedTextures = new Map();   // sha1 -> { textHandle, width, height }
-const fontPathMap = new Map();        // fontId -> local font path
+const fontPathMap = new Map();        // fontId (sha1 or name) -> local font path
 const pendingImgReqs = new Map();     // sha1 -> raw req args
 const pendingFontReqs = new Map();    // fontId -> raw req args
 const answeredResources = new Set();  // "img:<sha1>" or "font:<id>"
+const registeredCatalogSHAs = new Set(); // sha1 already announced in enumWebFonts
+let fontListFinishedSent = false;
 
 function sendWASM(channel, args, handles = [], method = "POST") {
   const hStr = handles.map((h) => mem.write(h)).join(",");
@@ -409,7 +428,8 @@ function getDecodedImage(hash) {
   if (!p) return null;
   try {
     const raw = fs.readFileSync(p);
-    dec = NATIVE_GL.decodeImage(raw);
+    // Keep native ImageIO premultiplied RGBA8 on macOS to avoid double unpremul->repremul rounding loss.
+    dec = NATIVE_GL.decodeImage(raw, true);
     decodedImages.set(hash, dec);
     return dec;
   } catch (err) {
@@ -459,6 +479,34 @@ function drainGPUQueue() {
   return uploaded;
 }
 
+function registerWebFontCatalog(webFontsJson) {
+  if (!webFontsJson || !mod) return 0;
+  let list;
+  try {
+    list = typeof webFontsJson === "string" ? JSON.parse(webFontsJson) : webFontsJson;
+  } catch {
+    return 0;
+  }
+  if (!Array.isArray(list) || list.length === 0) return 0;
+  const fresh = [];
+  for (const item of list) {
+    const sha = item && item.sha1 ? String(item.sha1).toLowerCase() : "";
+    if (!sha || registeredCatalogSHAs.has(sha)) continue;
+    registeredCatalogSHAs.add(sha);
+    fresh.push(item);
+  }
+  if (fresh.length === 0 && fontListFinishedSent) return 0;
+  if (fresh.length > 0) {
+    const buf = Buffer.from(JSON.stringify(fresh));
+    sendWASM("resource/response", { type: "fontlist", id: "enumWebFonts" }, [buf], "POST");
+  }
+  if (!fontListFinishedSent) {
+    fontListFinishedSent = true;
+    sendWASM("resource/response", { type: "fontlist", id: "enumFontsListFinished", data: ["enumWebFonts"] }, [], "POST");
+  }
+  return fresh.length;
+}
+
 function answerAvailableResources() {
   let answered = 0;
   for (const [hash, req] of pendingImgReqs.entries()) {
@@ -480,13 +528,13 @@ function answerAvailableResources() {
   for (const [fontId, req] of pendingFontReqs.entries()) {
     const key = "font:" + fontId;
     if (answeredResources.has(key)) continue;
-    const fp = fontPathMap.get(fontId);
+    const fp = fontPathMap.get(fontId) || fontPathMap.get(String(fontId).toLowerCase());
     if (!fp) continue;
     try {
       const bytes = fs.readFileSync(fp);
       answeredResources.add(key);
       pendingFontReqs.delete(fontId);
-      sendWASM("resource/response", { ...req }, [bytes], "POST");
+      sendWASM("resource/response", { ...req, success: true }, [bytes], "POST");
       answered++;
     } catch (err) {
       logErr(`[render_worker] failed reading font ${fontId} (${fp}): ${err.message}`);
@@ -500,6 +548,7 @@ let waitingResourceResolve = null;
 let waitingResourceId = -1;
 const commandQueue = [];
 let processing = false;
+let stdinClosed = false;
 
 function startWorker() {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -524,7 +573,10 @@ function startWorker() {
     if (!processing) processQueue();
   });
   rl.on("close", () => {
-    process.exit(0);
+    stdinClosed = true;
+    if (!processing && commandQueue.length === 0) {
+      process.exit(0);
+    }
   });
   emit({
     event: "ready",
@@ -560,23 +612,31 @@ async function requestMissingResources(reqId, missingImages, missingFonts) {
 
 async function handleLoadDoc(msg) {
   const t0 = performance.now();
-  const { fileKey, docPath, wasmJs, wasmBin, defaultFont } = msg;
+  const { fileKey, docPath, wasmJs, wasmBin, defaultFont, uiFont, webFontsJson, fonts } = msg;
   if (!docPath || !wasmJs || !wasmBin) {
     throw new Error("load_doc requires docPath, wasmJs, and wasmBin");
   }
   if (docReady && currentFileKey === fileKey && currentDocPath === docPath) {
+    if (fonts && typeof fonts === "object") {
+      for (const [id, p] of Object.entries(fonts)) {
+        if (id && p) fontPathMap.set(String(id), String(p));
+      }
+    }
+    if (webFontsJson) registerWebFontCatalog(webFontsJson);
     return { fileKey, bootMs: 0, ready: true, reused: true };
   }
   if (mod) {
     throw new Error("worker already initialized with another document; spawn a fresh worker");
   }
 
+  traceMemory("worker");
   const FusionCoreInit = require(wasmJs);
   mod = await FusionCoreInit({
     locateFile: () => wasmBin,
     print: (s) => process.stderr.write("[wasm] " + s + "\n"),
     printErr: (s) => process.stderr.write("[wasm-err] " + s + "\n"),
   });
+  traceMemory("wasm-init");
   mem = new JSMemoryTable(mod);
   docReady = false;
 
@@ -649,14 +709,47 @@ async function handleLoadDoc(msg) {
     mod.getCppStringFromjsString("design"),
     mod.getCppStringFromjsString(JSON.stringify({ noCoop: true }))
   );
+  traceMemory("engine-init");
 
   sendWASM("app/config/userinfo", {}, [], "POST");
-  const fontFile = pickSystemDefaultFont(defaultFont);
-  if (fontFile) {
-    const fontBytes = fs.readFileSync(fontFile);
-    sendWASM("app/config/fonts", { family: "Default", style: "Regular" }, [fontBytes], "POST");
+  const defaultFontFile = pickSystemDefaultFont(defaultFont);
+  const uiFontFile = (uiFont && fs.existsSync(uiFont)) ? uiFont : defaultFontFile;
+  if (defaultFontFile) {
+    const defaultBytes = fs.readFileSync(defaultFontFile);
+    const uiBytes = uiFontFile === defaultFontFile ? Buffer.from(defaultBytes) : fs.readFileSync(uiFontFile);
+    const isOfficialCJK = path.basename(defaultFontFile).includes("NotoSansSC");
+    const isOfficialUI = path.basename(uiFontFile).includes("Inter-Regular");
+    // Compatible with both FusionCore v3.0.10+ (NovaText defaultFont/uiFont + distinct handles 0,1)
+    // and legacy v3.0.5.2 (family/style).
+    sendWASM("app/config/fonts", {
+      enumEmojiList: [],
+      updateFontStyleNameMapList: [],
+      updateFontFamilyStyleNameMapList: [],
+      enumWebFonts: [],
+      enumPersonalFonts: [],
+      enumCorporateFonts: [],
+      defaultFont: {
+        fontName: isOfficialCJK ? "NotoSansSC-VariableFont_wght_2.ttf" : path.basename(defaultFontFile),
+        fontFamily: isOfficialCJK ? "Noto Sans SC" : "Default",
+        fontStyle: "Regular",
+        fontHash: isOfficialCJK ? "62889f7ccafbf1f1b2a081e0fa79bfceed2e5e68" : "default-font",
+        handle: 0,
+      },
+      uiFont: {
+        fontName: isOfficialUI ? "Inter-Regular_1.otf" : path.basename(uiFontFile),
+        fontFamily: isOfficialUI ? "Inter" : "Default",
+        fontStyle: "Regular",
+        fontHash: isOfficialUI ? "4786a0feb4c853189782709a5ac5b5dfb696942b" : "ui-font",
+        handle: 1,
+      },
+      lang: "zh-CN",
+      family: "Default",
+      style: "Regular",
+    }, [defaultBytes, uiBytes], "POST");
+    traceMemory("font-loaded");
   }
   sendWASM("app/config/metaData", { isPreviewCopyEnable: true }, [], "PUT");
+  collectWorkerMemory();
 
   const rawDoc = fs.readFileSync(docPath);
   sendWASM("app/coop/mainfile", { fileKey: fileKey || "local" }, [rawDoc], "POST");
@@ -667,12 +760,21 @@ async function handleLoadDoc(msg) {
   if (!docReady) {
     throw new Error("FusionCore did not reach ready=100 within 120 ticks");
   }
-  // Pump a few extra frames to flush & discard boot-viewport resource requests from unrelated boards.
-  for (let i = 0; i < 6; i++) {
-    mod._runFrameExcute();
-  }
+  // Discard unrelated viewport image requests from boot, then register preloaded web fonts if supplied.
   pendingImgReqs.clear();
-  pendingFontReqs.clear();
+  if (fonts && typeof fonts === "object") {
+    for (const [id, p] of Object.entries(fonts)) {
+      if (id && p) fontPathMap.set(String(id), String(p));
+    }
+  }
+  if (webFontsJson && registerWebFontCatalog(webFontsJson) > 0) {
+    for (let i = 0; i < 4; i++) {
+      mod._runFrameExcute();
+      answerAvailableResources();
+    }
+  }
+  collectWorkerMemory();
+  traceMemory("document-ready");
 
   currentFileKey = fileKey || "";
   currentDocPath = docPath;
@@ -717,6 +819,12 @@ async function handleExport(msg) {
       if (id && p) fontPathMap.set(String(id), String(p));
     }
   }
+  if (msg.webFontsJson && registerWebFontCatalog(msg.webFontsJson) > 0) {
+    for (let i = 0; i < 3; i++) {
+      mod._runFrameExcute();
+      answerAvailableResources();
+    }
+  }
 
   const setting = imageType === 3
     ? {
@@ -740,26 +848,33 @@ async function handleExport(msg) {
         constraint: { type: 1, value: scale },
       };
 
+  let totalUploaded = 0;
+  let totalFontsAnswered = 0;
   const runOnce = () => {
     exportReply = null;
     sendWASM("plugin/export/layer", { guid, exportSettings: [setting] }, [], "GET");
     for (let i = 0; i < 240 && !exportReply; i++) {
       mod._runFrameExcute();
-      drainGPUQueue();
-    }
-    // Pump 3 extra frames so any queued resource/request flushes out of C++.
-    for (let i = 0; i < 3; i++) {
-      mod._runFrameExcute();
-      drainGPUQueue();
+      // Fulfill any pre-cached images or fonts IMMEDIATELY on the same tick!
+      const ans = answerAvailableResources();
+      if (ans > 0) totalFontsAnswered += ans;
+      totalUploaded += drainGPUQueue();
     }
   };
 
-  let totalUploaded = 0;
+  // Answer any pending font requests accumulated during catalog init before Pass 0.
+  if (answerAvailableResources() > 0) {
+    for (let i = 0; i < 3; i++) {
+      mod._runFrameExcute();
+      totalUploaded += drainGPUQueue();
+    }
+  }
+
   const seenMissing = new Set();
   for (let pass = 0; pass < 3; pass++) {
     pendingImgReqs.clear();
-    pendingFontReqs.clear();
     runOnce();
+    traceMemory("export-pass");
     if (!exportReply) {
       throw new Error(`FusionCore returned no export result for guid=${guid}`);
     }
@@ -774,33 +889,36 @@ async function handleExport(msg) {
     }
     const missingFonts = [];
     for (const [fid, req] of pendingFontReqs.entries()) {
-      if (!fontPathMap.has(fid) && !seenMissing.has("font:" + fid)) {
+      if (!fontPathMap.has(fid) && !fontPathMap.has(String(fid).toLowerCase()) && !seenMissing.has("font:" + fid)) {
         seenMissing.add("font:" + fid);
         missingFonts.push({ id: fid, fontSource: req.fontSource ?? 0 });
       }
     }
 
-    if (missingImages.length > 0 || missingFonts.length > 0) {
-      const supplied = await requestMissingResources(msg.id, missingImages, missingFonts);
-      if (supplied && supplied.images && typeof supplied.images === "object") {
-        for (const [h, p] of Object.entries(supplied.images)) {
-          if (h && p) imagePathMap.set(String(h).toLowerCase(), String(p));
-        }
+    if (missingImages.length === 0 && missingFonts.length === 0) {
+      // Everything requested was already answered inline during runOnce — single-pass done!
+      break;
+    }
+
+    const supplied = await requestMissingResources(msg.id, missingImages, missingFonts);
+    if (supplied && supplied.images && typeof supplied.images === "object") {
+      for (const [h, p] of Object.entries(supplied.images)) {
+        if (h && p) imagePathMap.set(String(h).toLowerCase(), String(p));
       }
-      if (supplied && supplied.fonts && typeof supplied.fonts === "object") {
-        for (const [id, p] of Object.entries(supplied.fonts)) {
-          if (id && p) fontPathMap.set(String(id), String(p));
-        }
+    }
+    if (supplied && supplied.fonts && typeof supplied.fonts === "object") {
+      for (const [id, p] of Object.entries(supplied.fonts)) {
+        if (id && p) fontPathMap.set(String(id), String(p));
       }
     }
 
     const answered = answerAvailableResources();
     if (answered === 0) break;
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 6; i++) {
       mod._runFrameExcute();
       totalUploaded += drainGPUQueue();
     }
-    // Continue to next pass to re-render with newly loaded GPU textures/fonts!
+    // Continue to next pass to re-render with newly downloaded GPU textures/fonts!
   }
 
   const exportsList = exportReply.args?.exports;
@@ -834,25 +952,33 @@ async function handleExport(msg) {
     if (width <= 0 || height <= 0 || tiles === 0) {
       throw new Error(`FusionCore returned invalid raster dimensions ${width}x${height} (${tiles} tiles) for guid=${guid}`);
     }
-    const merged = new Uint8Array(width * height * 4);
-    for (const info of infos) {
-      const tile = exportReply.handles[info.index];
-      if (!tile) continue;
-      for (let row = 0; row < info.height; row++) {
-        const dst = (width * (info.y + row) + info.x) * 4;
-        const src = info.width * row * 4;
-        merged.set(tile.subarray(src, src + info.width * 4), dst);
+    const first = infos[0];
+    const firstTile = exportReply.handles[first.index];
+    let merged = firstTile;
+    if (tiles !== 1 || first.x !== 0 || first.y !== 0 || first.width !== width || first.height !== height ||
+        firstTile?.byteLength !== width * height * 4) {
+      merged = new Uint8Array(width * height * 4);
+      for (const info of infos) {
+        const tile = exportReply.handles[info.index];
+        if (!tile) continue;
+        for (let row = 0; row < info.height; row++) {
+          const dst = (width * (info.y + row) + info.x) * 4;
+          const src = info.width * row * 4;
+          merged.set(tile.subarray(src, src + info.width * 4), dst);
+        }
       }
     }
     outBuf = imageType === 2
       ? NATIVE_GL.encodeJPEG(width, height, merged, quality)
       : encodePNG(width, height, merged);
   }
+  exportReply = null;
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const tmpPath = `${outPath}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmpPath, outBuf);
   fs.renameSync(tmpPath, outPath);
+  traceMemory("image-written");
 
   return {
     guid,
@@ -892,6 +1018,9 @@ async function processQueue() {
     }
   }
   processing = false;
+  if (stdinClosed) {
+    process.exit(0);
+  }
 }
 
 if (process.argv[2] === "--probe") probeRenderer();

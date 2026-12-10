@@ -22,7 +22,6 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 	set := cli.NewFlagSet("modao-d2c auth "+action, app.Stderr)
 	configPath := set.String("config", "", "YAML 配置路径")
 	if action == "login" {
-		shareURL := set.String("url", "", "目标墨刀分享链接")
 		timeout := set.Duration("timeout", 5*time.Minute, "登录等待时长")
 		if err := set.Parse(args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -35,9 +34,6 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 		}
 		config, err := loadConfig(*configPath)
 		if err != nil {
-			return err
-		}
-		if err := applyShareURLOverride(&config, *shareURL); err != nil {
 			return err
 		}
 		status, err := modao.Login(ctx, modao.LoginOptions{
@@ -88,6 +84,7 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 		return writeEnvelope(app, "auth", result)
 	}
 	shareURL := set.String("url", "", "目标墨刀分享链接（仅 verify 使用）")
+	fast := set.Bool("fast", false, "仅 verify：零浏览器直连 HTTP 元数据极速验活（~100-400ms）")
 	if err := set.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -119,6 +116,16 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 	case "path":
 		return writeEnvelope(app, "auth", map[string]any{"path": config.Paths.Session})
 	case "verify":
+		if *fast {
+			runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			rev, err := modao.CheckDocumentRevision(runCtx, config, nil, config.Browser.ShareURL)
+			if err != nil {
+				_ = writeEnvelope(app, "auth", map[string]any{"ok": false, "fast": true, "error": err.Error()})
+				return cli.Exit(3, "%w", err)
+			}
+			return writeEnvelope(app, "auth", map[string]any{"ok": true, "fast": true, "revision": rev})
+		}
 		runCtx, cancel := context.WithTimeout(ctx, modao.DefaultAuthVerifyTimeout)
 		defer cancel()
 		probe, err := modao.VerifyLiveSession(runCtx, config)

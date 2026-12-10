@@ -37,6 +37,11 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	out := set.String("out", "", "输出文件")
 	tag := set.String("tag", "slice", "Chrome profile 标签")
 	headed := set.Bool("headed", false, "显示 Chrome")
+	browserMode := set.Bool("browser", false, "强制使用 Chrome 浏览器导出（跳过零浏览器原生 GPU 渲染）")
+	nativeOnly := set.Bool("native-only", false, "直连原生 GPU，不回退 Chrome 或使用守护进程")
+	offline := set.Bool("offline", false, "离线模式：仅使用本地已缓存文档、图片与 WASM")
+	noCache := set.Bool("no-cache", false, "跳过切图本地版本指纹缓存，强制重新渲染")
+	noDaemon := set.Bool("no-daemon", false, "跳过运行中的热守护进程")
 	timeout := set.Duration("timeout", 2*time.Minute, "单次尝试超时")
 	preset := set.String("preset", "", "切图预设：hd = PNG 3x + 可见窗口 + 3m")
 	retries := set.Int("retries", 0, "仅对未产生下载文件的瞬时失败追加重试，最多 3 次")
@@ -51,6 +56,9 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	}
 	seen := make(map[string]bool)
 	set.Visit(func(value *flag.Flag) { seen[value.Name] = true })
+	if *nativeOnly && (*browserMode || seen["headed"]) {
+		return cli.Exit(2, "--native-only 与 --browser、--headed 互斥")
+	}
 	if err := applySlicePreset(*preset, format, scale, headed, timeout, retries, seen); err != nil {
 		return err
 	}
@@ -108,6 +116,65 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		return err
 	}
 	config.Browser.ShareURL = ensureSliceShareURLItemID(config.Browser.ShareURL, resolved.Board.ID)
+	// Fast path 1: route through warm daemon (~50-150ms via warm native Metal-GL FusionCore worker, ZERO Chrome!).
+	// Respect explicit --headed; auto-headed defaults for 2x/3x PNG are unnecessary in native GPU mode.
+	sliceOpts := modao.SliceOptions{
+		Board: resolved.Board, Page: resolved.Page,
+		LayerID: resolved.LayerID, LayerSize: *layerSize, Format: *format, Scale: *scale, Out: *out,
+		DiagnosticsDir: strings.TrimSpace(*diagnostics),
+	}
+	if !*nativeOnly && !seen["headed"] && !*noDaemon {
+		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil {
+			fmt.Fprintf(app.Stderr, "[daemon] 命中常驻守护进程 %s\n", daemon.BaseURL)
+			dCtx, dCancel := context.WithTimeout(ctx, *timeout)
+			dResp, dErr := daemon.Slice(dCtx, modao.DaemonSliceRequest{
+				ShareURL: config.Browser.ShareURL,
+				Options:  sliceOpts,
+				Browser:  *browserMode,
+				Offline:  *offline,
+				NoCache:  *noCache,
+			})
+			dCancel()
+			if dErr == nil {
+				if dResp.Error != "" {
+					return cli.Exit(1, "切图失败：%s", dResp.Error)
+				}
+				return writeEnvelope(app, "slice", dResp.Result)
+			}
+			fmt.Fprintf(app.Stderr, "[daemon] 切图调用失败，回退直连：%v\n", dErr)
+		}
+	}
+	// Fast path 1.5: Version-pinned slice disk cache (<5ms on unchanged revision, SHA-256 verified).
+	cache := modao.OpenDocCache(config)
+	var revPtr *modao.DocumentRevision
+	if !*nativeOnly && !*noCache && !*offline && !seen["headed"] && !*browserMode {
+		started := time.Now()
+		if rev, revErr := modao.CheckDocumentRevision(ctx, config, nil, config.Browser.ShareURL); revErr == nil && rev.Cacheable() {
+			revPtr = &rev
+			if entry, ok := cache.LookupSlice(rev, sliceOpts.LayerID, sliceOpts.Format, sliceOpts.Scale); ok {
+				if matRes, matErr := modao.MaterializeCachedSlice(entry, sliceOpts.Out); matErr == nil {
+					fmt.Fprintf(app.Stderr, "[cache] 命中切图版本缓存（object_point=%s, %dms）\n", rev.ObjectPoint, time.Since(started).Milliseconds())
+					return writeEnvelope(app, "slice", matRes)
+				}
+			}
+		}
+	}
+	// Fast path 2: standalone 100% zero-browser native Metal-GL + FusionCore export (~0.9s cold, ZERO Chrome!).
+	if *nativeOnly || (!seen["headed"] && !*browserMode && modao.NativeRendererAvailable(config)) {
+		nCtx, nCancel := context.WithTimeout(ctx, *timeout)
+		nRes, nErr := modao.ExportSliceZeroBrowserWithRev(nCtx, config, nil, config.Browser.ShareURL, sliceOpts, revPtr, *offline, app.Stderr)
+		nCancel()
+		if nErr == nil {
+			if revPtr != nil && revPtr.Cacheable() {
+				_ = cache.RecordSlice(*revPtr, nRes)
+			}
+			return writeEnvelope(app, "slice", nRes)
+		}
+		if *nativeOnly || errors.Is(nErr, context.Canceled) {
+			return nErr
+		}
+		fmt.Fprintf(app.Stderr, "[native-gl] 零浏览器切图失败，回退 Chrome：%v\n", nErr)
+	}
 	profileTag := strings.TrimSpace(*tag)
 	if profileTag == "" {
 		profileTag = "slice"
@@ -266,11 +333,21 @@ func resolveSliceTargetWithCLI(
 }
 
 func executeSliceAttempt(ctx context.Context, config modao.Config, options modao.SliceOptions, headed bool, tag string) (modao.SliceResult, error) {
+	var hashes []string
+	if docRes, zbErr := modao.FetchDocumentZeroBrowser(ctx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{Offline: true}); zbErr == nil && docRes != nil && docRes.Doc != nil {
+		hashes = modao.CollectSubtreeImageHashes(docRes.Doc, options.LayerID)
+		if len(hashes) == 0 && options.Board.ID != "" {
+			hashes = modao.CollectSubtreeImageHashes(docRes.Doc, options.Board.ID)
+		}
+	}
 	automation, err := modao.Open(ctx, config, nil, modao.OpenOptions{Tag: tag, Headless: !headed})
 	if err != nil {
 		return modao.SliceResult{}, err
 	}
 	defer automation.Close()
+	if len(hashes) > 0 {
+		automation.SetBoardImageHashes(options.LayerID, hashes)
+	}
 	return automation.ExportSlice(ctx, options)
 }
 

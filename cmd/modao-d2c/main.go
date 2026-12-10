@@ -30,16 +30,23 @@ func main() {
 
 func newApp() *cli.App {
 	app := &cli.App{
-		Name: "modao-d2c", Summary: "在本机采集墨刀画板、历史预览和原生切图", Version: version.Version,
+		Name: "modao-d2c", Summary: "零浏览器墨刀采稿 CLI：画板 JSX/CSS、原生 GPU PNG/SVG、量化规范与历史差异", Version: version.Version,
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 	}
 	app.Commands = map[string]cli.Command{
-		"auth":    {Summary: "墨刀登录态管理", Usage: "auth status|path|login|verify|ensure", Run: func(ctx context.Context, args []string) error { return runAuth(ctx, app, args) }},
-		"boards":  {Summary: "枚举当前文档图层/画板", Run: func(ctx context.Context, args []string) error { return runBoards(ctx, app, args) }},
-		"capture": {Summary: "采集 manifest 的 D2C 与截图包", Run: func(ctx context.Context, args []string) error { return runCapture(ctx, app, args) }},
+		"auth":    {Summary: "墨刀登录态管理（支持 --fast 零浏览器验活）", Usage: "auth status|path|login|verify|ensure", Run: func(ctx context.Context, args []string) error { return runAuth(ctx, app, args) }},
+		"check":   {Summary: "零浏览器检查线上版本指纹与本地缓存状态", Run: func(ctx context.Context, args []string) error { return runCheck(ctx, app, args) }},
+		"boards":  {Summary: "零浏览器枚举页面/画板并支持跨页搜索", Run: func(ctx context.Context, args []string) error { return runBoards(ctx, app, args) }},
+		"inspect": {Summary: "零浏览器提取量化设计规范（含可选 React/Vue/HTML 代码）", Run: func(ctx context.Context, args []string) error { return runInspect(ctx, app, args) }},
+		"capture": {Summary: "零浏览器采集画板 JSX/CSS、原生 GPU 无蓝框 PNG 与证据包", Run: func(ctx context.Context, args []string) error { return runCapture(ctx, app, args) }},
+		"slice":   {Summary: "零浏览器任意倍率 1×/2×/3× PNG 或矢量 SVG 切图（免预设）", Run: func(ctx context.Context, args []string) error { return runSlice(ctx, app, args) }},
+		"assets":  {Summary: "零浏览器批量提取画板原图与矢量图标", Run: func(ctx context.Context, args []string) error { return runAssets(ctx, app, args) }},
+		"svg":     {Summary: "零浏览器无损导出节点或整板矢量 SVG", Run: func(ctx context.Context, args []string) error { return runSVG(ctx, app, args) }},
 		"history": {Summary: "历史版本列表、预览与证据化代码导出", Run: func(ctx context.Context, args []string) error { return runHistory(ctx, app, args) }},
-		"slice":   {Summary: "导出指定图层切图；--preset hd 一键高清", Run: func(ctx context.Context, args []string) error { return runSlice(ctx, app, args) }},
+		"diff":    {Summary: "零浏览器双版本画板结构/样式/文案量化差异", Run: func(ctx context.Context, args []string) error { return runDiff(ctx, app, args) }},
 		"d2c":     {Summary: "采集单个画板", Run: func(ctx context.Context, args []string) error { return runD2C(ctx, app, args) }},
+		"daemon":  {Summary: "管理常驻零浏览器热渲染守护进程（RAM Kiwi + Metal-GL 池）", Usage: "daemon start|status|stop", Run: func(ctx context.Context, args []string) error { return runDaemon(ctx, app, args) }},
+		"doctor":  {Summary: "检查登录态与零浏览器原生 GPU 渲染环境（支持 --native-only）", Run: func(ctx context.Context, args []string) error { return runDoctor(ctx, app, args) }},
 	}
 	for name, command := range app.Commands {
 		run := command.Run

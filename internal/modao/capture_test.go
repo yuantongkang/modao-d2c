@@ -19,18 +19,20 @@ import (
 type fakeCaptureBackend struct {
 	scans     []Target
 	screens   []Target
-	pages     []string
+	stages    []string
 	timeouts  []time.Duration
 	screenErr error
 	scanErr   error
+	failScan  string
 	epoch     string
 	inferred  [2]int
 }
 
 func (fake *fakeCaptureBackend) CaptureD2C(_ context.Context, target Target, timeout time.Duration) (D2CCapture, error) {
 	fake.scans = append(fake.scans, target)
+	fake.stages = append(fake.stages, "D2C")
 	fake.timeouts = append(fake.timeouts, timeout)
-	if fake.scanErr != nil {
+	if fake.scanErr != nil && (fake.failScan == "" || fake.failScan == target.ID) {
 		return D2CCapture{}, fake.scanErr
 	}
 	epoch := fake.epoch
@@ -50,6 +52,7 @@ func (fake *fakeCaptureBackend) CaptureD2C(_ context.Context, target Target, tim
 
 func (fake *fakeCaptureBackend) CaptureScreenshot(_ context.Context, target Target, out string) (string, error) {
 	fake.screens = append(fake.screens, target)
+	fake.stages = append(fake.stages, "screenshot")
 	if fake.screenErr != nil {
 		return "", fake.screenErr
 	}
@@ -67,11 +70,6 @@ func (fake *fakeCaptureBackend) CaptureScreenshot(_ context.Context, target Targ
 }
 
 func (fake *fakeCaptureBackend) Close() {}
-
-func (fake *fakeCaptureBackend) SelectPage(_ context.Context, page string) error {
-	fake.pages = append(fake.pages, page)
-	return nil
-}
 
 func writeFixturePNG(filePath string, width, height int, shade uint8) error {
 	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
@@ -257,6 +255,46 @@ func TestCapturePackRejectsAllCachedAndEmpty(t *testing.T) {
 	}
 }
 
+func TestCapturePackKeepsBothScanResultsButSkipsScreensOnScanFailure(t *testing.T) {
+	manifest := captureFixtureManifest()
+	cause := errors.New("本轮 D2C 绑定失败")
+	backend := &fakeCaptureBackend{scanErr: cause, failScan: manifest.Targets[0].ID}
+	packDir := filepath.Join(t.TempDir(), "pack")
+	summary, err := CapturePack(context.Background(), DefaultConfig(), manifest, PackOptions{PackDir: packDir, backend: backend})
+	if !errors.Is(err, cause) || summary.Status != "failed" || len(backend.screens) != 0 {
+		t.Fatalf("扫描失败应保留原因且不执行截图：%+v，%v", summary, err)
+	}
+	if got := summary.Screenshots.Result; got == nil || !got.Skipped || got.Reason != "scan-failed" {
+		t.Fatalf("截图阶段应记录跳过原因：%+v", got)
+	}
+	var scans []PackResult
+	if raw, err := os.ReadFile(summary.Scan.Workers[0].Output); err != nil || json.Unmarshal(raw, &scans) != nil ||
+		len(scans) != 2 || scans[0].ID != manifest.Targets[0].ID || scans[1].ID != manifest.Targets[1].ID ||
+		scans[0].OK || scans[0].Error != cause.Error() || !scans[1].OK {
+		t.Fatalf("扫描结果应包含原顺序的一失败一成功：%+v，%v", scans, err)
+	}
+	if _, err := os.Stat(scans[1].Raw); err != nil {
+		t.Fatalf("另一目标的 D2C 不应丢失：%v", err)
+	}
+}
+
+func TestCapturePackCodeOnlyDoesNotPublishACompletePack(t *testing.T) {
+	manifest := captureFixtureManifest()
+	backend := &fakeCaptureBackend{}
+	summary, err := CapturePack(context.Background(), DefaultConfig(), manifest, PackOptions{
+		PackDir: filepath.Join(t.TempDir(), "pack"), SkipScreens: true, backend: backend,
+	})
+	if err == nil || summary.Status != "failed" || len(backend.scans) != 2 || len(backend.screens) != 0 {
+		t.Fatalf("仅采集代码不能产出完整 pack：%+v，%v", summary, err)
+	}
+	if got := summary.Screenshots.Result; got == nil || !got.Skipped || got.Reason != "skip-screens" {
+		t.Fatalf("应保留主动跳过截图的原因：%+v", got)
+	}
+	if _, err := os.Stat(summary.Screenshots.Output); !os.IsNotExist(err) {
+		t.Fatalf("代码模式不应生成截图结果：%v", err)
+	}
+}
+
 func TestCapturePackSavesD2CButRejectsUnresolvedAutoScreenshot(t *testing.T) {
 	manifest := captureFixtureManifest()
 	manifest.Targets = manifest.Targets[:1]
@@ -347,7 +385,7 @@ func TestCapturePackRejectsWrongDocumentAutomation(t *testing.T) {
 	}
 }
 
-func TestCapturePackSelectsPageBeforeEachStageAndUsesTimeout(t *testing.T) {
+func TestCapturePackPassesPageToEachStageInOrderAndUsesTimeout(t *testing.T) {
 	manifest := captureFixtureManifest()
 	manifest.Targets[0].Page = "页面 A"
 	manifest.Targets[1].Page = "页面 B"
@@ -357,9 +395,12 @@ func TestCapturePackSelectsPageBeforeEachStageAndUsesTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(backend.pages, []string{"页面 A", "页面 B", "页面 A", "页面 B"}) ||
+	if !reflect.DeepEqual(backend.scans, manifest.Targets) || !reflect.DeepEqual(backend.screens, manifest.Targets) {
+		t.Fatalf("两个阶段都必须保留各目标的页签和顺序：scan=%+v screen=%+v", backend.scans, backend.screens)
+	}
+	if !reflect.DeepEqual(backend.stages, []string{"D2C", "D2C", "screenshot", "screenshot"}) ||
 		!reflect.DeepEqual(backend.timeouts, []time.Duration{17 * time.Second, 17 * time.Second}) {
-		t.Fatalf("页面/超时未真正应用：%+v，%+v", backend.pages, backend.timeouts)
+		t.Fatalf("必须保持两阶段先后与超时设置：stages=%v timeouts=%v", backend.stages, backend.timeouts)
 	}
 }
 
