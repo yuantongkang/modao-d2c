@@ -93,16 +93,20 @@ func putMemDoc(key string, doc *KiwiDoc, rawBytes int) {
 }
 
 func findMemoizedDoc(opts ZeroBrowserDocOptions, key string) (*KiwiDoc, int, bool) {
-	if opts.Transient {
+	if opts.Transient || opts.NoCache {
 		return nil, 0, false
 	}
 	return getMemDoc(key)
 }
 
 func memoizeDoc(opts ZeroBrowserDocOptions, key string, doc *KiwiDoc, rawBytes int) {
-	if !opts.Transient {
+	if !opts.Transient && !opts.NoCache {
 		putMemDoc(key, doc, rawBytes)
 	}
+}
+
+func docMemKey(config Config, rev DocumentRevision) string {
+	return filepath.Clean(docBinaryCacheDir(config)) + "|" + rev.FileKey + "|" + rev.RevisionKey
 }
 
 func docBinaryCacheDir(config Config) string {
@@ -190,35 +194,34 @@ func FetchDocumentZeroBrowser(
 
 	// Offline mode: reuse most recent local cached .pixkw for the fileKey without network.
 	if opts.Offline {
-		shareID, err := ExtractShareID(shareURL)
+		raw, path, rev, err := offlineDocumentSnapshot(config, shareURL)
 		if err != nil {
 			return nil, err
 		}
-		fk := OpenDocCache(config).LookupFileKey(shareID)
-		if fk != "" {
-			if raw, path, ok := loadNewestCachedDoc(config, fk); ok {
-				memKey := fk + "|" + filepath.Base(path)
-				if doc, n, hit := findMemoizedDoc(opts, memKey); hit {
-					return &ZeroBrowserDocResult{
-						Doc: doc, Revision: DocumentRevision{ShareID: shareID, FileKey: fk},
-						CacheHit: true, MemHit: true, RawBytes: n, CachePath: path,
-						TotalMS: time.Since(started).Milliseconds(),
-					}, nil
-				}
-				tDec := time.Now()
-				schema, _ := loadSchemaForDoc(ctx, config, "")
-				doc, err := DecodePixsoDoc(schema, raw)
-				if err == nil {
-					memoizeDoc(opts, memKey, doc, len(raw))
-					return &ZeroBrowserDocResult{
-						Doc: doc, Revision: DocumentRevision{ShareID: shareID, FileKey: fk},
-						CacheHit: true, RawBytes: len(raw), CachePath: path,
-						DecodeMS: time.Since(tDec).Milliseconds(),
-						TotalMS:  time.Since(started).Milliseconds(),
-					}, nil
-				}
-			}
+		memKey := docMemKey(config, rev)
+		if doc, n, hit := findMemoizedDoc(opts, memKey); hit {
+			return &ZeroBrowserDocResult{
+				Doc: doc, Revision: rev,
+				CacheHit: true, MemHit: true, RawBytes: n, CachePath: path,
+				TotalMS: time.Since(started).Milliseconds(),
+			}, nil
 		}
+		tDec := time.Now()
+		schema, err := loadSchemaForDoc(ctx, config, "")
+		if err != nil {
+			return nil, fmt.Errorf("加载 Kiwi schema 失败：%w", err)
+		}
+		doc, err := DecodePixsoDoc(schema, raw)
+		if err != nil {
+			return nil, fmt.Errorf("解码 FIC_DOCUMENT 失败：%w", err)
+		}
+		memoizeDoc(opts, memKey, doc, len(raw))
+		return &ZeroBrowserDocResult{
+			Doc: doc, Revision: rev, CacheHit: true,
+			RawBytes: len(raw), CachePath: path,
+			DecodeMS: time.Since(tDec).Milliseconds(),
+			TotalMS:  time.Since(started).Milliseconds(),
+		}, nil
 	}
 
 	var rev DocumentRevision
@@ -232,7 +235,7 @@ func FetchDocumentZeroBrowser(
 		}
 	}
 	cachePath := docBinaryCachePath(config, rev.FileKey, rev.RevisionKey)
-	memKey := rev.FileKey + "|" + rev.RevisionKey
+	memKey := docMemKey(config, rev)
 
 	if !opts.NoCache {
 		// Fast path 1: Process-wide RAM LRU cache (<1ms decode!).
@@ -332,6 +335,29 @@ func loadNewestCachedDoc(config Config, fileKey string) ([]byte, string, bool) {
 		return nil, "", false
 	}
 	return raw, bestPath, true
+}
+
+func offlineDocumentSnapshot(config Config, shareURL string) (raw []byte, path string, rev DocumentRevision, err error) {
+	if strings.TrimSpace(shareURL) == "" {
+		shareURL = config.Browser.ShareURL
+	}
+	shareID, err := ExtractShareID(shareURL)
+	if err != nil {
+		return nil, "", DocumentRevision{}, err
+	}
+	fileKey := strings.TrimSpace(OpenDocCache(config).LookupFileKey(shareID))
+	if fileKey == "" {
+		return nil, "", DocumentRevision{}, fmt.Errorf("离线快照缺少 shareID %q 对应的 fileKey", shareID)
+	}
+	raw, path, ok := loadNewestCachedDoc(config, fileKey)
+	if !ok {
+		return nil, "", DocumentRevision{}, fmt.Errorf("离线快照缺少 fileKey %q 对应的本地文档", fileKey)
+	}
+	return raw, path, DocumentRevision{
+		ShareID:     shareID,
+		FileKey:     fileKey,
+		RevisionKey: "offline-sha256:" + SHA256Bytes(raw),
+	}, nil
 }
 
 var (

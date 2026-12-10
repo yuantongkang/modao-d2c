@@ -221,18 +221,10 @@ func (a *Automation) ExportSlice(ctx context.Context, options SliceOptions) (res
 	if err != nil {
 		return SliceResult{}, err
 	}
-	digest, err := FileSHA256(out)
-	if err != nil {
-		return SliceResult{}, err
-	}
-	info, err := os.Stat(out)
-	if err != nil {
-		return SliceResult{}, err
-	}
 	return SliceResult{
 		LayerID: options.LayerID, BoardID: options.Board.ID, Page: options.Page, Scale: options.Scale,
 		AppliedScale: appliedScale, ScaleValidated: true,
-		Format: options.Format, Out: out, Bytes: info.Size(), SHA256: digest,
+		Format: options.Format, Out: out, Bytes: published.Bytes, SHA256: published.SHA256,
 		Width: published.Width, Height: published.Height,
 		LogicalWidth: dimensions.Width, LogicalHeight: dimensions.Height,
 		LogicalSizeSource: dimensions.Source, PNGValidated: published.PNGValidated,
@@ -1287,6 +1279,8 @@ func waitForNewDownloadWithRetry(ctx context.Context, root string, before fileSn
 type slicePublishResult struct {
 	Width               int
 	Height              int
+	Bytes               int64
+	SHA256              string
 	PNGValidated        bool
 	DimensionsValidated bool
 	Status              string
@@ -1308,7 +1302,7 @@ func publishSliceDownload(source, target, format string, dimensions sliceDimensi
 		if dimensions.Known &&
 			(snapshot.Info.Width != dimensions.ExpectedWidth || snapshot.Info.Height != dimensions.ExpectedHeight) {
 			return slicePublishResult{}, fmt.Errorf(
-				"下载结果 PNG 尺寸为 %dx%d，按逻辑尺寸和倍率期望 %dx%d；源文件保留在 %s",
+				"下载结果 PNG 尺寸为 %dx%d，按逻辑尺寸和倍率期望 %dx%d；未替换目标文件（来源 %s）",
 				snapshot.Info.Width, snapshot.Info.Height,
 				dimensions.ExpectedWidth, dimensions.ExpectedHeight, source,
 			)
@@ -1322,6 +1316,7 @@ func publishSliceDownload(source, target, format string, dimensions sliceDimensi
 		}
 		return slicePublishResult{
 			Width: snapshot.Info.Width, Height: snapshot.Info.Height,
+			Bytes: int64(len(snapshot.Bytes)), SHA256: snapshot.SHA256,
 			PNGValidated: true, DimensionsValidated: dimensions.Known, Status: status,
 		}, nil
 	case "svg":
@@ -1335,7 +1330,10 @@ func publishSliceDownload(source, target, format string, dimensions sliceDimensi
 		if err := WritePublicOutputFile(target, raw); err != nil {
 			return slicePublishResult{}, fmt.Errorf("原子写入切图目标失败：%w", err)
 		}
-		return slicePublishResult{Status: SliceValidationSVGUnchecked}, nil
+		return slicePublishResult{
+			Bytes: int64(len(raw)), SHA256: SHA256Bytes(raw),
+			Status: SliceValidationSVGUnchecked,
+		}, nil
 	default:
 		return slicePublishResult{}, fmt.Errorf("不支持的切图格式：%s", format)
 	}

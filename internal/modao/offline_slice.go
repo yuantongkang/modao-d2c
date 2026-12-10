@@ -1,0 +1,125 @@
+package modao
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/yuantongkang/modao-d2c/internal/report"
+	"github.com/yuantongkang/modao-d2c/internal/securefs"
+)
+
+type offlineSliceReceipt struct {
+	RequestKey string      `json:"requestKey"`
+	Snapshot   string      `json:"snapshot"`
+	Result     SliceResult `json:"result"`
+}
+
+func offlineSliceRequestKey(rev DocumentRevision, options SliceOptions) (string, error) {
+	options.Out, options.DiagnosticsDir = "", ""
+	encoded, err := json.Marshal(options)
+	if err != nil {
+		return "", err
+	}
+	return SHA256Bytes([]byte(rev.ShareID), []byte(rev.FileKey), encoded), nil
+}
+
+func replayOfflineSlice(path, key, snapshot string, options SliceOptions) (SliceResult, bool) {
+	raw, err := securefs.ReadPrivateFile(path, 64<<10)
+	var receipt offlineSliceReceipt
+	if err != nil || json.Unmarshal(raw, &receipt) != nil || receipt.RequestKey != key || receipt.Snapshot != snapshot {
+		return SliceResult{}, false
+	}
+	result := receipt.Result
+	if strings.TrimSpace(options.LayerSize) != "" {
+		width, height, err := ParseSliceLayerSize(options.LayerSize)
+		if err != nil || result.LogicalWidth != width || result.LogicalHeight != height {
+			return SliceResult{}, false
+		}
+	}
+	if !result.PNGValidated || !result.DimensionsValidated || result.Format != "png" || result.Scale != options.Scale || result.LayerID != options.LayerID || result.BoardID != options.Board.ID || !matchesSlicePixels(result.LogicalWidth, result.LogicalHeight, result.Scale, result.Width, result.Height) {
+		return SliceResult{}, false
+	}
+	result, err = MaterializeCachedSlice(CachedSliceEntry{Result: result}, options.Out)
+	if err != nil {
+		return SliceResult{}, false
+	}
+	result.SourcePath = "offline-replay:" + receipt.Result.SourcePath
+	result.DiagnosticsDir = options.DiagnosticsDir
+	return result, true
+}
+
+func ExportOfflineReplayPNG(ctx context.Context, config Config, shareURL string, options SliceOptions, force bool, log io.Writer) (SliceResult, error) {
+	if options.Format != "png" || !targetIDPattern.MatchString(options.LayerID) || !targetIDPattern.MatchString(options.Board.ID) {
+		return SliceResult{}, fmt.Errorf("离线复用仅支持已指定画板和图层的 PNG")
+	}
+	if err := validateSliceScale(options.Scale); err != nil {
+		return SliceResult{}, err
+	}
+	auth, err := LoadAuth(config)
+	if err != nil {
+		return SliceResult{}, err
+	}
+	if err := auth.Validate(SessionPolicy(config)); err != nil {
+		return SliceResult{}, err
+	}
+	raw, _, rev, err := offlineDocumentSnapshot(config, shareURL)
+	if err != nil {
+		return SliceResult{}, err
+	}
+	key, err := offlineSliceRequestKey(rev, options)
+	if err != nil {
+		return SliceResult{}, err
+	}
+	receiptPath := filepath.Join(nativeCacheHome(config), "cache", "offline-slices-v1", key+".json")
+	if strings.TrimSpace(options.Out) == "" {
+		options.Out = filepath.Join(config.Paths.OutRoot, "slices", SafeName(options.LayerID)+".png")
+	}
+	if err := ctx.Err(); err != nil {
+		return SliceResult{}, err
+	}
+	if !force {
+		if result, ok := replayOfflineSlice(receiptPath, key, rev.RevisionKey, options); ok {
+			return result, nil
+		}
+	}
+	pool, err := NewNativeRenderPool(config)
+	if err != nil {
+		return SliceResult{}, err
+	}
+	defer pool.Close()
+	schema, err := loadSchemaForDoc(ctx, config, "")
+	if err != nil {
+		return SliceResult{}, err
+	}
+	doc, err := DecodePixsoDoc(schema, raw)
+	if err != nil {
+		return SliceResult{}, err
+	}
+	dir, err := os.MkdirTemp("", "modao-offline-snapshot-*")
+	if err != nil {
+		return SliceResult{}, err
+	}
+	defer os.RemoveAll(dir)
+	snapshotPath := filepath.Join(dir, "doc.pixkw")
+	if err := os.WriteFile(snapshotPath, raw, 0o600); err != nil {
+		return SliceResult{}, err
+	}
+	result, err := pool.exportSlice(ctx, auth, &ZeroBrowserDocResult{Doc: doc, Revision: rev, CachePath: snapshotPath}, options, true, true, log)
+	if err != nil || !result.PNGValidated || !result.DimensionsValidated {
+		return result, err
+	}
+	receipt := offlineSliceReceipt{RequestKey: key, Snapshot: rev.RevisionKey, Result: result}
+	receipt.Result.Out, err = filepath.Abs(result.Out)
+	if err == nil {
+		err = report.WritePrivateJSON(receiptPath, receipt)
+	}
+	if err != nil && log != nil {
+		fmt.Fprintf(log, "已导出 PNG，但未能保存离线复用回执：%v\n", err)
+	}
+	return result, nil
+}

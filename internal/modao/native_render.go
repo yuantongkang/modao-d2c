@@ -1208,7 +1208,10 @@ func (p *NativeRenderPool) exportSlice(
 	options.Format = format
 
 	// Resolve logical dimensions from KiwiDoc directly (no browser needed!).
-	dimensions := resolveSliceDimensionsFromDoc(docRes.Doc, options)
+	dimensions, err := resolveSliceDimensionsFromDoc(docRes.Doc, options)
+	if err != nil {
+		return SliceResult{}, err
+	}
 	ext := ".png"
 	panelFormat := "PNG"
 	if format == "svg" {
@@ -1270,13 +1273,9 @@ func (p *NativeRenderPool) exportSlice(
 	if err != nil {
 		return SliceResult{}, err
 	}
-	digest, err := FileSHA256(out)
-	if err != nil {
-		return SliceResult{}, err
-	}
-	info, err := os.Stat(out)
-	if err != nil {
-		return SliceResult{}, err
+	if format == "png" && !published.DimensionsValidated && matchesSlicePixels(dimensions.Width, dimensions.Height, options.Scale, published.Width, published.Height) {
+		published.DimensionsValidated = true
+		published.Status = SliceValidationPNGVerified
 	}
 
 	return SliceResult{
@@ -1288,8 +1287,8 @@ func (p *NativeRenderPool) exportSlice(
 		ScaleValidated:      true,
 		Format:              format,
 		Out:                 out,
-		Bytes:               info.Size(),
-		SHA256:              digest,
+		Bytes:               published.Bytes,
+		SHA256:              published.SHA256,
 		Width:               published.Width,
 		Height:              published.Height,
 		LogicalWidth:        dimensions.Width,
@@ -1347,25 +1346,35 @@ func ExportSliceZeroBrowserWithRev(
 	return pool.exportSlice(ctx, auth, docRes, options, offline, true, log)
 }
 
-func resolveSliceDimensionsFromDoc(doc *KiwiDoc, options SliceOptions) sliceDimensions {
+func resolveSliceDimensionsFromDoc(doc *KiwiDoc, options SliceOptions) (sliceDimensions, error) {
 	if strings.TrimSpace(options.LayerSize) != "" {
-		if w, h, err := ParseSliceLayerSize(options.LayerSize); err == nil && w > 0 && h > 0 {
-			return sliceDimensions{Width: w, Height: h, Source: "layer-size"}
+		width, height, err := ParseSliceLayerSize(options.LayerSize)
+		if err != nil {
+			return sliceDimensions{}, err
 		}
+		if options.Format == "png" {
+			return makeSliceDimensions(width, height, "layer-size", options.Scale)
+		}
+		return sliceDimensions{Width: width, Height: height, Source: "layer-size"}, nil
 	}
 	if doc != nil {
 		if node := doc.ByID[strings.TrimSpace(options.LayerID)]; node != nil && node.Size != nil {
 			if node.Size.X > 0 && node.Size.Y > 0 {
-				return sliceDimensions{Width: node.Size.X, Height: node.Size.Y, Source: "kiwi-node"}
+				return sliceDimensions{Width: node.Size.X, Height: node.Size.Y, Source: "kiwi-node"}, nil
 			}
 		}
 	}
 	if strings.TrimSpace(options.LayerID) == strings.TrimSpace(options.Board.ID) && !options.Board.IsAutoSize() {
 		if w, h, err := ParseSize(options.Board.Size); err == nil && w > 0 && h > 0 {
-			return sliceDimensions{Width: float64(w), Height: float64(h), Source: "board-size"}
+			return sliceDimensions{Width: float64(w), Height: float64(h), Source: "board-size"}, nil
 		}
 	}
-	return sliceDimensions{}
+	return sliceDimensions{Source: SliceSizeSourceUnverified}, nil
+}
+
+func matchesSlicePixels(width, height, scale float64, pixelsWide, pixelsHigh int) bool {
+	expected, err := makeSliceDimensions(width, height, "", scale)
+	return err == nil && expected.ExpectedWidth == pixelsWide && expected.ExpectedHeight == pixelsHigh
 }
 
 func jsonInt(v any) int {
