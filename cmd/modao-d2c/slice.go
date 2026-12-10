@@ -40,6 +40,7 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	browserMode := set.Bool("browser", false, "强制使用 Chrome 浏览器导出（跳过零浏览器原生 GPU 渲染）")
 	nativeOnly := set.Bool("native-only", false, "直连原生 GPU，不回退 Chrome 或使用守护进程")
 	offline := set.Bool("offline", false, "离线模式：仅使用本地已缓存文档、图片与 WASM")
+	reuseOffline := set.Bool("reuse-offline", false, "配合 --offline 复用相同文档快照已验证的原生 PNG；资源变化时用 --no-cache 刷新")
 	noCache := set.Bool("no-cache", false, "跳过切图本地版本指纹缓存，强制重新渲染")
 	noDaemon := set.Bool("no-daemon", false, "跳过运行中的热守护进程")
 	timeout := set.Duration("timeout", 2*time.Minute, "单次尝试超时")
@@ -63,6 +64,9 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		return err
 	}
 	applyNativePngDefaults(*format, *scale, headed, timeout, retries, seen)
+	if *reuseOffline && (!*offline || *format != "png" || *browserMode || seen["headed"]) {
+		return cli.Exit(2, "--reuse-offline 需要 --offline 和 PNG 格式，不能指定 --browser 或 --headed")
+	}
 	if *retries < 0 || *retries > 3 {
 		return cli.Exit(2, "--retries 必须在 0 到 3 之间")
 	}
@@ -123,6 +127,15 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		LayerID: resolved.LayerID, LayerSize: *layerSize, Format: *format, Scale: *scale, Out: *out,
 		DiagnosticsDir: strings.TrimSpace(*diagnostics),
 	}
+	if *reuseOffline {
+		renderCtx, cancel := context.WithTimeout(ctx, *timeout)
+		defer cancel()
+		result, err := modao.ExportOfflineReplayPNG(renderCtx, config, config.Browser.ShareURL, sliceOpts, *noCache, app.Stderr)
+		if err != nil {
+			return err
+		}
+		return writeEnvelope(app, "slice", result)
+	}
 	if !*nativeOnly && !seen["headed"] && !*noDaemon {
 		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil {
 			fmt.Fprintf(app.Stderr, "[daemon] 命中常驻守护进程 %s\n", daemon.BaseURL)
@@ -151,7 +164,7 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		started := time.Now()
 		if rev, revErr := modao.CheckDocumentRevision(ctx, config, nil, config.Browser.ShareURL); revErr == nil && rev.Cacheable() {
 			revPtr = &rev
-			if entry, ok := cache.LookupSlice(rev, sliceOpts.LayerID, sliceOpts.Format, sliceOpts.Scale); ok {
+			if entry, ok := cache.LookupSliceForOptions(rev, sliceOpts); ok {
 				if matRes, matErr := modao.MaterializeCachedSlice(entry, sliceOpts.Out); matErr == nil {
 					fmt.Fprintf(app.Stderr, "[cache] 命中切图版本缓存（object_point=%s, %dms）\n", rev.ObjectPoint, time.Since(started).Milliseconds())
 					return writeEnvelope(app, "slice", matRes)

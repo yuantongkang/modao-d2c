@@ -19,6 +19,12 @@
 
 说明：零浏览器指**读取、代码生成、渲染与切图阶段**不启动 Chrome，不等于免登录或免授权；首次 `auth login` 扫码登录、或显式传 `--browser` / `--headed` 时仍使用独立 Chrome。Windows x64（AMD Radeon 780M D3D11 ANGLE）已实测验证 `0.2.0` 原生离屏渲染与热守护进程（`1886×543` 1× PNG 热渲染 **72 ms**、2× PNG **204 ms**，`openTabs: []`）。Windows / Linux 下纯 Go 的 `check`、`boards`、`inspect`、`diff`、`assets`、`svg` 与 `capture --skip-screens` 同样零浏览器运行；截图/切图在未配置原生后端时默认自动回退 Chrome，Windows 也可按 [`experimental/nativegl/README.md`](experimental/nativegl/README.md) 自行构建 ANGLE 后端。
 
+### 复用离线 PNG（v0.3.0）
+
+在原有 PNG 切图命令上加 `--offline --reuse-offline`，可重复导出同一份本地文档快照。首次仍需已有本地文档、有效会话与可用的原生渲染环境。再次导出会校验文档、参数和成品 SHA-256：同路径不重写，换 `--out` 则原子复制。源 PNG 缺失或内容变化时会重新渲染。字体、图片或渲染引擎更新后，加 `--no-cache` 强制刷新。该模式不检查线上版本。
+
+Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 次），同路径回放 9.2 ms、换路径回放 13.4 ms（各 10 次）。这是重复导出提速，不是首次渲染提速。
+
 ## 为什么做这个工具
 
 设计交接不该只有一个链接和几张散落的截图。前端要知道该做哪张画板，走查要知道拿哪张图做对照，交给 AI 时还要把对应的代码、设计规范和素材一起给齐。少一环，就容易拿错同名画板、混用新旧稿，或者在设计改版后把整套素材手工导一遍。
@@ -45,7 +51,7 @@
 | 方式 | 运行环境 | 说明 |
 | --- | --- | --- |
 | npm registry（推荐） | Node.js 22+（无需装 Go） | [查看 `@yuantongkang/modao-d2c`](https://www.npmjs.com/package/@yuantongkang/modao-d2c)；macOS 内置原生 Metal-GL 渲染组件 |
-| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.2.0` |
+| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.3.0` |
 | GitHub Actions 安装包 | 同 npm 安装 | 可从 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm` tarball 安装 |
 
 ```sh

@@ -1296,23 +1296,18 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 	// 0. Version-pinned slice cache (<5ms hit with full SHA-256 verification!).
 	cache := OpenDocCache(d.config)
 	var revPtr *DocumentRevision
-	layerID := strings.TrimSpace(req.Options.LayerID)
-	if layerID == "" {
-		layerID = strings.TrimSpace(req.Options.Board.ID)
+	cacheOptions := req.Options
+	if strings.TrimSpace(cacheOptions.Format) == "" {
+		cacheOptions.Format = "svg"
 	}
-	sliceFormat := strings.ToLower(strings.TrimSpace(req.Options.Format))
-	if sliceFormat == "" {
-		sliceFormat = "svg"
-	}
-	sliceScale := req.Options.Scale
-	if sliceScale <= 0 {
-		sliceScale = 1
+	if cacheOptions.Scale <= 0 {
+		cacheOptions.Scale = 1
 	}
 	if !req.Offline {
 		if rev, revErr := d.checkRevisionCached(r.Context(), d.config, shareURL, req.NoCache); revErr == nil && rev.Cacheable() {
 			revPtr = &rev
 			if !req.NoCache {
-				if entry, ok := cache.LookupSlice(rev, layerID, sliceFormat, sliceScale); ok {
+				if entry, ok := cache.LookupSliceForOptions(rev, cacheOptions); ok {
 					if matRes, matErr := MaterializeCachedSlice(entry, req.Options.Out); matErr == nil {
 						d.cacheHits.Add(1)
 						writeServiceJSON(w, http.StatusOK, DaemonSliceResponse{

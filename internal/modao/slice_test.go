@@ -229,6 +229,53 @@ func TestPublishSliceDownloadReportsActualDimensionsAndValidation(t *testing.T) 
 	}
 }
 
+func TestPublishSliceDownloadReturnsBytesAndSHA256(t *testing.T) {
+	dir := t.TempDir()
+
+	pngSource := filepath.Join(dir, "source.png")
+	writeSliceTestPNG(t, pngSource, 4, 3)
+	pngRaw, err := os.ReadFile(pngSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngTarget := filepath.Join(dir, "target.png")
+	pngPublished, err := publishSliceDownload(pngSource, pngTarget, "png", sliceDimensions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pngPublished.Bytes != int64(len(pngRaw)) || pngPublished.SHA256 != SHA256Bytes(pngRaw) {
+		t.Fatalf("PNG publish receipt does not bind source bytes: %+v", pngPublished)
+	}
+	pngWritten, err := os.ReadFile(pngTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(pngWritten) != string(pngRaw) || pngPublished.SHA256 != SHA256Bytes(pngWritten) {
+		t.Fatal("PNG publish receipt does not match the published target")
+	}
+
+	svgRaw := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>`)
+	svgSource := filepath.Join(dir, "source.svg")
+	if err := os.WriteFile(svgSource, svgRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svgTarget := filepath.Join(dir, "target.svg")
+	svgPublished, err := publishSliceDownload(svgSource, svgTarget, "svg", sliceDimensions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svgPublished.Bytes != int64(len(svgRaw)) || svgPublished.SHA256 != SHA256Bytes(svgRaw) {
+		t.Fatalf("SVG publish receipt does not bind source bytes: %+v", svgPublished)
+	}
+	svgWritten, err := os.ReadFile(svgTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(svgWritten) != string(svgRaw) || svgPublished.SHA256 != SHA256Bytes(svgWritten) {
+		t.Fatal("SVG publish receipt does not match the published target")
+	}
+}
+
 func TestValidateSlicePanelFormatFailsClosed(t *testing.T) {
 	if _, err := validateSlicePanelFormat(sliceFormatState{}, "png"); err == nil {
 		t.Fatal("missing panel was accepted")

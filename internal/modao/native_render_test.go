@@ -197,20 +197,20 @@ func TestResolveSliceDimensionsFromDoc(t *testing.T) {
 		},
 	}
 	// 1. Explicit LayerSize wins.
-	d1 := resolveSliceDimensionsFromDoc(doc, SliceOptions{LayerID: "2143:163", LayerSize: "100x50"})
-	if d1.Width != 100 || d1.Height != 50 || d1.Source != "layer-size" {
+	d1, err := resolveSliceDimensionsFromDoc(doc, SliceOptions{LayerID: "2143:163", LayerSize: "100x50", Format: "png", Scale: 3})
+	if err != nil || !d1.Known || d1.ExpectedWidth != 300 || d1.ExpectedHeight != 150 || d1.Source != "layer-size" {
 		t.Fatalf("unexpected d1: %+v", d1)
 	}
 	// 2. KiwiDoc node bounds win when LayerSize is empty.
-	d2 := resolveSliceDimensionsFromDoc(doc, SliceOptions{LayerID: "2143:163"})
-	if d2.Width != 849.2 || d2.Height != 313.8 || d2.Source != "kiwi-node" {
+	d2, err := resolveSliceDimensionsFromDoc(doc, SliceOptions{LayerID: "2143:163"})
+	if err != nil || d2.Source != "kiwi-node" || !matchesSlicePixels(d2.Width, d2.Height, 2, 1698, 628) || matchesSlicePixels(d2.Width, d2.Height, 2, 1699, 628) {
 		t.Fatalf("unexpected d2: %+v", d2)
 	}
 	// 3. Board size fallback when node is not in doc.
-	d3 := resolveSliceDimensionsFromDoc(doc, SliceOptions{
+	d3, err := resolveSliceDimensionsFromDoc(doc, SliceOptions{
 		Board: Target{ID: "9:9", Size: "1440x900"}, LayerID: "9:9",
 	})
-	if d3.Width != 1440 || d3.Height != 900 || d3.Source != "board-size" {
+	if err != nil || d3.Width != 1440 || d3.Height != 900 || d3.Source != "board-size" {
 		t.Fatalf("unexpected d3: %+v", d3)
 	}
 }
@@ -450,6 +450,41 @@ func TestDocCacheSliceHitInvalidationAndTamper(t *testing.T) {
 	}
 	if _, ok := cache.LookupSlice(rev1, "10:20", "svg", 2); ok {
 		t.Fatal("expected tampered slice file to fail SHA-256 verification")
+	}
+}
+
+func TestCachedSliceChecksRequestedDimensionsAndExactScale(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Paths.Home = t.TempDir()
+	cache := OpenDocCache(cfg)
+	rev := DocumentRevision{FileKey: "doc", RevisionKey: "rev", ObjectPoint: "point"}
+	path := filepath.Join(cfg.Paths.Home, "layer.png")
+	var payload bytes.Buffer
+	if err := png.Encode(&payload, image.NewRGBA(image.Rect(0, 0, 6, 8))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, payload.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orig := SliceResult{LayerID: "1:2", Format: "png", Scale: 2, Out: path, SHA256: SHA256Bytes(payload.Bytes()), PNGValidated: true, Width: 6, Height: 8, LogicalWidth: 3, LogicalHeight: 4, LogicalSizeSource: "kiwi-node"}
+	if err := cache.RecordSlice(rev, orig); err != nil {
+		t.Fatal(err)
+	}
+	options := SliceOptions{LayerID: orig.LayerID, Format: orig.Format, Scale: orig.Scale}
+	for _, layerSize := range []string{"", "3x4"} {
+		options.LayerSize = layerSize
+		entry, ok := cache.LookupSliceForOptions(rev, options)
+		if !ok || !entry.Result.DimensionsValidated || entry.Result.ValidationStatus != SliceValidationPNGVerified {
+			t.Fatalf("尺寸 %q 未命中已校验缓存：%+v", layerSize, entry)
+		}
+	}
+	options.LayerSize = "4x3"
+	if _, ok := cache.LookupSliceForOptions(rev, options); ok {
+		t.Fatal("不应复用尺寸不匹配的 PNG")
+	}
+	options.Scale, options.LayerSize = 2.0001, ""
+	if _, ok := cache.LookupSliceForOptions(rev, options); ok {
+		t.Fatal("不应复用倍率不匹配的 PNG")
 	}
 }
 

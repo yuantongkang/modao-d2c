@@ -1,14 +1,18 @@
 package modao
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/yuantongkang/modao-d2c/internal/imageops"
 	"github.com/yuantongkang/modao-d2c/internal/report"
 	"github.com/yuantongkang/modao-d2c/internal/securefs"
 	"github.com/yuantongkang/modao-d2c/internal/version"
@@ -172,12 +176,35 @@ func (c *DocCache) LookupSlice(rev DocumentRevision, layerID, format string, sca
 	idx := c.load()
 	entry, ok := idx.Slices[key]
 	docCacheMu.Unlock()
-	if !ok || entry.RevisionKey != rev.RevisionKey || entry.Result.Out == "" || entry.Result.SHA256 == "" {
+	if !ok || entry.RevisionKey != rev.RevisionKey || entry.Scale != scale || entry.Result.Out == "" || entry.Result.SHA256 == "" {
 		return CachedSliceEntry{}, false
 	}
 	digest, err := FileSHA256(entry.Result.Out)
 	if err != nil || digest != entry.Result.SHA256 {
 		return CachedSliceEntry{}, false
+	}
+	return entry, true
+}
+
+func (c *DocCache) LookupSliceForOptions(rev DocumentRevision, options SliceOptions) (CachedSliceEntry, bool) {
+	layerID := strings.TrimSpace(options.LayerID)
+	if layerID == "" {
+		layerID = strings.TrimSpace(options.Board.ID)
+	}
+	entry, ok := c.LookupSlice(rev, layerID, options.Format, options.Scale)
+	if !ok || entry.Format != "png" {
+		return entry, ok
+	}
+	result := &entry.Result
+	if strings.TrimSpace(options.LayerSize) != "" {
+		width, height, err := ParseSliceLayerSize(options.LayerSize)
+		if err != nil || !result.PNGValidated || !matchesSlicePixels(width, height, entry.Scale, result.Width, result.Height) {
+			return CachedSliceEntry{}, false
+		}
+		result.LogicalWidth, result.LogicalHeight, result.LogicalSizeSource = width, height, "layer-size"
+	}
+	if result.PNGValidated && matchesSlicePixels(result.LogicalWidth, result.LogicalHeight, entry.Scale, result.Width, result.Height) {
+		result.DimensionsValidated, result.ValidationStatus = true, SliceValidationPNGVerified
 	}
 	return entry, true
 }
@@ -208,25 +235,37 @@ func (c *DocCache) RecordSlice(rev DocumentRevision, res SliceResult) error {
 }
 
 // MaterializeCachedSlice copies a verified cached slice into outPath (if specified and different).
+// The bytes actually published are re-verified against entry.Result.SHA256. For the in-place
+// case (empty outPath or the same file) the source is hash-checked without rewriting it.
 func MaterializeCachedSlice(entry CachedSliceEntry, outPath string) (SliceResult, error) {
 	res := entry.Result
+	wantSHA := strings.TrimSpace(res.SHA256)
+	if strings.TrimSpace(res.Out) == "" {
+		return SliceResult{}, fmt.Errorf("缓存切图源路径为空")
+	}
+	if wantSHA == "" {
+		return SliceResult{}, fmt.Errorf("缓存切图缺少 SHA-256：%s", res.Out)
+	}
 	dst := strings.TrimSpace(outPath)
 	if dst == "" {
 		dst = res.Out
+	}
+	absSrc, errSrc := filepath.Abs(res.Out)
+	absDst, errDst := filepath.Abs(dst)
+	if errSrc == nil && errDst == nil && absSrc == absDst {
+		if err := verifyCachedSliceSource(res.Out, wantSHA); err != nil {
+			return SliceResult{}, err
+		}
 	} else {
-		absSrc, err1 := filepath.Abs(res.Out)
-		absDst, err2 := filepath.Abs(dst)
-		if err1 != nil || err2 != nil || absSrc != absDst {
-			data, err := os.ReadFile(res.Out)
-			if err != nil {
-				return SliceResult{}, err
-			}
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return SliceResult{}, err
-			}
-			if err := securefs.WriteFileAtomic(dst, data, 0o644); err != nil {
-				return SliceResult{}, err
-			}
+		data, err := readSliceSource(res.Out)
+		if err != nil {
+			return SliceResult{}, fmt.Errorf("读取缓存切图源文件失败：%w", err)
+		}
+		if gotSHA := SHA256Bytes(data); gotSHA != wantSHA {
+			return SliceResult{}, fmt.Errorf("缓存切图 SHA-256 校验失败：实际 %s，期望 %s", gotSHA, wantSHA)
+		}
+		if err := WritePublicOutputFile(dst, data); err != nil {
+			return SliceResult{}, fmt.Errorf("原子写入切图目标失败：%w", err)
 		}
 	}
 	res.Out = dst
@@ -234,6 +273,59 @@ func MaterializeCachedSlice(entry CachedSliceEntry, outPath string) (SliceResult
 		res.SourcePath = "version-cache:" + res.SourcePath
 	}
 	return res, nil
+}
+
+// verifyCachedSliceSource streams the source through SHA-256 so the common in-place cache
+// hit does not retain a second full copy of a potentially large slice in memory.
+func verifyCachedSliceSource(path, wantSHA string) error {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("读取缓存切图源文件失败：%w", err)
+	}
+	if !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("缓存切图源不是普通文件：%s", path)
+	}
+	if before.Size() > imageops.MaxPNGEncodedBytes {
+		return fmt.Errorf("缓存切图源超过 %d 字节限制：%s", imageops.MaxPNGEncodedBytes, path)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("读取缓存切图源文件失败：%w", err)
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("读取缓存切图源状态失败：%w", err)
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+		return fmt.Errorf("缓存切图源在读取前发生变化：%s", path)
+	}
+	hash := sha256.New()
+	written, err := io.Copy(hash, io.LimitReader(file, imageops.MaxPNGEncodedBytes+1))
+	if err != nil {
+		return fmt.Errorf("读取缓存切图源文件失败：%w", err)
+	}
+	if written > imageops.MaxPNGEncodedBytes {
+		return fmt.Errorf("缓存切图源超过 %d 字节限制：%s", imageops.MaxPNGEncodedBytes, path)
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("读取缓存切图源状态失败：%w", err)
+	}
+	if !os.SameFile(opened, after) || after.Size() != written || !after.ModTime().Equal(opened.ModTime()) {
+		return fmt.Errorf("缓存切图源在读取时发生变化：%s", path)
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("缓存切图源在读取后消失：%w", err)
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(opened, current) || current.Size() != written || !current.ModTime().Equal(opened.ModTime()) {
+		return fmt.Errorf("缓存切图源在读取时发生变化：%s", path)
+	}
+	if gotSHA := hex.EncodeToString(hash.Sum(nil)); gotSHA != wantSHA {
+		return fmt.Errorf("缓存切图 SHA-256 校验失败：实际 %s，期望 %s", gotSHA, wantSHA)
+	}
+	return nil
 }
 
 func (c *DocCache) LookupBoards(rev DocumentRevision, page string, expandIDs []string) ([]Board, bool) {

@@ -1,6 +1,6 @@
 {
   "name": "@yuantongkang/modao-d2c",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "零浏览器墨刀采稿 CLI：纯 Go Kiwi 协议 + 原生 GPU 离屏渲染，秒级产出 JSX/CSS、1×/2×/3× PNG、SVG、量化规范与历史差异（macOS 开箱内置原生渲染，跨平台支持自动回退 Chrome）。",
   "keywords": [
     "modao",
