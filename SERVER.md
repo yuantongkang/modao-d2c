@@ -17,7 +17,7 @@ $share = 'https://modao.cc/design/share/REPLACE_WITH_SHARE_ID'
 
 首次启动会在 `%USERPROFILE%\.modao-d2c-cli\server` 生成两个文件。通过受信任的文件传输渠道只将 `client.json` 交给 Mac，保管好其中的访问令牌。`server.json` 包含服务端私钥，保留在 Windows 用户私有目录。墨刀会话和浏览器配置也留在服务端。证书绑定具体 IP，换地址或轮换凭证时先停止旧服务，指定新的空 `--state-dir` 启动，再重新配对。
 
-Windows 需安装 Chrome 完成首次登录。纯 Go 查询、规范提取与 `capture --skip-screens` 可直接运行。完整截图与切图可使用本机 Chrome 回退，或者配置 Node.js 和 Windows x64 原生 ANGLE 后端。原生模式在 `modao-d2c.exe` 旁的 `native-gl` 目录查找 `modao_gl.node`、`render_worker.mjs`、`libEGL.dll` 和 `libGLESv2.dll`，可用 `./modao-d2c.exe doctor --native-only` 检查。部署包只含 CLI，需自行提供这些原生组件。
+Windows 使用 Chrome 完成首次登录。服务端默认通过 Go 进行查询、规范提取、切图和画板渲染，首次采稿时会按需加载授权范围内的图片和字体。独立程序只需 `modao-d2c.exe` 即可启动服务。
 
 ## 从 Mac 调用
 
@@ -40,6 +40,7 @@ set -gx MODAO_SERVER_URL https://192.168.1.20:8787
 ./modao-d2c remote capture --board-id 1:2 --out capture.zip
 ./modao-d2c remote capture --manifest ./boards.yaml --skip-screens --out code.zip
 ./modao-d2c remote slice --board-id 1:2 --layer-id 1:3 --scale 2 --out slice.zip
+./modao-d2c remote slice --go-only --board-id 1:2 --layer-id 1:3 --scale 3 --out vector.zip
 ./modao-d2c remote assets --board-id 1:2 --svg --out assets.zip
 ./modao-d2c remote svg --board-id 1:2 --out vectors.zip
 ./modao-d2c remote history --out history.zip
@@ -49,6 +50,8 @@ set -gx MODAO_SERVER_URL https://192.168.1.20:8787
 也可以逐次使用 `--profile` 和 `--server`。`--manifest` 由客户端读取，传递分享稿、页面、展开路径、画板列表及 `skipScreens`。每批最多 32 个画板。请为每次导出选择一个新的本地 ZIP 文件名。客户端校验归档长度、SHA-256 和各文件 CRC 后才将 ZIP 发布到指定路径；使用支持硬链接的文件系统，例如 NTFS 或 APFS。压缩包以 `result.json` 为入口，清单路径相对于解压根目录。任务结束后，服务端释放本次临时文件，保留文档和渲染缓存。
 
 ## HTTP 接口
+
+`GET /v1/health` 返回的 `goRenderer` 标识纯 Go PNG 渲染器版本。`remote slice` 和 `remote capture` 默认使用纯 Go，带截图的任务也可显式传 `--go-only`，对应请求字段 `"goOnly":true`。遇到不支持的图层返回 HTTP 422。PNG 引擎标识见 `result.json` 中的 `sourcePath` 或采稿包 `pair.json` 中的 `screenshot.renderer`。
 
 客户端信任 `client.json` 内的证书，并在 HTTPS 请求中使用 `Authorization: Bearer <token>`。`GET /v1/health` 与所有业务接口均需鉴权。业务请求为 `POST /v1/<操作名>`，请求体为 JSON 对象，字段使用 `url`、`boardId`、`allPages`、`layerId`、`skipScreens` 等驼峰名称。例如 `POST /v1/inspect` 可发送 `{"boardId":"1:2","code":true,"lang":"react"}`。服务端只接受已登记的分享稿，输出路径由服务端生成。
 

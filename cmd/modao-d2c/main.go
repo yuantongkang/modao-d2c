@@ -40,7 +40,7 @@ func newApp() *cli.App {
 		"check":   {Summary: "零浏览器检查线上版本指纹与本地缓存状态", Run: func(ctx context.Context, args []string) error { return runCheck(ctx, app, args) }},
 		"boards":  {Summary: "零浏览器枚举页面/画板并支持跨页搜索", Run: func(ctx context.Context, args []string) error { return runBoards(ctx, app, args) }},
 		"inspect": {Summary: "零浏览器提取量化设计规范（含可选 React/Vue/HTML 代码）", Run: func(ctx context.Context, args []string) error { return runInspect(ctx, app, args) }},
-		"capture": {Summary: "零浏览器采集画板 JSX/CSS、原生 GPU 无蓝框 PNG 与证据包", Run: func(ctx context.Context, args []string) error { return runCapture(ctx, app, args) }},
+		"capture": {Summary: "采集画板 JSX/CSS、纯 Go 渲染的 PNG 与证据包", Run: func(ctx context.Context, args []string) error { return runCapture(ctx, app, args) }},
 		"slice":   {Summary: "零浏览器任意倍率 1×/2×/3× PNG 或矢量 SVG 切图（免预设）", Run: func(ctx context.Context, args []string) error { return runSlice(ctx, app, args) }},
 		"assets":  {Summary: "零浏览器批量提取画板原图与矢量图标", Run: func(ctx context.Context, args []string) error { return runAssets(ctx, app, args) }},
 		"svg":     {Summary: "零浏览器无损导出节点或整板矢量 SVG", Run: func(ctx context.Context, args []string) error { return runSVG(ctx, app, args) }},

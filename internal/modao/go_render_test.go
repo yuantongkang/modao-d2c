@@ -1,0 +1,123 @@
+package modao
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func goSceneFixture() *KiwiDoc {
+	frame := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "FRAME", Size: &KiwiVec2{X: 8, Y: 6}}
+	shape := &KiwiNode{
+		GUID: KiwiGUID{1, 2}, Type: "ELLIPSE", Size: &KiwiVec2{X: 4, Y: 4},
+		HasParent: true, ParentGUID: frame.GUID, ParentPosition: "b",
+		Transform:  &KiwiMatrix{M00: 1, M11: 1, M02: 2, M12: 1},
+		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, A: 1}}},
+	}
+	base := &KiwiNode{
+		GUID: KiwiGUID{1, 3}, Type: "RECTANGLE", Size: frame.Size,
+		HasParent: true, ParentGUID: frame.GUID, ParentPosition: "a",
+		BackgroundPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{B: 1, A: 1}}},
+	}
+	return BuildKiwiDoc("test", &KiwiMsg{Nodes: []*KiwiNode{frame, base, shape}})
+}
+
+func TestGoSliceWithoutGPUOrDocumentFile(t *testing.T) {
+	doc := &ZeroBrowserDocResult{Doc: goSceneFixture()}
+	options := SliceOptions{Board: Target{ID: "1:1"}, Format: "png", Scale: 2, Out: filepath.Join(t.TempDir(), "out.png")}
+	for _, only := range []bool{false, true} {
+		options.GoOnly = only
+		result, err := (SliceRenderer{}).ExportSlice(t.Context(), nil, doc, options, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(options.Out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.SourcePath != GoPNGRenderer || result.SHA256 != SHA256Bytes(data) || !result.PNGValidated || !result.DimensionsValidated || result.Width != 16 || result.Height != 12 {
+			t.Fatalf("纯 Go 导出回执错误 %+v", result)
+		}
+		pixels, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if color.NRGBAModel.Convert(pixels.At(8, 6)) != (color.NRGBA{R: 255, A: 255}) || color.NRGBAModel.Convert(pixels.At(1, 1)) != (color.NRGBA{B: 255, A: 255}) {
+			t.Fatal("子节点叠放顺序或平移错误")
+		}
+		if len(doc.Doc.ByID["1:3"].FillPaints) != 0 {
+			t.Fatal("渲染改写了共享文档")
+		}
+	}
+}
+
+func TestGoSliceRejectsPartialAndMismatchedResults(t *testing.T) {
+	doc := &ZeroBrowserDocResult{Doc: goSceneFixture()}
+	options := SliceOptions{Board: Target{ID: "1:1"}, GoOnly: true, Format: "png", Scale: 1, Out: filepath.Join(t.TempDir(), "existing.png")}
+	if err := os.WriteFile(options.Out, []byte("旧文件"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(ctx context.Context, expected error) {
+		t.Helper()
+		_, err := (SliceRenderer{}).ExportSlice(ctx, nil, doc, options, true, nil)
+		if !errors.Is(err, expected) {
+			t.Fatalf("未返回预期错误 %v，得到 %v", expected, err)
+		}
+		if data, err := os.ReadFile(options.Out); err != nil || string(data) != "旧文件" {
+			t.Fatal("失败后覆盖了旧文件")
+		}
+	}
+	child := doc.Doc.ByID["1:2"]
+	child.Type = "VIDEO"
+	check(t.Context(), ErrGoRenderUnsupported)
+	child.Type = "ELLIPSE"
+	child.Effects = []KiwiEffect{{Type: "UNKNOWN"}}
+	check(t.Context(), ErrGoRenderUnsupported)
+	child.Effects = nil
+	options.LayerSize = "9x6"
+	check(t.Context(), ErrGoSlice)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	check(canceled, context.Canceled)
+}
+
+func TestGoCaptureEvidence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stage.png")
+	scene := kiwiScene{doc: goSceneFixture(), scale: 1}
+	if err := scene.renderPNG(t.Context(), "1:1", path, AutoSize); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "board.png")
+	target := Target{ID: "1:1", Size: "8x6"}
+	raw, err := publishGoCapture(path, out, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := readCaptureImageProof(target, out, raw)
+	if err != nil || proof.SHA256 == "" || proof.SHA256 != proof.RawSHA256 {
+		t.Fatalf("截图证据无效 %v", err)
+	}
+	target.Size = "8x7"
+	if err := scene.renderPNG(t.Context(), target.ID, filepath.Join(dir, "wrong.png"), target.Size); !errors.Is(err, ErrGoRenderUnsupported) {
+		t.Fatalf("未回退不匹配的截图尺寸 %v", err)
+	}
+	if _, err := publishGoCapture(path, out, target); err == nil {
+		t.Fatal("未拒绝截图尺寸不匹配")
+	}
+}
+
+func TestGoSliceCacheIsolation(t *testing.T) {
+	options := SliceOptions{GoOnly: true}
+	if options.acceptsRenderer("native-gl:FusionCore") || options.acceptsRenderer("go:old") || !options.acceptsRenderer(GoPNGRenderer) {
+		t.Fatal("纯 Go 模式命中了其他引擎")
+	}
+	if (SliceOptions{GPUOnly: true}).acceptsRenderer(GoPNGRenderer) {
+		t.Fatal("原生 GPU 模式命中了 Go 结果")
+	}
+}

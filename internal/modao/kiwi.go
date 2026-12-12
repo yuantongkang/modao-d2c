@@ -824,6 +824,8 @@ type KiwiNode struct {
 	FrameMaskDisabled bool
 	HasFrameMask      bool
 	Mask              bool
+	MaskType          string
+	MaskIsOutline     bool
 	ShowMask          bool
 	InternalOnly      bool
 	IsStateGroup      bool
@@ -867,6 +869,8 @@ type KiwiNode struct {
 	BorderIndep      bool
 	Effects          []KiwiEffect
 	FillGeometry     []KiwiPathRef
+	VectorNetwork    *int32
+	VectorSize       *KiwiVec2
 	StrokeGeometry   []KiwiPathRef
 
 	StackMode               string
@@ -2216,6 +2220,30 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 				}
 				node.Effects = append(node.Effects, ef)
 			}
+		case "vectorData":
+			for err == nil {
+				fieldID, readErr := bb.ReadVarUint()
+				if readErr != nil {
+					return nil, readErr
+				}
+				if fieldID == 0 {
+					break
+				}
+				field := f.TypeDef.fieldByVal(fieldID)
+				if field == nil {
+					return nil, fmt.Errorf("VectorData 未知字段 %d", fieldID)
+				}
+				switch field.Name {
+				case "vectorNetworkBlob":
+					index, e := bb.ReadVarInt()
+					node.VectorNetwork, err = &index, e
+				case "normalizedSize":
+					size, e := s.decodeVec2(bb)
+					node.VectorSize, err = &size, e
+				default:
+					err = s.skipField(bb, field)
+				}
+			}
 		case "fillGeometry":
 			n, e := bb.ReadVarUint()
 			if e != nil {
@@ -2431,6 +2459,10 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 			node.FrameMaskDisabled, node.HasFrameMask, err = v, true, e
 		case "mask":
 			node.Mask, err = bb.ReadBool()
+		case "maskType":
+			node.MaskType, err = s.readEnum(bb, f.Type)
+		case "maskIsOutline":
+			node.MaskIsOutline, err = bb.ReadBool()
 		case "showMask":
 			node.ShowMask, err = bb.ReadBool()
 		case "internalOnly":

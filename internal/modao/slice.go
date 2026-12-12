@@ -28,6 +28,8 @@ const (
 var ErrSliceDownloadMissing = errors.New("切图下载未产生")
 
 type SliceOptions struct {
+	GoOnly         bool `json:"goOnly,omitempty"`
+	GPUOnly        bool `json:"gpuOnly,omitempty"`
 	Board          Target
 	Page           string
 	LayerID        string

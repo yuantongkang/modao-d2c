@@ -642,6 +642,7 @@ type DaemonSliceResponse struct {
 }
 
 type DaemonHealthResponse struct {
+	GoRenderer       string                `json:"goRenderer,omitempty"`
 	OK               bool                  `json:"ok"`
 	Service          string                `json:"service"`
 	PID              int                   `json:"pid"`
@@ -719,6 +720,7 @@ func (d *Daemon) handleHealth(w http.ResponseWriter) {
 		nativeSt = &st
 	}
 	writeServiceJSON(w, http.StatusOK, DaemonHealthResponse{
+		GoRenderer:       GoPNGRenderer,
 		OK:               true,
 		Service:          "modao-d2c-daemon",
 		PID:              os.Getpid(),
@@ -793,7 +795,13 @@ func (d *Daemon) handleBoards(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
+			d.errTotal.Add(1)
+			writeServiceJSON(w, http.StatusBadRequest, map[string]any{"error": bErr.Error()})
+			return
 		}
+		d.errTotal.Add(1)
+		writeServiceJSON(w, http.StatusBadGateway, map[string]any{"error": "未取得墨刀文档"})
+		return
 	}
 
 	if !req.NoCache && revPtr != nil {
@@ -928,7 +936,7 @@ func (d *Daemon) handleCapture(w http.ResponseWriter, r *http.Request) {
 	if rev, revErr := d.checkRevisionCached(r.Context(), resolvedCfg, shareURL, req.NoCache); revErr == nil && rev.Cacheable() {
 		revPtr = &rev
 		resolvedOpts.PrecheckedRev = revPtr
-		if !req.NoCache {
+		if !req.NoCache && !resolvedOpts.GoOnly {
 			hits := make([]CachedTargetEntry, len(manifest.Targets))
 			allHit := len(manifest.Targets) > 0
 			for i, target := range manifest.Targets {
@@ -974,92 +982,34 @@ func (d *Daemon) handleCapture(w http.ResponseWriter, r *http.Request) {
 		return expandedTargets
 	}
 
-	// 1.5. Zero-browser fast-fail for SECTION targets & full zero-browser execution for --skip-screens!
+	// 使用共享的 Go 采稿流程；浏览器只接收显式请求。
 	if !req.Browser {
-		if resolvedOpts.SkipScreens {
-			summary, capErr := CapturePack(r.Context(), resolvedCfg, manifest, resolvedOpts)
-			if capErr != nil && req.ExpandSection && len(manifest.Targets) == 1 {
-				var secErr *SectionNodesError
-				if errors.As(capErr, &secErr) && len(secErr.Children) > 0 {
-					manifest.Targets = expandSectionTargets(secErr)
-					summary, capErr = CapturePack(r.Context(), resolvedCfg, manifest, resolvedOpts)
-				}
-			}
-			resp := DaemonCaptureResponse{
-				Summary: summary, ZeroBrowser: true, Revision: revPtr,
-				DurationMS: time.Since(started).Milliseconds(),
-			}
-			if capErr != nil {
-				d.errTotal.Add(1)
-				resp.Error = capErr.Error()
-			} else if revPtr != nil && summary.Status == "ok" {
-				_ = cache.RecordPackTargets(*revPtr, summary)
-			}
-			writeServiceJSON(w, http.StatusOK, resp)
-			return
-		}
-		// Pre-fetch RAM-cached KiwiDoc ONCE: used for SECTION fast-fail, revision tracking,
-		// AND passed into CapturePack.PreloadedDoc (enables 100% zero-browser native Metal-GL capture!).
-		if docRes, zbErr := FetchDocumentZeroBrowser(r.Context(), resolvedCfg, nil, shareURL, ZeroBrowserDocOptions{
+		docRes, zbErr := FetchDocumentZeroBrowser(r.Context(), resolvedCfg, nil, shareURL, ZeroBrowserDocOptions{
 			NoCache:       req.NoCache,
 			PrecheckedRev: revPtr,
-		}); zbErr == nil && docRes != nil && docRes.Doc != nil {
-			resolvedOpts.PreloadedDoc = docRes.Doc
-			resolvedOpts.PreloadedDocPath = docRes.CachePath
-			resolvedOpts.PreloadedFileKey = docRes.Revision.FileKey
-			if docRes.Revision.Cacheable() {
-				rev := docRes.Revision
-				revPtr = &rev
-			}
-			if !req.ExpandSection && len(manifest.Targets) == 1 && isSection(docRes.Doc, manifest.Targets[0].ID) {
-				if _, dslErr := KiwiToDSL(docRes.Doc, manifest.Targets[0].ID); dslErr != nil {
-					var secErr *SectionNodesError
-					if errors.As(dslErr, &secErr) {
-						d.errTotal.Add(1)
-						writeServiceJSON(w, http.StatusOK, DaemonCaptureResponse{
-							ZeroBrowser: true, Revision: revPtr,
-							DurationMS: time.Since(started).Milliseconds(),
-							Error:      dslErr.Error(),
-						})
-						return
-					}
-				}
-			}
-			// 1.75. 100% Zero-Browser Capture (Pure-Go D2C + Native Metal-GL FusionCore PNG)!
-			// Never launches Chrome when NativeRenderPool is available.
-			if d.nativePool != nil && fileExistsNonEmpty(docRes.CachePath) {
-				resolvedOpts.NativePool = d.nativePool
-				summary, capErr := CapturePack(r.Context(), resolvedCfg, manifest, resolvedOpts)
-				if capErr != nil && req.ExpandSection && len(manifest.Targets) == 1 {
-					var secErr *SectionNodesError
-					if errors.As(capErr, &secErr) && len(secErr.Children) > 0 {
-						manifest.Targets = expandSectionTargets(secErr)
-						summary, capErr = CapturePack(r.Context(), resolvedCfg, manifest, resolvedOpts)
-					}
-				}
-				if capErr == nil {
-					if revPtr != nil && summary.Status == "ok" {
-						_ = cache.RecordPackTargets(*revPtr, summary)
-					}
-					writeServiceJSON(w, http.StatusOK, DaemonCaptureResponse{
-						Summary: summary, ZeroBrowser: true, Revision: revPtr,
-						DurationMS: time.Since(started).Milliseconds(),
-					})
-					return
-				}
-				// If CapturePack failed with a hard section/auth/cancel error, return immediately.
-				if !isNativeRenderFallbackErr(capErr) {
-					d.errTotal.Add(1)
-					writeServiceJSON(w, http.StatusOK, DaemonCaptureResponse{
-						Summary: summary, ZeroBrowser: true, Revision: revPtr,
-						DurationMS: time.Since(started).Milliseconds(), Error: capErr.Error(),
-					})
-					return
-				}
-				// Otherwise fall through to warm Chrome tab fallback below.
-				resolvedOpts.NativePool = nil
-			}
+		})
+		if zbErr != nil {
+			d.errTotal.Add(1)
+			writeServiceJSON(w, http.StatusOK, DaemonCaptureResponse{Error: zbErr.Error(), ZeroBrowser: true, DurationMS: time.Since(started).Milliseconds()})
+			return
 		}
+		resolvedOpts.PreloadedDoc = docRes.Doc
+		revPtr = &docRes.Revision
+		summary, capErr := CapturePack(r.Context(), resolvedCfg, manifest, resolvedOpts)
+		var section *SectionNodesError
+		if req.ExpandSection && len(manifest.Targets) == 1 && errors.As(capErr, &section) && len(section.Children) > 0 {
+			manifest.Targets = expandSectionTargets(section)
+			summary, capErr = CapturePack(r.Context(), resolvedCfg, manifest, resolvedOpts)
+		}
+		resp := DaemonCaptureResponse{Summary: summary, ZeroBrowser: true, Revision: revPtr, DurationMS: time.Since(started).Milliseconds()}
+		if capErr != nil {
+			d.errTotal.Add(1)
+			resp.Error = capErr.Error()
+		} else if revPtr.Cacheable() && summary.Status == "ok" {
+			_ = cache.RecordPackTargets(*revPtr, summary)
+		}
+		writeServiceJSON(w, http.StatusOK, resp)
+		return
 	}
 
 	// 2. Warm browser tab capture (D2C still runs zero-browser unless req.Browser is true; Chrome only takes PNGs!).
@@ -1226,6 +1176,9 @@ func (d *Daemon) handleInspect(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		d.errTotal.Add(1)
+		writeServiceJSON(w, http.StatusBadGateway, DaemonInspectResponse{Error: "未取得墨刀文档", ZeroBrowser: true})
+		return
 	}
 
 	tab, hit, err := d.acquireTab(r.Context(), shareURL, "")
@@ -1287,6 +1240,14 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 		writeServiceJSON(w, http.StatusBadRequest, DaemonSliceResponse{Error: err.Error(), DurationMS: time.Since(started).Milliseconds()})
 		return
 	}
+	if !req.Browser && !req.Options.GPUOnly {
+		req.Options.GoOnly = true
+	}
+	if req.Options.GoOnly && (req.Browser || req.Options.GPUOnly) {
+		d.errTotal.Add(1)
+		writeServiceJSON(w, http.StatusBadRequest, DaemonSliceResponse{Error: "纯 Go 切图与浏览器和 GPU 模式互斥"})
+		return
+	}
 	shareURL := strings.TrimSpace(req.ShareURL)
 	if shareURL == "" {
 		shareURL = d.config.Browser.ShareURL
@@ -1301,7 +1262,7 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 	if cacheOptions.Scale <= 0 {
 		cacheOptions.Scale = 1
 	}
-	if !req.Offline {
+	if !req.Offline && !req.Browser {
 		if rev, revErr := d.checkRevisionCached(r.Context(), d.config, shareURL, req.NoCache); revErr == nil && rev.Cacheable() {
 			revPtr = &rev
 			if !req.NoCache {
@@ -1323,22 +1284,23 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch RAM-cached KiwiDoc (<5ms): enables 100% zero-browser native Metal-GL slice export
 	// AND preloads subtree image hashes if Chrome fallback is ever needed.
-	var docRes *ZeroBrowserDocResult
-	if dr, zbErr := FetchDocumentZeroBrowser(r.Context(), d.config, nil, shareURL, ZeroBrowserDocOptions{
+	docRes, docErr := FetchDocumentZeroBrowser(r.Context(), d.config, nil, shareURL, ZeroBrowserDocOptions{
 		Offline:       req.Offline,
 		NoCache:       req.NoCache,
 		PrecheckedRev: revPtr,
-	}); zbErr == nil && dr != nil && dr.Doc != nil {
-		docRes = dr
-		if revPtr == nil && dr.Revision.Cacheable() {
-			rev := dr.Revision
-			revPtr = &rev
-		}
+	})
+	if docErr != nil && (req.Options.GoOnly || req.Offline) {
+		d.errTotal.Add(1)
+		writeServiceJSON(w, http.StatusOK, DaemonSliceResponse{Error: docErr.Error(), DurationMS: time.Since(started).Milliseconds()})
+		return
+	}
+	if docRes != nil && revPtr == nil && docRes.Revision.Cacheable() {
+		revPtr = &docRes.Revision
 	}
 
-	// 1. Primary 100% zero-browser path: persistent warm NativeRenderPool (Metal-GL + FusionCore.wasm, ~50-150ms)!
-	if !req.Browser && d.nativePool != nil && docRes != nil && fileExistsNonEmpty(docRes.CachePath) {
-		res, nErr := d.nativePool.ExportSlice(r.Context(), nil, docRes, req.Options, req.Offline, nil)
+	if req.Options.GoOnly || (!req.Browser && docRes != nil && (d.nativePool != nil || req.Options.Format == "png")) {
+		renderer := SliceRenderer{Config: d.config, GPU: d.nativePool}
+		res, nErr := renderer.ExportSlice(r.Context(), nil, docRes, req.Options, req.Offline, nil)
 		if nErr == nil {
 			if revPtr != nil && revPtr.Cacheable() {
 				_ = cache.RecordSlice(*revPtr, res)
@@ -1350,7 +1312,7 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if !isNativeRenderFallbackErr(nErr) {
+		if req.Options.GoOnly || req.Offline || !isNativeRenderFallbackErr(nErr) {
 			d.errTotal.Add(1)
 			writeServiceJSON(w, http.StatusOK, DaemonSliceResponse{
 				ZeroBrowser: true,
@@ -1401,9 +1363,10 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 // --- Daemon HTTP Client ---
 
 type DaemonClient struct {
-	BaseURL string
-	Token   string
-	Client  *http.Client
+	GoRenderer string
+	BaseURL    string
+	Token      string
+	Client     *http.Client
 }
 
 // DiscoverDaemon checks MODAO_DAEMON_URL or ~/.modao-d2c/daemon.json and verifies
@@ -1435,9 +1398,11 @@ func DiscoverDaemon(ctx context.Context, config Config) *DaemonClient {
 	}
 	pingCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
-	if _, err := client.Health(pingCtx); err != nil {
+	health, err := client.Health(pingCtx)
+	if err != nil {
 		return nil
 	}
+	client.GoRenderer = health.GoRenderer
 	return client
 }
 

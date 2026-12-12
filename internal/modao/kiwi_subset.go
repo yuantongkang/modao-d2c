@@ -39,6 +39,16 @@ func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]
 			return
 		}
 		nodes[node] = true
+		if node.VectorNetwork != nil {
+			blobs[*node.VectorNetwork] = true
+		}
+		for _, paints := range [][]KiwiPaint{node.FillPaints, node.StrokePaints, node.BackgroundPaints} {
+			for _, paint := range paints {
+				if paint.Image != nil && (paint.Image.DataBlob > 0 || paint.Image.Hash == "") {
+					blobs[paint.Image.DataBlob] = true
+				}
+			}
+		}
 		for _, refs := range [][]KiwiPathRef{node.FillGeometry, node.StrokeGeometry} {
 			for _, ref := range refs {
 				if ref.BlobIndex >= 0 && int(ref.BlobIndex) < len(doc.Blobs) {
@@ -179,7 +189,7 @@ func decodeScopedDoc(config Config, schema *KiwiSchema, raw []byte, rev Document
 	if !opts.Offline {
 		digest = SHA256Bytes(raw)
 	}
-	key := SHA256Bytes([]byte(rev.FileKey), []byte(digest), []byte(schema.fingerprint), identity)
+	key := SHA256Bytes([]byte("scene-v2"), []byte(rev.FileKey), []byte(digest), []byte(schema.fingerprint), identity)
 	path := filepath.Join(docBinaryCacheDir(config), "subsets-v1", key[:2]+".bin")
 	if cached, err := securefs.ReadPrivateFile(path, maxSubsetBytes+sha256.Size); err == nil && len(cached) > sha256.Size {
 		payload := cached[sha256.Size:]

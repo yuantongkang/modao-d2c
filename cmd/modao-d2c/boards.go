@@ -167,7 +167,7 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 
 	// Fast path 1: Warm daemon (RAM-cached KiwiDoc <1ms offline / ~200ms live, or warm tab).
 	if !*headed && !*noDaemon {
-		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil {
+		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil && (*browserMode || daemon.GoRenderer == modao.GoPNGRenderer) {
 			resp, dErr := daemon.Boards(runCtx, modao.DaemonBoardsRequest{
 				ShareURL:   config.Browser.ShareURL,
 				Page:       requestedPage,
@@ -216,14 +216,11 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 				payload["revision"] = &rev
 				return writeEnvelope(app, "boards", payload)
 			}
-			if *offline {
-				return bErr
-			}
-		} else if *offline {
-			return zbErr
+			return bErr
 		} else if zbErr != nil {
-			fmt.Fprintf(app.Stderr, "[zero-browser] boards 回退浏览器模式：%v\n", zbErr)
+			return zbErr
 		}
+		return errors.New("未取得墨刀文档")
 	}
 
 	// Fast path 3: Legacy version-pinned boards cache.

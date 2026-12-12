@@ -34,6 +34,7 @@ type remoteTask struct {
 	LayerID     string         `json:"layerId,omitempty"`
 	Scale       float64        `json:"scale,omitempty"`
 	Format      string         `json:"format,omitempty"`
+	GoOnly      bool           `json:"goOnly,omitempty"`
 	SVG         bool           `json:"svg,omitempty"`
 	Version     string         `json:"version,omitempty"`
 	From        string         `json:"from,omitempty"`
@@ -53,6 +54,9 @@ func archiveOperation(name string) bool {
 }
 
 func (task *remoteTask) validate(operation string) error {
+	if task.GoOnly && (operation != "slice" && operation != "capture" || task.SkipScreens) {
+		return errors.New("goOnly 仅支持切图和带截图的采稿")
+	}
 	if len(task.Targets) > 0 {
 		if operation != "capture" || task.BoardID != "" || len(task.Targets) > 32 {
 			return errors.New("批量采稿最多支持 32 个画板，不能同时指定 boardId")
@@ -131,7 +135,7 @@ func (server *designServer) execute(ctx context.Context, app *cli.App, operation
 		manifest := modao.Manifest{ShareURL: task.URL, Page: task.Page, Targets: targets}
 		summary, err := modao.CapturePack(ctx, server.config, manifest, modao.PackOptions{
 			PackDir: dest, Headless: true, ZeroBrowserD2C: true, Language: task.Lang,
-			SkipScreens: task.SkipScreens, NativePool: server.pool, Tag: "server",
+			SkipScreens: task.SkipScreens, Tag: "server", GoOnly: true,
 		})
 		if err != nil {
 			return err
@@ -140,33 +144,26 @@ func (server *designServer) execute(ctx context.Context, app *cli.App, operation
 	case "slice":
 		out := filepath.Join(root, "slice."+task.Format)
 		layer := choose(task.LayerID, task.BoardID)
-		if server.pool != nil || task.Size == modao.AutoSize {
-			doc, err := modao.FetchDocumentZeroBrowser(ctx, server.config, nil, task.URL, modao.ZeroBrowserDocOptions{})
+		doc, err := modao.FetchDocumentZeroBrowser(ctx, server.config, nil, task.URL, modao.ZeroBrowserDocOptions{})
+		if err != nil {
+			return err
+		}
+		if task.Size == modao.AutoSize {
+			location, err := modao.LocateNodeInKiwiDoc(doc.Doc, task.BoardID)
 			if err != nil {
 				return err
 			}
-			if task.Size == modao.AutoSize {
-				location, err := modao.LocateNodeInKiwiDoc(doc.Doc, task.BoardID)
-				if err != nil {
-					return err
-				}
-				task.Size = fmt.Sprintf("%.0fx%.0f", location.Width, location.Height)
-				if err := checkRemoteSize(task.Size); err != nil {
-					return err
-				}
-			}
-			if server.pool != nil {
-				result, err := server.pool.ExportSlice(ctx, nil, doc, modao.SliceOptions{
-					Board: board, LayerID: layer, Page: task.Page, Scale: task.Scale, Format: task.Format, Out: out,
-				}, false, nil)
-				if err != nil {
-					return err
-				}
-				return writeEnvelope(app, operation, result)
+			board.Size = fmt.Sprintf("%.0fx%.0f", location.Width, location.Height)
+			if err := checkRemoteSize(board.Size); err != nil {
+				return err
 			}
 		}
-		args = append(args, "--no-daemon", "--page="+task.Page, "--layer-id="+layer, "--size="+task.Size,
-			"--format="+task.Format, "--scale="+strconv.FormatFloat(task.Scale, 'f', -1, 64), "--out="+out)
+		renderer := modao.SliceRenderer{Config: server.config}
+		result, err := renderer.ExportSlice(ctx, nil, doc, modao.SliceOptions{GoOnly: true, Board: board, LayerID: layer, Page: task.Page, Scale: task.Scale, Format: task.Format, Out: out}, false, nil)
+		if err != nil {
+			return err
+		}
+		return writeEnvelope(app, operation, result)
 	case "boards":
 		args = append(args, "--no-daemon", "--find="+task.Find, "--page="+task.Page, "--filter="+task.Filter, "--all-pages="+strconv.FormatBool(task.AllPages))
 	case "inspect", "history":
@@ -219,6 +216,7 @@ func runRemote(ctx context.Context, app *cli.App, args []string) error {
 		set.BoolVar(&task.Code, "code", false, "同时导出代码")
 	}
 	if operation == "capture" || operation == "slice" {
+		set.BoolVar(&task.GoOnly, "go-only", false, "服务端使用纯 Go 渲染（默认）")
 		set.StringVar(&task.Size, "size", "auto", "画板尺寸 WxH 或 auto")
 	}
 	if operation == "boards" || operation == "inspect" || operation == "capture" || operation == "slice" {
@@ -268,6 +266,9 @@ func runRemote(ctx context.Context, app *cli.App, args []string) error {
 			}
 		}
 		task.SkipScreens = task.SkipScreens || manifest.Options.SkipScreens
+	}
+	if operation == "slice" || operation == "capture" && !task.SkipScreens {
+		task.GoOnly = true
 	}
 	if task.URL != "" {
 		if task.BoardID == "" && len(task.Targets) == 0 {

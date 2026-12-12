@@ -35,7 +35,7 @@ func TestDaemonHealthAuthAndShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Health failed: %v", err)
 	}
-	if !health.OK || health.Service != "modao-d2c-daemon" || health.MaxTabs != 3 {
+	if !health.OK || health.Service != "modao-d2c-daemon" || health.MaxTabs != 3 || health.GoRenderer != GoPNGRenderer {
 		t.Fatalf("unexpected health response: %+v", health)
 	}
 

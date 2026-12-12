@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1193,18 +1194,28 @@ func (p *NativeRenderPool) ExportSlice(
 	offline bool,
 	log io.Writer,
 ) (SliceResult, error) {
-	return p.exportSlice(ctx, auth, docRes, options, offline, false, log)
+	return (SliceRenderer{Config: p.config, GPU: p}).ExportSlice(ctx, auth, docRes, options, offline, log)
 }
 
-func (p *NativeRenderPool) exportSlice(
+// SliceRenderer uses the decoded document directly. GPU is an optional borrowed pool.
+type SliceRenderer struct {
+	Config    Config
+	GPU       *NativeRenderPool
+	transient bool
+	snapshot  []byte
+}
+
+var ErrGoSlice = errors.New("纯 Go 切图失败")
+
+func (r SliceRenderer) ExportSlice(
 	ctx context.Context,
 	auth *session.Document,
 	docRes *ZeroBrowserDocResult,
 	options SliceOptions,
-	offline, transient bool,
+	offline bool,
 	log io.Writer,
 ) (SliceResult, error) {
-	if docRes == nil || docRes.Doc == nil || !fileExistsNonEmpty(docRes.CachePath) {
+	if docRes == nil || docRes.Doc == nil {
 		return SliceResult{}, fmt.Errorf("缺少零浏览器文档缓存")
 	}
 	layerID := strings.TrimSpace(options.LayerID)
@@ -1223,6 +1234,9 @@ func (p *NativeRenderPool) exportSlice(
 		format = "svg"
 	}
 	options.Format = format
+	if options.GoOnly && options.GPUOnly || format != "png" && format != "svg" {
+		return SliceResult{}, fmt.Errorf("切图格式或渲染模式无效")
+	}
 
 	// Resolve logical dimensions from KiwiDoc directly (no browser needed!).
 	dimensions, err := resolveSliceDimensionsFromDoc(docRes.Doc, options)
@@ -1243,53 +1257,29 @@ func (p *NativeRenderPool) exportSlice(
 	defer os.RemoveAll(tmpDir)
 	tmpFile := filepath.Join(tmpDir, SafeName(layerID)+ext)
 
-	hashes, fontFamilies := CollectSubtreeResources(docRes.Doc, layerID)
-	if (len(hashes) == 0 || len(fontFamilies) == 0) && options.Board.ID != "" && options.Board.ID != layerID {
-		boardImages, boardFonts := CollectSubtreeResources(docRes.Doc, options.Board.ID)
-		if len(hashes) == 0 {
-			hashes = boardImages
-		}
-		if len(fontFamilies) == 0 {
-			fontFamilies = boardFonts
-		}
-	}
 	pageName := strings.TrimSpace(options.Page)
 	if pageName == "" {
 		if page, _ := docRes.Doc.AncestorChain(layerID); page != nil {
 			pageName = page.Name
 		}
 	}
-	if transient {
-		docRes.Doc = nil
-		debug.FreeOSMemory()
-	}
-
-	renderRes, err := p.RenderLayer(ctx, auth, NativeRenderRequest{
-		FileKey:           docRes.Revision.FileKey,
-		DocPath:           docRes.CachePath,
-		GUID:              layerID,
-		Format:            format,
-		Scale:             options.Scale,
-		OutPath:           tmpFile,
-		ImageHashes:       hashes,
-		FontFamilies:      fontFamilies,
-		ContentOnly:       true,
-		UseAbsoluteBounds: false,
-		Offline:           offline,
-	}, log)
+	source, err := r.renderSlice(ctx, auth, docRes, options, offline, tmpFile, log)
 	if err != nil {
 		return SliceResult{}, err
 	}
-	if transient {
-		p.Close()
+	if err := ctx.Err(); err != nil {
+		return SliceResult{}, err
 	}
 
 	out := strings.TrimSpace(options.Out)
 	if out == "" {
-		out = filepath.Join(p.config.Paths.OutRoot, "slices", SafeName(layerID)+ext)
+		out = filepath.Join(r.Config.Paths.OutRoot, "slices", SafeName(layerID)+ext)
 	}
 	published, err := publishSliceDownload(tmpFile, out, format, dimensions)
 	if err != nil {
+		if source == GoPNGRenderer {
+			return SliceResult{}, fmt.Errorf("%w：%w", ErrGoSlice, err)
+		}
 		return SliceResult{}, err
 	}
 	if format == "png" && !published.DimensionsValidated && matchesSlicePixels(dimensions.Width, dimensions.Height, options.Scale, published.Width, published.Height) {
@@ -1318,9 +1308,84 @@ func (p *NativeRenderPool) exportSlice(
 		FormatValidated:     true,
 		ValidationStatus:    published.Status,
 		PanelFormat:         panelFormat,
-		SourcePath:          fmt.Sprintf("native-gl:FusionCore(%s)", renderRes.Renderer),
+		SourcePath:          source,
 		DiagnosticsDir:      options.DiagnosticsDir,
 	}, nil
+}
+
+func (r SliceRenderer) renderSlice(ctx context.Context, auth *session.Document, docRes *ZeroBrowserDocResult, options SliceOptions, offline bool, tmpFile string, log io.Writer) (string, error) {
+	if !options.GPUOnly {
+		scene := kiwiScene{doc: docRes.Doc, config: r.Config, auth: auth, offline: offline, scale: options.Scale}
+		if options.Format == "svg" {
+			if !canExportVector(docRes.Doc, options.LayerID, 0) {
+				// 对矢量导出器不能完整表达的合成保留最终视觉内容，并在回执中标明内嵌位图。
+				path := tmpFile + ".png"
+				if err := scene.renderPNG(ctx, options.LayerID, path, ""); err != nil {
+					return "", fmt.Errorf("%w：%w", ErrGoSlice, err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return "", err
+				}
+				width, height, err := readPNGDimensionsFast(data)
+				if err != nil {
+					return "", err
+				}
+				svg := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d"><image width="%d" height="%d" href="data:image/png;base64,%s"/></svg>`, width, height, width, height, width, height, base64.StdEncoding.EncodeToString(data))
+				return GoEmbeddedSVGRenderer, os.WriteFile(tmpFile, []byte(svg), 0o600)
+			}
+			data, _, _, err := ExportNodeSVG(docRes.Doc, options.LayerID)
+			if err != nil {
+				return "", fmt.Errorf("%w：%w", ErrGoSlice, err)
+			}
+			return GoSVGRenderer, os.WriteFile(tmpFile, data, 0o600)
+		}
+		if err := scene.renderPNG(ctx, options.LayerID, tmpFile, ""); err != nil {
+			return "", fmt.Errorf("%w：%w", ErrGoSlice, err)
+		}
+		return GoPNGRenderer, nil
+	}
+	if r.snapshot != nil {
+		docRes.CachePath = filepath.Join(filepath.Dir(tmpFile), "doc.pixkw")
+		if err := os.WriteFile(docRes.CachePath, r.snapshot, 0o600); err != nil {
+			return "", err
+		}
+	}
+	if !fileExistsNonEmpty(docRes.CachePath) {
+		return "", fmt.Errorf("缺少零浏览器文档缓存")
+	}
+	pool := r.GPU
+	if pool == nil {
+		var err error
+		pool, err = NewNativeRenderPool(r.Config)
+		if err != nil {
+			return "", err
+		}
+		defer pool.Close()
+	}
+	hashes, fontFamilies := CollectSubtreeResources(docRes.Doc, options.LayerID)
+	if (len(hashes) == 0 || len(fontFamilies) == 0) && options.Board.ID != "" && options.Board.ID != options.LayerID {
+		boardImages, boardFonts := CollectSubtreeResources(docRes.Doc, options.Board.ID)
+		if len(hashes) == 0 {
+			hashes = boardImages
+		}
+		if len(fontFamilies) == 0 {
+			fontFamilies = boardFonts
+		}
+	}
+	if r.transient {
+		docRes.Doc = nil
+		debug.FreeOSMemory()
+	}
+	result, err := pool.RenderLayer(ctx, auth, NativeRenderRequest{
+		FileKey: docRes.Revision.FileKey, DocPath: docRes.CachePath,
+		GUID: options.LayerID, Format: options.Format, Scale: options.Scale, OutPath: tmpFile,
+		ImageHashes: hashes, FontFamilies: fontFamilies, ContentOnly: true, Offline: offline,
+	}, log)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("native-gl:FusionCore(%s)", result.Renderer), nil
 }
 
 // ExportSliceZeroBrowser runs a standalone zero-browser slice export (no daemon, no Chrome).
@@ -1348,12 +1413,6 @@ func ExportSliceZeroBrowserWithRev(
 	offline, noCache bool,
 	log io.Writer,
 ) (SliceResult, error) {
-	pool, err := NewNativeRenderPool(config)
-	if err != nil {
-		return SliceResult{}, err
-	}
-	defer pool.Close()
-
 	docRes, err := FetchDocumentZeroBrowser(ctx, config, auth, shareURL, ZeroBrowserDocOptions{
 		Scope:         sliceScope(options),
 		NoCache:       noCache,
@@ -1364,10 +1423,13 @@ func ExportSliceZeroBrowserWithRev(
 	if err != nil {
 		return SliceResult{}, err
 	}
-	return pool.exportSlice(ctx, auth, docRes, options, offline, true, log)
+	return (SliceRenderer{Config: config, transient: true}).ExportSlice(ctx, auth, docRes, options, offline, log)
 }
 
 func sliceScope(options SliceOptions) *KiwiScope {
+	if options.GoOnly && options.LayerID != "" {
+		return &KiwiScope{Roots: []string{options.LayerID}}
+	}
 	scope := &KiwiScope{Roots: []string{options.Board.ID}}
 	if options.LayerID != "" && options.LayerID != options.Board.ID {
 		scope.Roots = append(scope.Roots, options.LayerID)
@@ -1451,5 +1513,5 @@ func (c *cappedBuffer) String() string {
 // isNativeRenderFallbackErr reports whether a native GPU render error is a host/capability
 // issue where falling back to Chrome makes sense.
 func isNativeRenderFallbackErr(err error) bool {
-	return err != nil && !errors.Is(err, context.Canceled)
+	return err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrGoSlice)
 }

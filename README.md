@@ -2,7 +2,22 @@
 
 **零浏览器墨刀采稿 CLI：不启动 Chrome，也能把墨刀画板秒级采成 JSX/CSS、1×/2×/3× 无蓝框 PNG、矢量 SVG、量化设计规范和版本差异。**
 
-从 `0.2.0` 起，零浏览器 Go 协议引擎（WebSocket Kiwi v10.04 + 3,871 款内置云字体目录 + 版本指纹缓存 + 常驻热渲染守护进程）已正式接入公开 CLI 与 npm 安装包；macOS（Apple Silicon / Intel）npm 包内置 MIT 许可的 `modao_gl.node`（系统 Metal-GL / ImageIO / zlib），开箱即用原生离屏 GPU 渲染。
+从 `0.6.0` 起，Mac、Windows、Linux 的本地 CLI、守护进程和 HTTPS 服务端默认使用纯 Go 渲染。独立二进制可直接执行。npm 入口通过 Node.js 启动对应平台的 Go 二进制。首次 `auth login` 使用独立 Chrome 登录，`capture` 的 JSX/CSS 生成仍需访问墨刀服务。
+
+### 纯 Go 渲染
+
+`slice --format png` 和 `capture` 直接从 Kiwi 读取矢量路径、开放描边、组件母版与实例覆盖，支持旋转、镜像、缩放、透明度、轮廓和亮度蒙版。文字支持字体回退、双向塑形、分段样式、换行、行高、字距、对齐和截断。图片支持 PNG、JPEG、GIF 静态帧、WebP、裁切、平铺、色彩调整、前景和背景模糊及内外阴影。
+
+```fish
+modao-d2c slice --url "$share_url" --board-id 1:2 --layer-id 1:3 --format png --scale 3 --out ./out/icon.png
+modao-d2c capture --url "$share_url" --board-id 1:2 --out ./out/capture
+```
+
+PNG 回执的 `sourcePath` 为 `go:kiwi-v2`。`slice` 省略格式时沿用 SVG，显式加 `--go-only` 且省略格式时输出 PNG。简单矢量 SVG 使用 `go:svg-v1`，复杂合成以 SVG 内嵌 PNG 保存，标记为 `go:svg-embedded-png-v2`。离线切图请先准备已授权的文档、图片与字体缓存，再加 `--offline`。`--no-cache` 强制重新解码文档。
+
+纯 Go 模式遇到不支持的图层会返回错误。字体缺失、竖排、特殊混合、滤镜、抗锯齿和边界取整都可能影响还原精度。本机需要参考引擎时可显式使用 `--native-only`，或使用 `--browser` 选择独立 Chrome。
+
+### 旧版 GPU 基准（v0.2.0）
 
 在同一台 Apple M3 上，针对同一份 **73,068 节点**真实墨刀文档的 `1440×900` 画板实测：
 
@@ -17,7 +32,7 @@
 | 单板冷直连截图段（`capture` 并发预热） | ~12,700 ms | **549 ms** | 与 D2C 并发预热（`boot=0ms`） |
 | 与 Chrome 像素一致性（`1440×900`） | 基准 | **99.93%–99.95% 逐像素一致** | **`textDiffPixels = 0`**，`maxChannelDelta ≤ 2/255` |
 
-说明：零浏览器指**读取、代码生成、渲染与切图阶段**不启动 Chrome，不等于免登录或免授权；首次 `auth login` 扫码登录、或显式传 `--browser` / `--headed` 时仍使用独立 Chrome。Windows x64（AMD Radeon 780M D3D11 ANGLE）已实测验证 `0.2.0` 原生离屏渲染与热守护进程（`1886×543` 1× PNG 热渲染 **72 ms**、2× PNG **204 ms**，`openTabs: []`）。Windows / Linux 下纯 Go 的 `check`、`boards`、`inspect`、`diff`、`assets`、`svg` 与 `capture --skip-screens` 同样零浏览器运行；截图/切图在未配置原生后端时默认自动回退 Chrome，Windows 也可按 [`experimental/nativegl/README.md`](experimental/nativegl/README.md) 自行构建 ANGLE 后端。
+Windows x64（AMD Radeon 780M D3D11 ANGLE）曾实测验证 `0.2.0` 的 GPU 离屏渲染与热守护进程，`1886×543` 画板 1× PNG 热渲染 **72 ms**、2× PNG **204 ms**。
 
 ### HTTPS 远程采稿（v0.5.0）
 
@@ -49,8 +64,8 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | `check` | 是 | 检查线上 `object_point` 版本指纹与本地缓存状态 |
 | `boards` | 是 | 枚举页面/画板，支持 `--all-pages --filter "<关键词>"` 和 `--find "1:2,1:3"` 批量精确定位 |
 | `inspect` | 是 | 提取精确字号/色值/坐标/圆角/阴影规范（`design-spec.json/.md`），加 `--code --lang react\|vue\|html` 导出代码 |
-| `capture` | 是（macOS 原生 GPU） | 采集画板 JSX/CSS、无蓝框 1× PNG 与哈希绑定证据包；D2C 与 GPU 预热并发执行，支持 `--manifest` 与 `--expand-section` |
-| `slice` | 是（macOS 原生 GPU） | 任意画板或子图层 1×/2×/3× 高清 PNG 或矢量 SVG（免导出预设），支持版本指纹缓存与 `--no-cache` |
+| `capture` | 是 | 采集画板 JSX/CSS、1× PNG 与哈希绑定证据包，支持 `--manifest` 与 `--expand-section` |
+| `slice` | 是 | 画板或子图层 1×/2×/3× PNG 或 SVG，支持版本指纹缓存与 `--no-cache` |
 | `assets` / `svg` | 是 | 批量提取画板原图与无损矢量图标 SVG |
 | `history` / `diff` | 是 | 历史版本列表、历史代码导出与双版本结构/样式/文案量化差异 |
 | `daemon start\|status\|stop` | 是 | 启动常驻零浏览器热渲染守护进程（RAM Kiwi 缓存 + 常驻 Metal-GL 渲染池） |
@@ -62,7 +77,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | 方式 | 运行环境 | 说明 |
 | --- | --- | --- |
 | npm registry（推荐） | Node.js 22+（无需装 Go） | [查看 `@yuantongkang/modao-d2c`](https://www.npmjs.com/package/@yuantongkang/modao-d2c)；macOS 内置原生 Metal-GL 渲染组件 |
-| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.5.0` |
+| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.6.0` |
 | GitHub Actions 安装包 | 同 npm 安装 | 可从 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm` tarball 安装 |
 
 ```sh
@@ -126,15 +141,15 @@ modao-d2c capture --manifest boards.yaml --dry-run
 modao-d2c capture --manifest boards.yaml --pack-dir ./out/review
 ```
 
-如需强制跳过版本缓存或强制走 Chrome 回退，可附加 `--no-cache`、`--offline`、`--browser` 或 `--native-only`。
+使用 `--no-cache` 跳过版本缓存，`--offline` 使用已缓存文档。
 
 ## 平台能力矩阵
 
-| 平台 | 零浏览器 Go 协议（`boards`/`inspect`/`diff`/`assets`/`svg`/`capture --skip-screens`） | 零浏览器原生 GPU 渲染（`capture`/`slice`） | Chrome 自动回退 |
+| 平台 | 默认 Go 协议与渲染 | 可选 GPU 渲染（`--native-only`） | 显式 Chrome 模式 |
 | --- | :---: | :---: | :---: |
 | macOS arm64 / x64（npm 安装） | 内置 | **开箱内置**（Apple Metal-GL / ImageIO / zlib） | 支持（`--browser` / `--headed`） |
-| Windows x64 | 内置 | 支持自行构建 [`experimental/nativegl/`](experimental/nativegl/)（ANGLE D3D11 + WIC） | 默认自动回退 |
-| Linux arm64 / x64 | 内置 | — | 默认自动回退 |
+| Windows x64 | 内置 | 支持自行构建 [`experimental/nativegl/`](experimental/nativegl/)（ANGLE D3D11 + WIC） | 支持 |
+| Linux arm64 / x64 | 内置 | — | 支持 |
 
 仓库和安装包都不分发墨刀 WASM、字体文件、ANGLE 运行库、设计文件或登录数据；运行期仅在用户本地私有目录 `~/.modao-d2c-cli/cache/` 按需缓存公开引擎与字体资源（`0700`/`0600` 权限）。公开版不包含评论发布或远程任务分发功能。
 
