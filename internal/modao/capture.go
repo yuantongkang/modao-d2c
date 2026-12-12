@@ -43,6 +43,7 @@ type PackOptions struct {
 	Language       string      // Target D2C language ("react", "vue", "html").
 
 	RequireNative    bool
+	GoOnly           bool
 	NoCache          bool              // Bypass zero-browser .pixkw disk cache.
 	Offline          bool              // Use most recent local .pixkw cache without network.
 	PreloadedDoc     *KiwiDoc          // Optional already-fetched KiwiDoc to avoid redundant WS/revision fetches.
@@ -88,6 +89,15 @@ func ResolvePackRequest(config Config, manifest Manifest, options PackOptions) (
 	options.Resume = options.Resume || manifest.Options.Resume
 	options.Serial = options.Serial || manifest.Options.Serial
 	options.SkipScreens = options.SkipScreens || manifest.Options.SkipScreens
+	if options.ZeroBrowserD2C && !options.RequireNative && options.backend == nil && options.Automation == nil {
+		options.GoOnly = true
+	}
+	if options.GoOnly {
+		if options.Automation != nil || options.backend != nil {
+			return Manifest{}, Config{}, PackOptions{}, fmt.Errorf("纯 Go 截图与浏览器模式互斥")
+		}
+		options.ZeroBrowserD2C, options.RequireNative = true, true
+	}
 	options.OutRoot = cmp.Or(options.OutRoot, config.Paths.OutRoot)
 	options.Viewport = cmp.Or(options.Viewport, manifest.Viewport)
 	options.Workers = cmp.Or(options.Workers, manifest.Options.Workers, config.Capture.Workers)
@@ -175,7 +185,7 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 	if options.Resume {
 		fresh := len(manifest.Targets)
 		for i, target := range manifest.Targets {
-			if resolved, ok := verifiedCaptureTarget(packDir, filepath.Join(scanDir, target.DirName()), target, shareURL); ok {
+			if resolved, ok := verifiedCaptureTarget(packDir, filepath.Join(scanDir, target.DirName()), target, shareURL, options.GoOnly); ok {
 				manifest.Targets[i], cached[i] = resolved, true
 				fresh--
 			}
@@ -260,7 +270,11 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 		targetFontFamilies map[string][]string
 		warmWG             sync.WaitGroup
 	)
+	goScreens := make(map[string]string)
 	if zbDoc != nil {
+		scene := kiwiScene{doc: zbDoc, scale: 1, config: config, auth: options.Auth, offline: options.Offline}
+		var goDir string
+		needGPU := false
 		targetImageHashes = make(map[string][]string, len(manifest.Targets))
 		targetFontFamilies = make(map[string][]string, len(manifest.Targets))
 		var allHashes []string
@@ -269,7 +283,27 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 			if cached[i] {
 				continue
 			}
+			if options.GoOnly && !options.SkipScreens && !isSection(zbDoc, target.ID) {
+				if goDir == "" {
+					goDir, err = os.MkdirTemp("", "modao-go-capture-*")
+					if err != nil {
+						return finish(err)
+					}
+					defer os.RemoveAll(goDir)
+				}
+				path := filepath.Join(goDir, fmt.Sprintf("%d.png", i))
+				goErr := scene.renderPNG(ctx, target.ID, path, target.Size)
+				if goErr == nil {
+					goScreens[target.ID] = path
+					continue
+				}
+				return finish(fmt.Errorf("%w：%s：%w", ErrGoSlice, target.ID, goErr))
+			}
+			if options.GoOnly {
+				continue
+			}
 			hashes, fams := CollectSubtreeResources(zbDoc, target.ID)
+			needGPU = true
 			if len(hashes) > 0 {
 				targetImageHashes[target.ID] = hashes
 				allHashes = append(allHashes, hashes...)
@@ -279,7 +313,7 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 				allFamilies = append(allFamilies, fams...)
 			}
 		}
-		if !options.SkipScreens && backend == nil && options.ZeroBrowserD2C && fileExistsNonEmpty(zbDocPath) {
+		if needGPU && !options.GoOnly && !options.SkipScreens && backend == nil && options.ZeroBrowserD2C && fileExistsNonEmpty(zbDocPath) {
 			if options.NativePool != nil {
 				nativePool = options.NativePool
 			} else if p, pErr := NewNativeRenderPool(config); pErr == nil {
@@ -480,6 +514,16 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 		if target.IsAutoSize() {
 			_, err := target.ResolveInferredSize(0, 0)
 			return fmt.Errorf("D2C 已保存 JSX/CSS，但截图未执行：%w", err)
+		}
+		if path, ok := goScreens[target.ID]; ok {
+			rawPath, err := publishGoCapture(path, result.Out, *target)
+			if err != nil {
+				return fmt.Errorf("%w：%w", ErrGoSlice, err)
+			}
+			result.Raw = rawPath
+			logf(options.Log, "[capture] %s 已通过 %s 生成截图", target.ID, GoPNGRenderer)
+			result.SHA256, err = writeCapturePairWithRenderer(*target, shareURL, filepath.Join(scanDir, target.DirName()), result.Out, rawPath, GoPNGRenderer)
+			return err
 		}
 		if nativePool != nil {
 			tw, th, sizeErr := ParseSize(target.Size)
@@ -707,6 +751,7 @@ type capturePairD2C struct {
 }
 
 type capturePairScreenshot struct {
+	Renderer   string `json:"renderer,omitempty"`
 	SHA256     string `json:"sha256"`
 	RawSHA256  string `json:"rawSha256"`
 	CapturedAt string `json:"capturedAt"`
@@ -752,6 +797,25 @@ func readCaptureCodeProof(dir string, target Target) (capturePairD2C, error) {
 	}, nil
 }
 
+func publishGoCapture(path, out string, target Target) (string, error) {
+	width, height, err := ParseSize(target.Size)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if _, err := imageops.ValidatePNGBytes(data, width, height); err != nil {
+		return "", err
+	}
+	raw := strings.TrimSuffix(out, filepath.Ext(out)) + "-raw.png"
+	if err := securefs.WriteFileAtomic(raw, data, 0o644); err != nil {
+		return "", err
+	}
+	return raw, securefs.WriteFileAtomic(out, data, 0o644)
+}
+
 func readCaptureImageProof(target Target, screenshotPath, rawPath string) (capturePairScreenshot, error) {
 	width, height, err := ParseSize(target.Size)
 	if err != nil {
@@ -769,6 +833,10 @@ func readCaptureImageProof(target Target, screenshotPath, rawPath string) (captu
 }
 
 func writeCapturePair(target Target, shareURL, d2cDir, screenshotPath, rawPath string) (string, error) {
+	return writeCapturePairWithRenderer(target, shareURL, d2cDir, screenshotPath, rawPath, "")
+}
+
+func writeCapturePairWithRenderer(target Target, shareURL, d2cDir, screenshotPath, rawPath, renderer string) (string, error) {
 	code, err := readCaptureCodeProof(d2cDir, target)
 	if err != nil {
 		return "", fmt.Errorf("D2C 证据不完整，拒绝写入证据对：%w", err)
@@ -778,22 +846,23 @@ func writeCapturePair(target Target, shareURL, d2cDir, screenshotPath, rawPath s
 		return "", err
 	}
 	image.CapturedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	image.Renderer = renderer
 	pair := capturePair{SchemaVersion: capturePairSchemaVersion, Target: target, DocumentHash: documentSHA256(shareURL), D2C: code, Screenshot: image}
 	return image.SHA256, report.WriteJSON(capturePairPath(d2cDir), pair)
 }
 
 func verifyCapturePair(packDir, d2cDir string, target Target, shareURL string) bool {
-	_, ok := verifiedCaptureTarget(packDir, d2cDir, target, shareURL)
+	_, ok := verifiedCaptureTarget(packDir, d2cDir, target, shareURL, false)
 	return ok
 }
 
-func verifiedCaptureTarget(packDir, d2cDir string, target Target, shareURL string) (Target, bool) {
+func verifiedCaptureTarget(packDir, d2cDir string, target Target, shareURL string, goOnly bool) (Target, bool) {
 	raw, err := os.ReadFile(capturePairPath(d2cDir))
 	if err != nil {
 		return Target{}, false
 	}
 	var pair capturePair
-	if json.Unmarshal(raw, &pair) != nil || pair.SchemaVersion != capturePairSchemaVersion ||
+	if json.Unmarshal(raw, &pair) != nil || pair.SchemaVersion != capturePairSchemaVersion || (goOnly && pair.Screenshot.Renderer != GoPNGRenderer) ||
 		!target.AcceptsResolved(pair.Target) || pair.DocumentHash != documentSHA256(shareURL) {
 		return Target{}, false
 	}

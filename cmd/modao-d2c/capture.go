@@ -41,6 +41,7 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 	offline := set.Bool("offline", false, "跳过远程文档拉取，仅用本地 Kiwi 缓存")
 	browserMode := set.Bool("browser", false, "强制使用 Chrome 采集（禁用零浏览器原生加速）")
 	nativeOnly := set.Bool("native-only", false, "直连零浏览器原生引擎，不复用旧截图或回退 Chrome")
+	goOnly := set.Bool("go-only", false, "仅用纯 Go 生成画板截图，代码仍由墨刀接口生成")
 	timeout := set.Duration("timeout", 0, "覆盖单画板采集超时，例如 7m")
 	if err := set.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -53,9 +54,13 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 	}
 	seen := make(map[string]bool)
 	set.Visit(func(value *flag.Flag) { seen[value.Name] = true })
+	if *goOnly && (*nativeOnly || *browserMode || *headed || *resume || *skipScreens) {
+		return cli.Exit(2, "--go-only 与 --native-only、--browser、--headed、--resume、--skip-screens 互斥")
+	}
 	if *nativeOnly && (*browserMode || *headed || *resume) {
 		return cli.Exit(2, "--native-only 与 --browser、--headed、--resume 互斥")
 	}
+	*goOnly = !*nativeOnly && !*browserMode && !*headed
 	if seen["timeout"] && (*timeout < time.Second || *timeout%time.Second != 0) {
 		return cli.Exit(2, "--timeout 必须是至少 1s 的整秒时长")
 	}
@@ -155,6 +160,7 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 		TimeoutSeconds: int(*timeout / time.Second),
 		ZeroBrowserD2C: !*headed && !*browserMode,
 		RequireNative:  *nativeOnly,
+		GoOnly:         *goOnly,
 		Language:       strings.TrimSpace(*lang),
 		NoCache:        *noCache,
 		Offline:        *offline,
@@ -167,7 +173,7 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 			"manifest": manifest, "outRoot": options.OutRoot, "packDir": options.PackDir,
 			"workers": options.Workers, "resume": options.Resume, "serial": options.Serial,
 			"timeoutSeconds": config.Capture.TimeoutSeconds, "skipScreens": options.SkipScreens,
-			"noCache": *noCache, "noDaemon": *noDaemon || *nativeOnly,
+			"noCache": *noCache, "noDaemon": *noDaemon || *nativeOnly || *offline || *headed, "goOnly": *goOnly,
 			"expandSection": *expandSection, "lang": options.Language,
 			"offline": *offline, "browser": *browserMode,
 			"zeroBrowserD2c": options.ZeroBrowserD2C, "nativeOnly": *nativeOnly,
@@ -175,8 +181,8 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 	}
 
 	// Fast path 1: Local warm daemon (3s rev cache + disk cache + RAM KiwiDoc + warm GPU pool).
-	if !*nativeOnly && !*noDaemon && !*headed {
-		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil {
+	if !*nativeOnly && !*offline && !*noDaemon && !*headed {
+		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil && (!*goOnly || daemon.GoRenderer == modao.GoPNGRenderer) {
 			fmt.Fprintf(app.Stderr, "[daemon] 命中常驻守护进程 %s\n", daemon.BaseURL)
 			resp, dErr := daemon.Capture(ctx, modao.DaemonCaptureRequest{
 				Manifest:       manifest,
@@ -205,7 +211,7 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 	// Fast path 2: Zero-browser version-pinned local cache, reusing PrecheckedRev downstream on miss.
 	cache := modao.OpenDocCache(config)
 	var revPtr *modao.DocumentRevision
-	if !*nativeOnly && !*noCache && !*resume && !*headed && !*offline {
+	if !*nativeOnly && !*goOnly && !*noCache && !*resume && !*headed && !*offline {
 		started := time.Now()
 		if rev, revErr := modao.CheckDocumentRevision(ctx, config, nil, config.Browser.ShareURL); revErr == nil && rev.Cacheable() {
 			revPtr = &rev

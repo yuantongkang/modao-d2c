@@ -30,7 +30,6 @@ type designServer struct {
 	shares     map[string]bool
 	token      string
 	busy       chan struct{}
-	pool       *modao.NativeRenderPool
 }
 
 func runServer(ctx context.Context, app *cli.App, args []string) error {
@@ -79,8 +78,6 @@ func runServer(ctx context.Context, app *cli.App, args []string) error {
 		return err
 	}
 	handler.token = token
-	handler.pool, _ = modao.NewNativeRenderPool(config)
-	defer handler.pool.Close()
 	server := &http.Server{
 		Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
 		WriteTimeout: taskTimeout + time.Minute, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10,
@@ -120,7 +117,8 @@ func (server *designServer) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok": true, "version": version.Version, "busy": len(server.busy) != 0,
-			"sessionReady": modao.InspectAuth(server.config).OK, "nativeAvailable": server.pool != nil,
+			"sessionReady": modao.InspectAuth(server.config).OK, "nativeAvailable": modao.NativeRendererAvailable(server.config),
+			"goRenderer": modao.GoPNGRenderer,
 			"shareCount": len(server.shares),
 		})
 		return
@@ -179,6 +177,8 @@ func (server *designServer) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 			http.Error(w, "采稿超时或请求取消", http.StatusGatewayTimeout)
 		case errors.Is(err, modao.ErrFastAuthRequired) || !modao.InspectAuth(server.config).OK:
 			http.Error(w, "请在服务端重新登录墨刀并检查分享权限", http.StatusUnauthorized)
+		case errors.Is(err, modao.ErrGoRenderUnsupported):
+			http.Error(w, "纯 Go 渲染暂不支持该图层，请检查节点类型、混合模式与资源", http.StatusUnprocessableEntity)
 		default:
 			http.Error(w, "墨刀任务失败，请检查节点、版本、分享权限和服务端渲染环境", http.StatusBadGateway)
 		}

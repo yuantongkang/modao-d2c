@@ -1,0 +1,96 @@
+package modao
+
+import (
+	"encoding/binary"
+	"image"
+	"image/color"
+	"math"
+	"testing"
+)
+
+func TestGoCompositeRotatedMask(t *testing.T) {
+	doc := goSceneFixture()
+	mask, fill := doc.ByID["1:2"], doc.ByID["1:3"]
+	mask.Type, mask.Mask = "RECTANGLE", true
+	mask.Size = &KiwiVec2{X: 4, Y: 2}
+	mask.Transform = &KiwiMatrix{M01: -1, M02: 5, M10: 1, M12: 1}
+	doc.Children["1:1"] = []*KiwiNode{fill, mask}
+	scene := kiwiScene{doc: doc, scale: 1, remaining: 10000}
+	for _, kind := range []string{"ALPHA", "LUMINANCE", "OUTLINE"} {
+		mask.MaskType = kind
+		pixels, _, _, err := scene.render(t.Context(), doc.ByID["1:1"], 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := uint8(255)
+		if kind == "LUMINANCE" {
+			want = 54
+		}
+		if got := pixels.NRGBAAt(4, 2); got.A != want || got.B != 255 || pixels.NRGBAAt(2, 2).A != 0 || pixels.NRGBAAt(4, 5).A != 0 {
+			t.Fatalf("%s 蒙版位置或覆盖率错误 %+v", kind, got)
+		}
+	}
+}
+
+func TestGoInstanceOverrideAndGroupOpacity(t *testing.T) {
+	doc := goSceneFixture()
+	master := doc.ByID["1:1"]
+	master.Type = "SYMBOL"
+	instance := &KiwiNode{GUID: KiwiGUID{2, 1}, Type: "INSTANCE", Size: master.Size, HasOpacity: true, Opacity: 0.5, SymbolData: &KiwiSymbolData{SymbolID: master.GUID, SymbolOverrides: []*KiwiNode{{GUIDPath: []KiwiGUID{master.GUID, {1, 2}}, FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{G: 1, A: 1}}}}}}}
+	scene := kiwiScene{doc: doc, scale: 1, remaining: 10000}
+	pixels, _, _, err := scene.render(t.Context(), instance, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pixels.NRGBAAt(4, 3); got != (color.NRGBA{G: 255, A: 128}) {
+		t.Fatalf("实例覆盖或组透明度错误 %+v", got)
+	}
+	if doc.ByID["1:2"].FillPaints[0].Color.R != 1 {
+		t.Fatal("实例污染了母版")
+	}
+}
+
+func TestGoOverflowAndClipping(t *testing.T) {
+	doc := goSceneFixture()
+	parent := doc.ByID["1:1"]
+	doc.ByID["1:2"].Transform.M02 = 7
+	scene := kiwiScene{doc: doc, scale: 1, remaining: 10000}
+	for _, clipDisabled := range []bool{true, false} {
+		parent.FrameMaskDisabled = clipDisabled
+		pixels, _, _, err := scene.render(t.Context(), parent, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 8
+		if clipDisabled {
+			want = 11
+		}
+		if pixels.Bounds() != image.Rect(0, 0, want, 6) {
+			t.Fatalf("画板裁边结果错误 %v", pixels.Bounds())
+		}
+	}
+}
+
+func TestGoOpenVectorNetwork(t *testing.T) {
+	data := make([]byte, 64)
+	put := binary.LittleEndian.PutUint32
+	put(data, 2)
+	put(data[4:], 1)
+	put(data[28:], math.Float32bits(6))
+	put(data[32:], math.Float32bits(6))
+	put(data[52:], 1)
+	index := int32(0)
+	scene := kiwiScene{doc: &KiwiDoc{Blobs: [][]byte{data}}, scale: 1, remaining: 10000}
+	node := &KiwiNode{Type: "VECTOR", Size: &KiwiVec2{X: 6, Y: 6}, VectorSize: &KiwiVec2{X: 6, Y: 6}, VectorNetwork: &index, StrokeWeight: 2, StrokePaints: []KiwiPaint{{Color: &KiwiColor{G: 1, A: 1}}}}
+	pixels, _, _, err := scene.render(t.Context(), node, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pixels.NRGBAAt(4, 4).G != 255 || pixels.NRGBAAt(1, 6).A != 0 {
+		t.Fatal("开放路径描边错误")
+	}
+	put(data[52:], 2)
+	if _, err := scene.networkEdges(t.Context(), node); err == nil {
+		t.Fatal("未拒绝无效顶点")
+	}
+}

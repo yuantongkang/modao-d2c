@@ -35,22 +35,14 @@ func runDoctor(ctx context.Context, app *cli.App, args []string) error {
 	}
 	authStatus := modao.InspectAuth(config)
 	nativeAvail := modao.NativeRendererAvailable(config)
-	var nativeProbe *modao.NativeRendererProbe
-	var nativeErr string
-	if nativeAvail {
-		if p, pErr := modao.ProbeNativeRenderer(ctx, config); pErr == nil {
-			nativeProbe = &p
-		} else {
-			nativeErr = pErr.Error()
-		}
-	}
 	daemonRunning := modao.DiscoverDaemon(ctx, config) != nil
 	return writeEnvelope(app, "doctor", map[string]any{
-		"ok":              authStatus.OK && (nativeProbe != nil || !nativeAvail),
+		"ok":              authStatus.OK,
+		"goRenderer":      modao.GoPNGRenderer,
 		"auth":            authStatus,
 		"nativeAvailable": nativeAvail,
-		"nativeProbe":     nativeProbe,
-		"nativeError":     nativeErr,
+		"nativeProbe":     nil,
+		"nativeError":     "",
 		"daemonRunning":   daemonRunning,
 	})
 }

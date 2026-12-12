@@ -69,7 +69,7 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 
 	// Fast path 1: Warm daemon (RAM-cached KiwiDoc <5ms offline / ~200ms live!).
 	if !*noDaemon {
-		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil {
+		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil && (*browserMode || daemon.GoRenderer == modao.GoPNGRenderer) {
 			resp, dErr := daemon.Inspect(runCtx, modao.DaemonInspectRequest{
 				ShareURL:       config.Browser.ShareURL,
 				Page:           strings.TrimSpace(*page),
@@ -168,11 +168,10 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 				Revision:    revPtr,
 				DurationMS:  time.Since(started).Milliseconds(),
 			})
-		} else if *offline {
-			return zbErr
 		} else if zbErr != nil {
-			fmt.Fprintf(app.Stderr, "[zero-browser] inspect 回退浏览器模式：%v\n", zbErr)
+			return zbErr
 		}
+		return errors.New("未取得墨刀文档")
 	}
 
 	// Fast path 3: Legacy version-pinned cache check (when --browser is used).

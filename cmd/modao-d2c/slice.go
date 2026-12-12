@@ -39,7 +39,8 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	headed := set.Bool("headed", false, "显示 Chrome")
 	browserMode := set.Bool("browser", false, "强制使用 Chrome 浏览器导出（跳过零浏览器原生 GPU 渲染）")
 	nativeOnly := set.Bool("native-only", false, "直连原生 GPU，不回退 Chrome 或使用守护进程")
-	offline := set.Bool("offline", false, "离线模式：仅使用本地已缓存文档、图片与 WASM")
+	goOnly := set.Bool("go-only", false, "仅用纯 Go 渲染（默认），省略格式时导出 PNG")
+	offline := set.Bool("offline", false, "使用本机已缓存的文档、图片和字体")
 	reuseOffline := set.Bool("reuse-offline", false, "配合 --offline 复用相同文档快照已验证的原生 PNG；资源变化时用 --no-cache 刷新")
 	noCache := set.Bool("no-cache", false, "跳过切图本地版本指纹缓存，强制重新渲染")
 	noDaemon := set.Bool("no-daemon", false, "跳过运行中的热守护进程")
@@ -63,6 +64,15 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	if err := applySlicePreset(*preset, format, scale, headed, timeout, retries, seen); err != nil {
 		return err
 	}
+	if *goOnly {
+		if *nativeOnly || *browserMode || *headed && seen["headed"] {
+			return cli.Exit(2, "--go-only 与 --native-only、--browser、--headed 互斥")
+		}
+		if !seen["format"] {
+			*format = "png"
+		}
+	}
+	*goOnly = !*nativeOnly && !*browserMode && !(seen["headed"] && *headed)
 	applyNativePngDefaults(*format, *scale, headed, timeout, retries, seen)
 	if *reuseOffline && (!*offline || *format != "png" || *browserMode || seen["headed"]) {
 		return cli.Exit(2, "--reuse-offline 需要 --offline 和 PNG 格式，不能指定 --browser 或 --headed")
@@ -120,9 +130,9 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		return err
 	}
 	config.Browser.ShareURL = ensureSliceShareURLItemID(config.Browser.ShareURL, resolved.Board.ID)
-	// Fast path 1: route through warm daemon (~50-150ms via warm native Metal-GL FusionCore worker, ZERO Chrome!).
-	// Respect explicit --headed; auto-headed defaults for 2x/3x PNG are unnecessary in native GPU mode.
+	// 只有声明了当前 Go 渲染器能力的守护进程才能处理默认请求。
 	sliceOpts := modao.SliceOptions{
+		GoOnly: *goOnly, GPUOnly: *nativeOnly,
 		Board: resolved.Board, Page: resolved.Page,
 		LayerID: resolved.LayerID, LayerSize: *layerSize, Format: *format, Scale: *scale, Out: *out,
 		DiagnosticsDir: strings.TrimSpace(*diagnostics),
@@ -137,7 +147,7 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		return writeEnvelope(app, "slice", result)
 	}
 	if !*nativeOnly && !seen["headed"] && !*noDaemon {
-		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil {
+		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil && (!*goOnly || daemon.GoRenderer == modao.GoPNGRenderer) {
 			fmt.Fprintf(app.Stderr, "[daemon] 命中常驻守护进程 %s\n", daemon.BaseURL)
 			dCtx, dCancel := context.WithTimeout(ctx, *timeout)
 			dResp, dErr := daemon.Slice(dCtx, modao.DaemonSliceRequest{
@@ -172,8 +182,8 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 			}
 		}
 	}
-	// Fast path 2: standalone 100% zero-browser native Metal-GL + FusionCore export (~0.9s cold, ZERO Chrome!).
-	if *nativeOnly || (!seen["headed"] && !*browserMode && modao.NativeRendererAvailable(config)) {
+	// 支持的 PNG 直接用 Go 渲染，按需加载 GPU 引擎。
+	if *nativeOnly || *goOnly {
 		nCtx, nCancel := context.WithTimeout(ctx, *timeout)
 		nRes, nErr := modao.ExportSliceZeroBrowserWithRev(nCtx, config, nil, config.Browser.ShareURL, sliceOpts, revPtr, *offline, *noCache, app.Stderr)
 		nCancel()
@@ -183,10 +193,7 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 			}
 			return writeEnvelope(app, "slice", nRes)
 		}
-		if *nativeOnly || errors.Is(nErr, context.Canceled) {
-			return nErr
-		}
-		fmt.Fprintf(app.Stderr, "[native-gl] 零浏览器切图失败，回退 Chrome：%v\n", nErr)
+		return nErr
 	}
 	profileTag := strings.TrimSpace(*tag)
 	if profileTag == "" {

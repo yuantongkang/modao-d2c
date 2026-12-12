@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -35,6 +34,9 @@ func replayOfflineSlice(path, key, snapshot string, options SliceOptions) (Slice
 		return SliceResult{}, false
 	}
 	result := receipt.Result
+	if !options.acceptsRenderer(result.SourcePath) {
+		return SliceResult{}, false
+	}
 	if strings.TrimSpace(options.LayerSize) != "" {
 		width, height, err := ParseSliceLayerSize(options.LayerSize)
 		if err != nil || result.LogicalWidth != width || result.LogicalHeight != height {
@@ -87,11 +89,6 @@ func ExportOfflineReplayPNG(ctx context.Context, config Config, shareURL string,
 			return result, nil
 		}
 	}
-	pool, err := NewNativeRenderPool(config)
-	if err != nil {
-		return SliceResult{}, err
-	}
-	defer pool.Close()
 	schema, err := loadSchemaForDoc(ctx, config, "")
 	if err != nil {
 		return SliceResult{}, err
@@ -102,16 +99,8 @@ func ExportOfflineReplayPNG(ctx context.Context, config Config, shareURL string,
 	if err != nil {
 		return SliceResult{}, err
 	}
-	dir, err := os.MkdirTemp("", "modao-offline-snapshot-*")
-	if err != nil {
-		return SliceResult{}, err
-	}
-	defer os.RemoveAll(dir)
-	snapshotPath := filepath.Join(dir, "doc.pixkw")
-	if err := os.WriteFile(snapshotPath, raw, 0o600); err != nil {
-		return SliceResult{}, err
-	}
-	result, err := pool.exportSlice(ctx, auth, &ZeroBrowserDocResult{Doc: doc, Revision: rev, CachePath: snapshotPath}, options, true, true, log)
+	renderer := SliceRenderer{Config: config, transient: true, snapshot: raw}
+	result, err := renderer.ExportSlice(ctx, auth, &ZeroBrowserDocResult{Doc: doc, Revision: rev}, options, true, log)
 	if err != nil || !result.PNGValidated || !result.DimensionsValidated {
 		return result, err
 	}

@@ -193,12 +193,28 @@ func (c *DocCache) LookupSlice(rev DocumentRevision, layerID, format string, sca
 	return entry, true
 }
 
+func (options SliceOptions) acceptsRenderer(source string) bool {
+	if options.GoOnly {
+		if options.Format == "svg" {
+			return source == GoSVGRenderer || source == GoEmbeddedSVGRenderer
+		}
+		return source == GoPNGRenderer
+	}
+	if options.GPUOnly {
+		return strings.HasPrefix(source, "native-gl:")
+	}
+	return !strings.HasPrefix(source, "go:") || source == GoPNGRenderer
+}
+
 func (c *DocCache) LookupSliceForOptions(rev DocumentRevision, options SliceOptions) (CachedSliceEntry, bool) {
 	layerID := strings.TrimSpace(options.LayerID)
 	if layerID == "" {
 		layerID = strings.TrimSpace(options.Board.ID)
 	}
 	entry, ok := c.LookupSlice(rev, layerID, options.Format, options.Scale)
+	if ok && !options.acceptsRenderer(entry.Result.SourcePath) {
+		return CachedSliceEntry{}, false
+	}
 	if !ok || entry.Format != "png" {
 		return entry, ok
 	}

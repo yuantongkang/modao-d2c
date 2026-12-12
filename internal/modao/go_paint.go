@@ -1,0 +1,326 @@
+package modao
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"math"
+	"sort"
+)
+
+type paintStop struct {
+	position float64
+	red      float64
+	green    float64
+	blue     float64
+	alpha    float64
+}
+
+type paintRamp struct {
+	matrix KiwiMatrix
+	stops  []paintStop
+}
+
+func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64) (*image.NRGBA, error) {
+	if ctx == nil {
+		return nil, errors.New("缺少渲染上下文")
+	}
+	if node == nil {
+		return nil, errors.New("缺少矢量图层")
+	}
+	if mask == nil {
+		return nil, errors.New("缺少路径蒙版")
+	}
+	bounds := mask.Bounds()
+	if bounds.Min.X != 0 || bounds.Min.Y != 0 || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+		return nil, errors.New("路径蒙版必须使用零原点非空画布")
+	}
+	if !paintFinite(scale) || scale <= 0 {
+		return nil, errors.New("渲染倍率必须为有限正数")
+	}
+	if !paintFinite(left) || !paintFinite(top) {
+		return nil, errors.New("路径原点必须为有限数值")
+	}
+	layerOpacity := node.EffectiveOpacity()
+	if !paintFinite(layerOpacity) || layerOpacity < 0 || layerOpacity > 1 {
+		return nil, errors.New("图层透明度必须在 0 到 1 之间")
+	}
+	if len(node.FillPaints) == 0 {
+		return nil, fmt.Errorf("%w：矢量图层缺少填充", ErrGoRenderUnsupported)
+	}
+	if len(node.FillPaints) > 64 || len(node.FillPaints)*len(mask.Pix) > 64<<20 {
+		return nil, fmt.Errorf("%w：填充层数过多", ErrGoRenderUnsupported)
+	}
+
+	paints := make([]fillSource, 0, len(node.FillPaints))
+	for index, paint := range node.FillPaints {
+		if paint.HasVisible && !paint.Visible {
+			continue
+		}
+		source, err := makeFillSource(paint, node)
+		if err != nil {
+			return nil, fmt.Errorf("填充 %d 无效：%w", index, err)
+		}
+		paints = append(paints, source)
+	}
+
+	result := image.NewNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+	if len(paints) == 0 {
+		return result, nil
+	}
+	if len(paints) == 1 && paints[0].kind == "SOLID" {
+		fill := paints[0].color
+		opacity := layerOpacity * paints[0].alpha
+		for row := 0; row < bounds.Dy(); row++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			for col, coverage := range mask.Pix[row*mask.Stride : row*mask.Stride+bounds.Dx()] {
+				fill.A = paintClampByte(float64(coverage) * opacity)
+				if fill.A > 0 {
+					result.SetNRGBA(col, row, fill)
+				}
+			}
+		}
+		return result, nil
+	}
+	for y := 0; y < bounds.Dy(); y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		for x := 0; x < bounds.Dx(); x++ {
+			maskAlpha := float64(mask.AlphaAt(x, y).A) / 255
+			if maskAlpha == 0 {
+				continue
+			}
+			localX := (float64(x)+0.5)/scale + left
+			localY := (float64(y)+0.5)/scale + top
+			for _, source := range paints {
+				red, green, blue, alpha := source.sample(localX, localY)
+				if alpha <= 0 {
+					continue
+				}
+				blendNRGBA(result, x, y, red, green, blue, alpha)
+			}
+			offset := result.PixOffset(x, y)
+			result.Pix[offset+3] = paintClampByte(float64(result.Pix[offset+3]) * maskAlpha * layerOpacity)
+		}
+	}
+	return result, nil
+}
+
+type fillSource struct {
+	kind  string
+	color color.NRGBA
+	ramp  *paintRamp
+	alpha float64
+}
+
+func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
+	kind := paint.Type
+	if kind == "" {
+		kind = "SOLID"
+	}
+	blendMode := paint.BlendMode
+	if blendMode == "" {
+		blendMode = "NORMAL"
+	}
+	if blendMode != "NORMAL" {
+		return fillSource{}, fmt.Errorf("%w：暂不支持混合模式 %s", ErrGoRenderUnsupported, blendMode)
+	}
+	opacity := 1.0
+	if paint.HasOpacity {
+		opacity = paint.Opacity
+	}
+	if !paintFinite(opacity) || opacity < 0 || opacity > 1 {
+		return fillSource{}, errors.New("填充透明度必须在 0 到 1 之间")
+	}
+	source := fillSource{
+		kind:  kind,
+		alpha: opacity,
+	}
+	switch kind {
+	case "SOLID":
+		if paint.Color == nil {
+			return fillSource{}, errors.New("纯色填充缺少颜色")
+		}
+		if err := validatePaintColor(*paint.Color); err != nil {
+			return fillSource{}, err
+		}
+		source.color = paintNRGBA(*paint.Color, 255)
+		if !paint.HasOpacity {
+			source.alpha = paint.Color.A
+			if source.alpha > 1 {
+				source.alpha /= 255
+			}
+		}
+		return source, nil
+	case "GRADIENT_LINEAR", "GRADIENT_RADIAL":
+		if node.Size == nil || !paintFinite(node.Size.X) || !paintFinite(node.Size.Y) || node.Size.X <= 0 || node.Size.Y <= 0 {
+			return fillSource{}, errors.New("渐变填充需要有效图层尺寸")
+		}
+		transform := KiwiMatrix{M00: 1, M11: 1}
+		if paint.Transform != nil {
+			transform = *paint.Transform
+			if !paintMatrixFinite(transform) {
+				return fillSource{}, errors.New("渐变变换包含无效数值")
+			}
+			if math.Abs(transform.M00*transform.M11-transform.M01*transform.M10) < 1e-9 {
+				return fillSource{}, errors.New("渐变变换不可逆")
+			}
+		}
+		// Kiwi 的渐变矩阵将归一化图层坐标映射到色标空间。
+		transform.M00 /= node.Size.X
+		transform.M10 /= node.Size.X
+		transform.M01 /= node.Size.Y
+		transform.M11 /= node.Size.Y
+		if len(paint.Stops) > 256 {
+			return fillSource{}, fmt.Errorf("%w：渐变色标过多", ErrGoRenderUnsupported)
+		}
+		stops, err := makePaintStops(paint.Stops)
+		if err != nil {
+			return fillSource{}, err
+		}
+		source.ramp = &paintRamp{matrix: transform, stops: stops}
+		if len(source.ramp.stops) < 2 {
+			return fillSource{}, errors.New("渐变至少需要两个色标")
+		}
+		return source, nil
+	default:
+		return fillSource{}, fmt.Errorf("%w：暂不支持填充类型 %s", ErrGoRenderUnsupported, kind)
+	}
+}
+
+func makePaintStops(stops []KiwiColorStop) ([]paintStop, error) {
+	result := make([]paintStop, 0, len(stops))
+	for _, stop := range stops {
+		if !paintFinite(stop.Position) {
+			return nil, errors.New("渐变色标位置无效")
+		}
+		if err := validatePaintColor(stop.Color); err != nil {
+			return nil, err
+		}
+		red, green, blue := normalizeKiwiRGB(stop.Color)
+		alpha := stop.Color.A
+		if alpha > 1 {
+			alpha /= 255
+		}
+		result = append(result, paintStop{
+			position: stop.Position,
+			red:      red,
+			green:    green,
+			blue:     blue,
+			alpha:    paintClamp01(alpha),
+		})
+	}
+	sort.SliceStable(result, func(first, second int) bool {
+		return result[first].position < result[second].position
+	})
+	return result, nil
+}
+
+func (source fillSource) sample(x, y float64) (float64, float64, float64, float64) {
+	if source.kind == "SOLID" {
+		return float64(source.color.R), float64(source.color.G), float64(source.color.B), source.alpha
+	}
+	matrix := source.ramp.matrix
+	position := x*matrix.M00 + y*matrix.M01 + matrix.M02
+	if source.kind == "GRADIENT_RADIAL" {
+		vertical := x*matrix.M10 + y*matrix.M11 + matrix.M12
+		position = 2 * math.Hypot(position-0.5, vertical-0.5)
+	}
+	red, green, blue, alpha := interpolateStops(source.ramp.stops, position)
+	return red, green, blue, alpha * source.alpha
+}
+
+func interpolateStops(stops []paintStop, position float64) (float64, float64, float64, float64) {
+	if position <= stops[0].position {
+		return stops[0].red, stops[0].green, stops[0].blue, stops[0].alpha
+	}
+	last := stops[len(stops)-1]
+	if position >= last.position {
+		return last.red, last.green, last.blue, last.alpha
+	}
+	for index := 1; index < len(stops); index++ {
+		right := stops[index]
+		if position > right.position {
+			continue
+		}
+		left := stops[index-1]
+		span := right.position - left.position
+		if span <= 1e-12 {
+			return right.red, right.green, right.blue, right.alpha
+		}
+		fraction := (position - left.position) / span
+		return paintMix(left.red, right.red, fraction),
+			paintMix(left.green, right.green, fraction),
+			paintMix(left.blue, right.blue, fraction),
+			paintMix(left.alpha, right.alpha, fraction)
+	}
+	return last.red, last.green, last.blue, last.alpha
+}
+
+func blendNRGBA(target *image.NRGBA, x, y int, sourceRed, sourceGreen, sourceBlue, sourceAlpha float64) {
+	offset := target.PixOffset(x, y)
+	destinationAlpha := float64(target.Pix[offset+3]) / 255
+	finalAlpha := sourceAlpha + destinationAlpha*(1-sourceAlpha)
+	if finalAlpha <= 0 {
+		return
+	}
+	destinationRed := float64(target.Pix[offset])
+	destinationGreen := float64(target.Pix[offset+1])
+	destinationBlue := float64(target.Pix[offset+2])
+	target.Pix[offset] = paintClampByte((sourceRed*sourceAlpha + destinationRed*destinationAlpha*(1-sourceAlpha)) / finalAlpha)
+	target.Pix[offset+1] = paintClampByte((sourceGreen*sourceAlpha + destinationGreen*destinationAlpha*(1-sourceAlpha)) / finalAlpha)
+	target.Pix[offset+2] = paintClampByte((sourceBlue*sourceAlpha + destinationBlue*destinationAlpha*(1-sourceAlpha)) / finalAlpha)
+	target.Pix[offset+3] = paintClampByte(finalAlpha * 255)
+}
+
+func paintNRGBA(value KiwiColor, alpha byte) color.NRGBA {
+	red, green, blue := normalizeKiwiRGB(value)
+	return color.NRGBA{
+		R: paintClampByte(red),
+		G: paintClampByte(green),
+		B: paintClampByte(blue),
+		A: alpha,
+	}
+}
+
+func paintClampByte(value float64) uint8 {
+	return uint8(math.Round(paintClamp(value, 0, 255)))
+}
+
+func paintClamp01(value float64) float64 {
+	return paintClamp(value, 0, 1)
+}
+
+func paintClamp(value, minimum, maximum float64) float64 {
+	return math.Max(minimum, math.Min(maximum, value))
+}
+
+func paintMix(start, end, fraction float64) float64 {
+	return start + (end-start)*fraction
+}
+
+func paintFinite(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+func paintMatrixFinite(matrix KiwiMatrix) bool {
+	return paintFinite(matrix.M00) && paintFinite(matrix.M01) && paintFinite(matrix.M02) &&
+		paintFinite(matrix.M10) && paintFinite(matrix.M11) && paintFinite(matrix.M12)
+}
+
+func validatePaintColor(value KiwiColor) error {
+	components := []float64{value.R, value.G, value.B, value.A}
+	for _, component := range components {
+		if !paintFinite(component) || component < 0 || component > 255 {
+			return errors.New("颜色分量无效")
+		}
+	}
+	return nil
+}

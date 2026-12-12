@@ -41,6 +41,9 @@ func TestServerAccessAndIsolation(t *testing.T) {
 		{"/v1/capture", `{"packDir":"C:/other"}`, 400},
 		{"/v1/capture", `{"targets":[{"name":"test","id":"../test"}]}`, 400},
 		{"/v1/slice", `{"boardId":"1:2","format":"../../file"}`, 400},
+		{"/v1/slice", `{"boardId":"1:2","format":"svg","goOnly":true}`, 401},
+		{"/v1/capture", `{"boardId":"1:2","skipScreens":true,"goOnly":true}`, 400},
+		{"/v1/slice", `{"boardId":"1:2","goOnly":true}`, 401},
 		{"/v1/inspect", `{"boardId":"1:2","outDir":"../other"}`, 400},
 		{"/v1/inspect", `{"boardId":"1:2"}`, 401},
 	} {
