@@ -40,6 +40,7 @@ type ZeroBrowserVersionListResult struct {
 }
 
 type ZeroBrowserHistoryOptions struct {
+	BoardID   string
 	PixOrigin string
 	ModOrigin string
 }
@@ -219,14 +220,28 @@ func FetchVersionDocZeroBrowser(
 ) (*KiwiDoc, bool, int64, error) {
 	started := time.Now()
 	cachePath := versionDocCachePath(config, ver.FileKey, ver.ID)
-	memKey := ver.FileKey + "|ver-" + ver.ID
+	memKey := cachePath + "|" + ver.FileKey + "|ver-" + ver.ID
+	decode := func(raw []byte) (*KiwiDoc, error) {
+		if opts.BoardID == "" {
+			return DecodePixsoDoc(nil, raw)
+		}
+		schema, err := DefaultKiwiSchema()
+		if err != nil {
+			return nil, err
+		}
+		return decodeScopedDoc(config, schema, raw, DocumentRevision{FileKey: ver.FileKey}, ZeroBrowserDocOptions{
+			Transient: true, Scope: &KiwiScope{Roots: []string{opts.BoardID}},
+		})
+	}
 
 	if doc, _, hit := getMemDoc(memKey); hit {
 		return doc, true, time.Since(started).Milliseconds(), nil
 	}
 	if raw, err := os.ReadFile(cachePath); err == nil && len(raw) > 32 {
-		if doc, decErr := DecodePixsoDoc(nil, raw); decErr == nil && len(doc.Nodes) > 0 {
-			putMemDoc(memKey, doc, len(raw))
+		if doc, decErr := decode(raw); decErr == nil && len(doc.Nodes) > 0 {
+			if opts.BoardID == "" {
+				putMemDoc(memKey, doc, len(raw))
+			}
 			return doc, true, time.Since(started).Milliseconds(), nil
 		}
 	}
@@ -279,13 +294,15 @@ func FetchVersionDocZeroBrowser(
 	if status != http.StatusOK {
 		return nil, false, 0, fmt.Errorf("历史版本 %s 内容返回 HTTP %d", ver.ID, status)
 	}
-	doc, err := DecodePixsoDoc(nil, raw)
+	doc, err := decode(raw)
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("解码历史版本 %s Kiwi 二进制失败：%w", ver.ID, err)
 	}
 	_ = os.MkdirAll(filepath.Dir(cachePath), 0o700)
 	_ = securefs.WriteFileAtomic(cachePath, raw, 0o600)
-	putMemDoc(memKey, doc, len(raw))
+	if opts.BoardID == "" {
+		putMemDoc(memKey, doc, len(raw))
+	}
 	return doc, false, time.Since(started).Milliseconds(), nil
 }
 

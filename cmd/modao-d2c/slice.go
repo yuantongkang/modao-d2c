@@ -175,7 +175,7 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	// Fast path 2: standalone 100% zero-browser native Metal-GL + FusionCore export (~0.9s cold, ZERO Chrome!).
 	if *nativeOnly || (!seen["headed"] && !*browserMode && modao.NativeRendererAvailable(config)) {
 		nCtx, nCancel := context.WithTimeout(ctx, *timeout)
-		nRes, nErr := modao.ExportSliceZeroBrowserWithRev(nCtx, config, nil, config.Browser.ShareURL, sliceOpts, revPtr, *offline, app.Stderr)
+		nRes, nErr := modao.ExportSliceZeroBrowserWithRev(nCtx, config, nil, config.Browser.ShareURL, sliceOpts, revPtr, *offline, *noCache, app.Stderr)
 		nCancel()
 		if nErr == nil {
 			if revPtr != nil && revPtr.Cacheable() {

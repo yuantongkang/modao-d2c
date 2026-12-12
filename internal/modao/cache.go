@@ -127,8 +127,15 @@ func (c *DocCache) save(idx DocCacheIndex) error {
 
 func (c *DocCache) LookupFileKey(shareID string) string {
 	docCacheMu.Lock()
-	defer docCacheMu.Unlock()
-	idx := c.load()
+	raw, err := os.ReadFile(c.path)
+	docCacheMu.Unlock()
+	var idx struct {
+		SchemaVersion  int               `json:"schemaVersion"`
+		ShareToFileKey map[string]string `json:"shareToFileKey"`
+	}
+	if err != nil || json.Unmarshal(raw, &idx) != nil || idx.SchemaVersion != docCacheSchemaVersion {
+		return ""
+	}
 	return strings.TrimSpace(idx.ShareToFileKey[shareID])
 }
 

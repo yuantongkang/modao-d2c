@@ -250,7 +250,7 @@ func runHistory(ctx context.Context, app *cli.App, args []string) error {
 		if mErr != nil {
 			return cli.Exit(4, "匹配历史版本失败：%w", mErr)
 		}
-		verDoc, cacheHit, fetchMS, fErr := modao.FetchVersionDocZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, matched, modao.ZeroBrowserHistoryOptions{})
+		verDoc, cacheHit, fetchMS, fErr := modao.FetchVersionDocZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, matched, modao.ZeroBrowserHistoryOptions{BoardID: resolvedBoardID})
 		if fErr != nil {
 			return cli.Exit(4, "拉取历史版本 %s 内容失败：%w", matched.ID, fErr)
 		}
@@ -265,7 +265,7 @@ func runHistory(ctx context.Context, app *cli.App, args []string) error {
 				"durationMs":  time.Since(started).Milliseconds(),
 			})
 		}
-		dslRes, dslErr := modao.KiwiToDSL(verDoc, resolvedBoardID)
+		dslRes, spec, dslErr := modao.KiwiToDesignSpec(verDoc, resolvedBoardID)
 		if dslErr != nil {
 			return cli.Exit(4, "历史版本 %s 解析画板 %s 失败：%w", matched.ID, resolvedBoardID, dslErr)
 		}
@@ -288,7 +288,6 @@ func runHistory(ctx context.Context, app *cli.App, args []string) error {
 		if outDir == "" {
 			outDir = filepath.Join(config.Paths.OutRoot, "history", target.DirName(), "ver-"+modao.SafeName(matched.ID))
 		}
-		var spec *modao.DesignSpec
 		var jsxBytes, cssBytes int
 		if *code {
 			capRes, cErr := modao.CallDSL2CodeZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, resolvedBoardID, dslRes, modao.ZeroBrowserD2COptions{
@@ -302,10 +301,9 @@ func runHistory(ctx context.Context, app *cli.App, args []string) error {
 			}
 			jsxBytes = capRes.Package.JSXBytes
 			cssBytes = capRes.Package.CSSBytes
-			spec, _ = modao.BuildDesignSpec(dslRes.DSLBytes)
 		} else {
 			var sErr error
-			spec, sErr = modao.SaveDesignSpecDirectory(outDir, dslRes.DSLBytes)
+			spec, sErr = modao.SaveDesignSpecDirectoryWithSpec(outDir, dslRes.DSLBytes, spec)
 			if sErr != nil {
 				return sErr
 			}

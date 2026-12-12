@@ -181,82 +181,8 @@ func ResolveWebFontFileName(fontID string) (string, bool) {
 // CollectSubtreeFontFamilies gathers all unique font family/postscript names referenced
 // under nodeID (including SYMBOL masters, overrides, inherited text styles, and text runs).
 func CollectSubtreeFontFamilies(doc *KiwiDoc, nodeID string) []string {
-	if doc == nil {
-		return nil
-	}
-	root := doc.ByID[strings.TrimSpace(nodeID)]
-	if root == nil {
-		return nil
-	}
-	seen := make(map[string]struct{}, 16)
-	var out []string
-	addFam := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return
-		}
-		k := strings.ToLower(s)
-		if _, ok := seen[k]; ok {
-			return
-		}
-		seen[k] = struct{}{}
-		out = append(out, s)
-	}
-	addFontName := func(fn *KiwiFontName) {
-		if fn == nil {
-			return
-		}
-		addFam(fn.Family)
-		addFam(fn.Postscript)
-	}
-	visited := make(map[string]bool, 64)
-	var walk func(n *KiwiNode, depth int)
-	walk = func(n *KiwiNode, depth int) {
-		if n == nil || depth > 48 {
-			return
-		}
-		id := n.ID()
-		if visited[id] {
-			return
-		}
-		visited[id] = true
-		addFontName(n.FontName)
-		if n.TextData != nil {
-			for i := range n.TextData.StyleOverrideTable {
-				addFontName(n.TextData.StyleOverrideTable[i].FontName)
-			}
-			for i := range n.TextData.FontMetaData {
-				addFontName(&n.TextData.FontMetaData[i].Key)
-			}
-		}
-		if !n.InheritTextStyle.IsZero() {
-			if st := doc.ByID[n.InheritTextStyle.String()]; st != nil {
-				addFontName(st.FontName)
-			}
-		}
-		if n.SymbolData != nil {
-			for _, ov := range n.SymbolData.SymbolOverrides {
-				if ov != nil {
-					addFontName(ov.FontName)
-					if ov.TextData != nil {
-						for i := range ov.TextData.StyleOverrideTable {
-							addFontName(ov.TextData.StyleOverrideTable[i].FontName)
-						}
-					}
-				}
-			}
-			if !n.SymbolData.SymbolID.IsZero() {
-				if sym := doc.ByID[n.SymbolData.SymbolID.String()]; sym != nil {
-					walk(sym, depth+1)
-				}
-			}
-		}
-		for _, child := range doc.Children[id] {
-			walk(child, depth+1)
-		}
-	}
-	walk(root, 0)
-	return out
+	_, fontFamilies := CollectSubtreeResources(doc, nodeID)
+	return fontFamilies
 }
 
 // BuildWebFontCatalogSubset returns a compact enumWebFonts JSON array containing ONLY
@@ -367,10 +293,10 @@ func EnsureCachedFonts(ctx context.Context, config Config, fontIDs []string, off
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for _, t := range missing {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(tk task) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 			data, err := fetchPublicAsset(ctx, client, pixsoFontsBaseURL+tk.fileName, maxFontFileBytes)
 			if err != nil || len(data) < 256 {

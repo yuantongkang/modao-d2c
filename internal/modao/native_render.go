@@ -398,10 +398,10 @@ func EnsureCachedImages(
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for _, h := range missing {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(hash string) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 			endpoint := "https://ps.modao.cc/api/pix/image-url/" + hash
 			body, status, err := doModaoAuthedGET(ctx, client, auth, config.Browser.Origins, endpoint, 32<<20)
@@ -1007,20 +1007,37 @@ func (p *NativeRenderPool) RenderLayer(
 					}
 				}
 			}
-			var (
-				suppliedImgs  map[string]string
-				suppliedFonts map[string]string
-				resWG         sync.WaitGroup
-			)
-			resWG.Add(2)
-			go func() {
-				defer resWG.Done()
-				suppliedImgs = EnsureCachedImages(ctx, p.config, auth, wantImgs, req.Offline)
-			}()
-			go func() {
-				defer resWG.Done()
-				suppliedFonts = EnsureCachedFonts(ctx, p.config, wantFontIDs, req.Offline)
-			}()
+			suppliedImgs := make(map[string]string, len(wantImgs))
+			suppliedFonts := make(map[string]string, len(wantFontIDs))
+			var missingImgs []string
+			for _, hash := range wantImgs {
+				if path, supplied := imgPaths[hash]; supplied {
+					suppliedImgs[hash] = path
+				} else {
+					missingImgs = append(missingImgs, hash)
+				}
+			}
+			var missingFonts []string
+			for _, fontID := range wantFontIDs {
+				if path, supplied := fontPaths[fontID]; supplied {
+					suppliedFonts[fontID] = path
+				} else {
+					missingFonts = append(missingFonts, fontID)
+				}
+			}
+			var resWG sync.WaitGroup
+			if len(missingImgs) > 0 {
+				resWG.Go(func() {
+					for key, path := range EnsureCachedImages(ctx, p.config, auth, missingImgs, req.Offline) {
+						suppliedImgs[key] = path
+					}
+				})
+			}
+			if len(missingFonts) > 0 {
+				for key, path := range EnsureCachedFonts(ctx, p.config, missingFonts, req.Offline) {
+					suppliedFonts[key] = path
+				}
+			}
 			resWG.Wait()
 			if err := w.writeJSON(map[string]any{
 				"id":     id,
@@ -1226,13 +1243,15 @@ func (p *NativeRenderPool) exportSlice(
 	defer os.RemoveAll(tmpDir)
 	tmpFile := filepath.Join(tmpDir, SafeName(layerID)+ext)
 
-	hashes := CollectSubtreeImageHashes(docRes.Doc, layerID)
-	if len(hashes) == 0 && options.Board.ID != "" && options.Board.ID != layerID {
-		hashes = CollectSubtreeImageHashes(docRes.Doc, options.Board.ID)
-	}
-	fontFamilies := CollectSubtreeFontFamilies(docRes.Doc, layerID)
-	if len(fontFamilies) == 0 && options.Board.ID != "" && options.Board.ID != layerID {
-		fontFamilies = CollectSubtreeFontFamilies(docRes.Doc, options.Board.ID)
+	hashes, fontFamilies := CollectSubtreeResources(docRes.Doc, layerID)
+	if (len(hashes) == 0 || len(fontFamilies) == 0) && options.Board.ID != "" && options.Board.ID != layerID {
+		boardImages, boardFonts := CollectSubtreeResources(docRes.Doc, options.Board.ID)
+		if len(hashes) == 0 {
+			hashes = boardImages
+		}
+		if len(fontFamilies) == 0 {
+			fontFamilies = boardFonts
+		}
 	}
 	pageName := strings.TrimSpace(options.Page)
 	if pageName == "" {
@@ -1314,7 +1333,7 @@ func ExportSliceZeroBrowser(
 	offline bool,
 	log io.Writer,
 ) (SliceResult, error) {
-	return ExportSliceZeroBrowserWithRev(ctx, config, auth, shareURL, options, nil, offline, log)
+	return ExportSliceZeroBrowserWithRev(ctx, config, auth, shareURL, options, nil, offline, false, log)
 }
 
 // ExportSliceZeroBrowserWithRev runs a standalone zero-browser slice export, reusing a
@@ -1326,7 +1345,7 @@ func ExportSliceZeroBrowserWithRev(
 	shareURL string,
 	options SliceOptions,
 	precheckedRev *DocumentRevision,
-	offline bool,
+	offline, noCache bool,
 	log io.Writer,
 ) (SliceResult, error) {
 	pool, err := NewNativeRenderPool(config)
@@ -1336,6 +1355,8 @@ func ExportSliceZeroBrowserWithRev(
 	defer pool.Close()
 
 	docRes, err := FetchDocumentZeroBrowser(ctx, config, auth, shareURL, ZeroBrowserDocOptions{
+		Scope:         sliceScope(options),
+		NoCache:       noCache,
 		Offline:       offline,
 		Transient:     true,
 		PrecheckedRev: precheckedRev,
@@ -1344,6 +1365,14 @@ func ExportSliceZeroBrowserWithRev(
 		return SliceResult{}, err
 	}
 	return pool.exportSlice(ctx, auth, docRes, options, offline, true, log)
+}
+
+func sliceScope(options SliceOptions) *KiwiScope {
+	scope := &KiwiScope{Roots: []string{options.Board.ID}}
+	if options.LayerID != "" && options.LayerID != options.Board.ID {
+		scope.Roots = append(scope.Roots, options.LayerID)
+	}
+	return scope
 }
 
 func resolveSliceDimensionsFromDoc(doc *KiwiDoc, options SliceOptions) (sliceDimensions, error) {

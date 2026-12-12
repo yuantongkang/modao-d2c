@@ -36,6 +36,10 @@ func runCheck(ctx context.Context, app *cli.App, args []string) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+	daemonRunning := make(chan bool, 1)
+	go func() {
+		daemonRunning <- modao.DiscoverDaemon(runCtx, config) != nil
+	}()
 	rev, err := modao.CheckDocumentRevision(runCtx, config, nil, config.Browser.ShareURL)
 	if err != nil {
 		if errors.Is(err, modao.ErrFastAuthRequired) {
@@ -44,12 +48,11 @@ func runCheck(ctx context.Context, app *cli.App, args []string) error {
 		return err
 	}
 	cache := modao.OpenDocCache(config)
-	daemonRunning := modao.DiscoverDaemon(runCtx, config) != nil
 	return writeEnvelope(app, "check", map[string]any{
 		"ok":            true,
 		"shareUrl":      strings.TrimSpace(config.Browser.ShareURL),
 		"revision":      rev,
 		"cache":         cache.InspectFileCacheStats(rev),
-		"daemonRunning": daemonRunning,
+		"daemonRunning": <-daemonRunning,
 	})
 }

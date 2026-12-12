@@ -102,12 +102,14 @@ func runInspect(ctx context.Context, app *cli.App, args []string) error {
 	// Fast path 2: Direct zero-browser Kiwi -> DSL -> DesignSpec (+ optional direct HTTP dsl2code!).
 	if !*browserMode {
 		if docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
-			NoCache: *noCache,
-			Offline: *offline,
+			Transient: true,
+			Scope:     &modao.KiwiScope{Roots: []string{id}},
+			NoCache:   *noCache,
+			Offline:   *offline,
 		}); zbErr == nil && docRes != nil && docRes.Doc != nil {
 			rev := docRes.Revision
 			revPtr = &rev
-			dslRes, dslErr := modao.KiwiToDSL(docRes.Doc, id)
+			dslRes, spec, dslErr := modao.KiwiToDesignSpec(docRes.Doc, id)
 			if dslErr != nil {
 				return cli.Exit(1, "inspect 失败：%w", dslErr)
 			}
@@ -125,7 +127,6 @@ func runInspect(ctx context.Context, app *cli.App, args []string) error {
 			if dest == "" {
 				dest = filepath.Join(config.Paths.Home, "out", "inspect", modao.SafeName(id))
 			}
-			var spec *modao.DesignSpec
 			var jsxBytes, cssBytes int
 			if *withCode {
 				capRes, cErr := modao.CallDSL2CodeZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, id, dslRes, modao.ZeroBrowserD2COptions{
@@ -142,10 +143,9 @@ func runInspect(ctx context.Context, app *cli.App, args []string) error {
 				}
 				jsxBytes = capRes.Package.JSXBytes
 				cssBytes = capRes.Package.CSSBytes
-				spec, _ = modao.BuildDesignSpec(dslRes.DSLBytes)
 			} else {
 				var sErr error
-				spec, sErr = modao.SaveDesignSpecDirectory(dest, dslRes.DSLBytes)
+				spec, sErr = modao.SaveDesignSpecDirectoryWithSpec(dest, dslRes.DSLBytes, spec)
 				if sErr != nil {
 					return sErr
 				}

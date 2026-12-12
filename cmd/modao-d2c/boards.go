@@ -86,7 +86,7 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	var expandPath boardExpandPathFlag
 	set.Var(&expandPath, "expand-path", "按顺序展开的父图层 node id；可重复，多级父节点逐项传入")
 	allPages := set.Bool("all-pages", false, "零浏览器一次性列出文档全部页面的画板")
-	findNode := set.String("find", "", "零浏览器 O(1) 跨全页定位指定 node id（返回所在 page、expandPath 与精确坐标）")
+	findNode := set.String("find", "", "跨页定位精确节点 ID；多个 ID 用英文逗号分隔，按输入顺序返回 nodes")
 	offline := set.Bool("offline", false, "仅读取本地 Kiwi 二进制缓存（零网络请求，<60ms）")
 	browserMode := set.Bool("browser", false, "强制使用 Chrome DOM 模式（跳过零浏览器 Kiwi 协议）")
 	tag := set.String("tag", "boards", "Chrome profile 标签")
@@ -121,28 +121,48 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 
 	// Fast path 0: O(1) node locator across all pages via zero-browser Kiwi doc.
 	if findID != "" {
+		ids := strings.Split(findID, ",")
+		for index := range ids {
+			ids[index] = strings.TrimSpace(ids[index])
+			if ids[index] == "" {
+				return cli.Exit(2, "--find 的节点 ID 不能为空")
+			}
+		}
 		started := time.Now()
 		docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
-			NoCache: *noCache,
-			Offline: *offline,
+			Transient: true,
+			Scope:     &modao.KiwiScope{Find: true, Roots: ids},
+			NoCache:   *noCache,
+			Offline:   *offline,
 		})
 		if zbErr != nil {
 			return zbErr
 		}
-		loc, locErr := modao.LocateNodeInKiwiDoc(docRes.Doc, findID)
-		if locErr != nil {
-			return locErr
+		nodes := make([]*modao.KiwiNodeLocation, len(ids))
+		for index, id := range ids {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			node, err := modao.LocateNodeInKiwiDoc(docRes.Doc, id)
+			if err != nil {
+				return err
+			}
+			nodes[index] = node
 		}
 		rev := docRes.Revision
-		return writeEnvelope(app, "boards", map[string]any{
-			"find":        findID,
-			"node":        loc,
+		payload := map[string]any{
 			"pages":       modao.ListPagesFromKiwiDoc(docRes.Doc),
 			"cacheHit":    docRes.CacheHit,
 			"zeroBrowser": true,
 			"revision":    &rev,
 			"durationMs":  time.Since(started).Milliseconds(),
-		})
+		}
+		if len(nodes) == 1 {
+			payload["find"], payload["node"] = ids[0], nodes[0]
+		} else {
+			payload["find"], payload["nodes"] = ids, nodes
+		}
+		return writeEnvelope(app, "boards", payload)
 	}
 
 	// Fast path 1: Warm daemon (RAM-cached KiwiDoc <1ms offline / ~200ms live, or warm tab).
@@ -180,8 +200,10 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	if !*headed && !*browserMode {
 		started := time.Now()
 		if docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
-			NoCache: *noCache,
-			Offline: *offline,
+			Transient: true,
+			Scope:     &modao.KiwiScope{List: true, Roots: expansionIDs},
+			NoCache:   *noCache,
+			Offline:   *offline,
 		}); zbErr == nil && docRes != nil && docRes.Doc != nil {
 			boards, resolvedPage, bErr := modao.BoardsFromKiwiDoc(docRes.Doc, requestedPage, expansionIDs, *filter, *allPages)
 			if bErr == nil {

@@ -51,7 +51,7 @@ func ListPagesFromKiwiDoc(doc *KiwiDoc) []KiwiPageSummary {
 		out = append(out, KiwiPageSummary{
 			ID:         p.ID(),
 			Name:       p.Name,
-			BoardCount: len(doc.Children[p.ID()]),
+			BoardCount: doc.childCount(p.ID()),
 		})
 	}
 	return out
@@ -81,7 +81,7 @@ func LocateNodeInKiwiDoc(doc *KiwiDoc, nodeID string) (*KiwiNodeLocation, error)
 		Height:           round6(h),
 		GlobalLeft:       round6(gx),
 		GlobalTop:        round6(gy),
-		ChildCount:       len(doc.Children[n.ID()]),
+		ChildCount:       doc.childCount(n.ID()),
 		HasExportPresets: len(n.ExportSettings) > 0,
 	}
 	if page != nil {
@@ -127,8 +127,8 @@ func BoardsFromKiwiDoc(doc *KiwiDoc, pageQuery string, expandIDs []string, filte
 			if pagePrefix != "" {
 				layerTag = pagePrefix + " | " + layerTag
 			}
-			if len(doc.Children[id]) > 0 {
-				layerTag += fmt.Sprintf(" (%d children)", len(doc.Children[id]))
+			if count := doc.childCount(id); count > 0 {
+				layerTag += fmt.Sprintf(" (%d children)", count)
 			}
 			out = append(out, Board{
 				ID:    id,
@@ -194,6 +194,7 @@ func BoardsFromKiwiDoc(doc *KiwiDoc, pageQuery string, expandIDs []string, filte
 
 // KiwiToDSLResult holds the generated dsl.json bytes plus resolved board metadata.
 type KiwiToDSLResult struct {
+	spec       *DesignSpec
 	DSLBytes   []byte
 	BoardID    string
 	BoardName  string
@@ -209,13 +210,49 @@ type KiwiToDSLResult struct {
 // If boardID points to a SECTION container, returns *SectionNodesError immediately with
 // all direct child boards so callers can stop fast or use --expand-section.
 func KiwiToDSL(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, error) {
+	result, payload, err := kiwiToDSLPayload(doc, boardID)
+	if err != nil {
+		return nil, err
+	}
+	rawJSON, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("序列化 DSL JSON 失败：%w", err)
+	}
+	result.DSLBytes = rawJSON
+	return result, nil
+}
+
+func KiwiToDesignSpec(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, *DesignSpec, error) {
+	result, payload, err := kiwiToDSLPayload(doc, boardID)
+	if err != nil {
+		return nil, nil, err
+	}
+	spec, err := buildDesignSpec(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	rawJSON, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("序列化 DSL JSON 失败：%w", err)
+	}
+	result.DSLBytes = rawJSON
+	result.spec = spec
+	return result, spec, nil
+}
+
+func isSection(doc *KiwiDoc, id string) bool {
+	node := doc.ByID[strings.TrimSpace(id)]
+	return node != nil && strings.EqualFold(node.Type, "SECTION")
+}
+
+func kiwiToDSLPayload(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, map[string]any, error) {
 	if doc == nil {
-		return nil, fmt.Errorf("Kiwi 文档为空")
+		return nil, nil, fmt.Errorf("Kiwi 文档为空")
 	}
 	boardID = strings.TrimSpace(boardID)
 	root := doc.ByID[boardID]
 	if root == nil {
-		return nil, fmt.Errorf("Kiwi 文档中找不到目标画板 %s", boardID)
+		return nil, nil, fmt.Errorf("Kiwi 文档中找不到目标画板 %s", boardID)
 	}
 	if strings.EqualFold(root.Type, "SECTION") {
 		children := make([]SectionChildBoard, 0, len(doc.Children[boardID]))
@@ -235,7 +272,7 @@ func KiwiToDSL(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, error) {
 				Height: h,
 			})
 		}
-		return nil, &SectionNodesError{BoardID: boardID, Children: children}
+		return nil, nil, &SectionNodesError{BoardID: boardID, Children: children}
 	}
 
 	page, expandPath := doc.AncestorChain(boardID)
@@ -255,7 +292,7 @@ func KiwiToDSL(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, error) {
 	}
 	dslRoot := conv.convertNode(root, nil, []string{pageID}, gx, gy, true, nil)
 	if dslRoot == nil {
-		return nil, fmt.Errorf("无法转换画板 %s 为 DSL", boardID)
+		return nil, nil, fmt.Errorf("无法转换画板 %s 为 DSL", boardID)
 	}
 	dslRoot["depth"] = 1
 	dslRoot["parentGuid"] = pageID
@@ -273,17 +310,11 @@ func KiwiToDSL(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, error) {
 		"pixTreeDslNodes":          []any{dslRoot},
 		"isContainFixed":           conv.isContainFixed,
 	}
-	rawJSON, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("序列化 DSL JSON 失败：%w", err)
-	}
-
 	w, h := 0, 0
 	if root.Size != nil {
 		w, h = int(math.Round(root.Size.X)), int(math.Round(root.Size.Y))
 	}
 	return &KiwiToDSLResult{
-		DSLBytes:   rawJSON,
 		BoardID:    boardID,
 		BoardName:  root.Name,
 		PageName:   pageName,
@@ -291,7 +322,7 @@ func KiwiToDSL(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, error) {
 		Height:     h,
 		NodeCount:  conv.nodeCount,
 		ExpandPath: expandPath,
-	}, nil
+	}, payload, nil
 }
 
 type kiwiDSLConverter struct {
@@ -1345,6 +1376,7 @@ func CallDSL2CodeZeroBrowser(
 		}
 	}
 	return D2CCapture{
+		spec:           dslRes.spec,
 		Package:        pkg,
 		InferredWidth:  dslRes.Width,
 		InferredHeight: dslRes.Height,
@@ -1678,7 +1710,7 @@ func ExportBoardVectorSVGs(doc *KiwiDoc, boardID, outDir string) ([]ExportedSVGA
 		}
 		fileName := fmt.Sprintf("%s--%s.svg", base, SafeName(n.ID()))
 		dst := filepath.Join(outDir, fileName)
-		if err := securefs.WriteFileAtomic(dst, svgBytes, 0o644); err != nil {
+		if err := SaveSVG(dst, svgBytes); err != nil {
 			return assets, err
 		}
 		assets = append(assets, ExportedSVGAsset{
@@ -1693,6 +1725,16 @@ func ExportBoardVectorSVGs(doc *KiwiDoc, boardID, outDir string) ([]ExportedSVGA
 		})
 	}
 	return assets, nil
+}
+
+func SaveSVG(path string, data []byte) error {
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode().IsRegular() && info.Size() == int64(len(data)) {
+		if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, data) {
+			return nil
+		}
+	}
+	return securefs.WriteFileAtomic(path, data, 0o644)
 }
 
 func clamp255(v int) int {

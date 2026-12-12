@@ -1537,6 +1537,7 @@ func (a *Automation) SelectTarget(ctx context.Context, target Target) error {
 }
 
 type D2CCapture struct {
+	spec           *DesignSpec
 	Package        D2CPackage
 	Binding        Binding
 	RequestID      string
