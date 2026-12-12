@@ -202,12 +202,17 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 	zbReady := false
 	transientDoc := options.PreloadedDoc == nil && options.NativePool == nil
 	if options.ZeroBrowserD2C && options.backend == nil {
+		var roots []string
+		for _, target := range manifest.Targets {
+			roots = append(roots, target.ID)
+		}
 		if options.PreloadedDoc != nil {
 			zbDoc = options.PreloadedDoc
 			zbDocPath = options.PreloadedDocPath
 			zbFileKey = options.PreloadedFileKey
 			zbReady = true
 		} else if docRes, zbErr := FetchDocumentZeroBrowser(ctx, config, options.Auth, shareURL, ZeroBrowserDocOptions{
+			Scope:         &KiwiScope{Roots: roots},
 			NoCache:       options.NoCache,
 			Offline:       options.Offline,
 			Transient:     transientDoc,
@@ -264,11 +269,12 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 			if cached[i] {
 				continue
 			}
-			if hashes := CollectSubtreeImageHashes(zbDoc, target.ID); len(hashes) > 0 {
+			hashes, fams := CollectSubtreeResources(zbDoc, target.ID)
+			if len(hashes) > 0 {
 				targetImageHashes[target.ID] = hashes
 				allHashes = append(allHashes, hashes...)
 			}
-			if fams := CollectSubtreeFontFamilies(zbDoc, target.ID); len(fams) > 0 {
+			if len(fams) > 0 {
 				targetFontFamilies[target.ID] = fams
 				allFamilies = append(allFamilies, fams...)
 			}
@@ -340,7 +346,7 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 			var capture D2CCapture
 			var err error
 			if zbReady && zbDoc != nil {
-				dslRes, dslErr := KiwiToDSL(zbDoc, target.ID)
+				dslRes, _, dslErr := KiwiToDesignSpec(zbDoc, target.ID)
 				if dslErr != nil {
 					var secErr *SectionNodesError
 					if errors.As(dslErr, &secErr) {
@@ -670,7 +676,11 @@ func SaveCaptureDirectory(dir string, target Target, capture D2CCapture) error {
 		if err := securefs.WriteFileAtomic(filepath.Join(dir, "dsl.json"), capture.RawDSL, 0o644); err != nil {
 			return err
 		}
-		if spec, err := BuildDesignSpec(capture.RawDSL); err == nil && spec != nil {
+		spec := capture.spec
+		if spec == nil {
+			spec, _ = BuildDesignSpec(capture.RawDSL)
+		}
+		if spec != nil {
 			_ = report.WriteJSON(filepath.Join(dir, "design-spec.json"), spec)
 			_ = securefs.WriteFileAtomic(filepath.Join(dir, "design-spec.md"), []byte(FormatDesignSpecMarkdown(spec)), 0o644)
 		}

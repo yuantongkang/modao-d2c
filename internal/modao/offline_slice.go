@@ -96,7 +96,9 @@ func ExportOfflineReplayPNG(ctx context.Context, config Config, shareURL string,
 	if err != nil {
 		return SliceResult{}, err
 	}
-	doc, err := DecodePixsoDoc(schema, raw)
+	doc, err := decodeScopedDoc(config, schema, raw, rev, ZeroBrowserDocOptions{
+		Scope: sliceScope(options), Transient: true, Offline: true, NoCache: force,
+	})
 	if err != nil {
 		return SliceResult{}, err
 	}

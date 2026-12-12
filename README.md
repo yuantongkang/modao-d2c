@@ -19,6 +19,12 @@
 
 说明：零浏览器指**读取、代码生成、渲染与切图阶段**不启动 Chrome，不等于免登录或免授权；首次 `auth login` 扫码登录、或显式传 `--browser` / `--headed` 时仍使用独立 Chrome。Windows x64（AMD Radeon 780M D3D11 ANGLE）已实测验证 `0.2.0` 原生离屏渲染与热守护进程（`1886×543` 1× PNG 热渲染 **72 ms**、2× PNG **204 ms**，`openTabs: []`）。Windows / Linux 下纯 Go 的 `check`、`boards`、`inspect`、`diff`、`assets`、`svg` 与 `capture --skip-screens` 同样零浏览器运行；截图/切图在未配置原生后端时默认自动回退 Chrome，Windows 也可按 [`experimental/nativegl/README.md`](experimental/nativegl/README.md) 自行构建 ANGLE 后端。
 
+### 批量定位与重复采稿（v0.4.0）
+
+`boards --find '1:2,1:3,1:2'` 只读取一次文档，按输入顺序返回 `nodes`，保留重复项。单个 ID 继续返回 `node`。任一 ID 为空或找不到时整次查询失败。按名称搜索用 `--filter`。
+
+直连模式首次读取快照时提取查询所需的节点、组件和矢量数据。重复读取会校验快照、Kiwi schema 和缓存内容，再按需解码。私有缓存位于工具主目录的 `cache/docs/subsets-v1`，最多 256 个槽位，每个有效载荷上限 2 MiB。缓存损坏或不可写时仍可读取完整文档。在线查询仍检查远端版本，`--offline` 使用本地快照。
+
 ### 复用离线 PNG（v0.3.0）
 
 在原有 PNG 切图命令上加 `--offline --reuse-offline`，可重复导出同一份本地文档快照。首次仍需已有本地文档、有效会话与可用的原生渲染环境。再次导出会校验文档、参数和成品 SHA-256：同路径不重写，换 `--out` 则原子复制。源 PNG 缺失或内容变化时会重新渲染。字体、图片或渲染引擎更新后，加 `--no-cache` 强制刷新。该模式不检查线上版本。
@@ -37,7 +43,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | --- | :---: | --- |
 | `auth login\|verify\|status\|ensure` | `verify --fast` 是 | 独立登录态管理与极速验活 |
 | `check` | 是 | 检查线上 `object_point` 版本指纹与本地缓存状态 |
-| `boards` | 是 | 枚举页面/画板，支持 `--all-pages` 与 `--find "<关键词>"` 跨页搜索 |
+| `boards` | 是 | 枚举页面/画板，支持 `--all-pages --filter "<关键词>"` 和 `--find "1:2,1:3"` 批量精确定位 |
 | `inspect` | 是 | 提取精确字号/色值/坐标/圆角/阴影规范（`design-spec.json/.md`），加 `--code --lang react\|vue\|html` 导出代码 |
 | `capture` | 是（macOS 原生 GPU） | 采集画板 JSX/CSS、无蓝框 1× PNG 与哈希绑定证据包；D2C 与 GPU 预热并发执行，支持 `--manifest` 与 `--expand-section` |
 | `slice` | 是（macOS 原生 GPU） | 任意画板或子图层 1×/2×/3× 高清 PNG 或矢量 SVG（免导出预设），支持版本指纹缓存与 `--no-cache` |
@@ -51,7 +57,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | 方式 | 运行环境 | 说明 |
 | --- | --- | --- |
 | npm registry（推荐） | Node.js 22+（无需装 Go） | [查看 `@yuantongkang/modao-d2c`](https://www.npmjs.com/package/@yuantongkang/modao-d2c)；macOS 内置原生 Metal-GL 渲染组件 |
-| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.3.0` |
+| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.4.0` |
 | GitHub Actions 安装包 | 同 npm 安装 | 可从 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm` tarball 安装 |
 
 ```sh
@@ -77,7 +83,8 @@ modao-d2c auth verify --fast --url "$share_url"
 modao-d2c daemon start --background --idle 20m
 
 # 3. 零浏览器全页枚举与搜索
-modao-d2c boards --url "$share_url" --all-pages --find "首页"
+modao-d2c boards --url "$share_url" --all-pages --filter "首页"
+modao-d2c boards --url "$share_url" --find "1:2,1:3"
 
 # 4. 零浏览器提取量化设计规范（+ 可选 React/Vue/HTML 代码）
 modao-d2c inspect --url "$share_url" --board-id 1:2 --code --lang react --out ./out/spec

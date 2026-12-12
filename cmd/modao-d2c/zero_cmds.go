@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yuantongkang/modao-d2c/internal/cli"
@@ -15,6 +16,48 @@ import (
 	"github.com/yuantongkang/modao-d2c/internal/report"
 	"github.com/yuantongkang/modao-d2c/internal/securefs"
 )
+
+func sameVersionReference(left, right string) bool {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	currentAliases := func(value string) bool {
+		return value == "" || strings.EqualFold(value, "current") || strings.EqualFold(value, "head")
+	}
+	if currentAliases(left) && currentAliases(right) {
+		return true
+	}
+	return left == right
+}
+
+func loadDiffVersionDocs(
+	fromRef, toRef string,
+	load func(string) (*modao.KiwiDoc, string, error),
+) (*modao.KiwiDoc, string, *modao.KiwiDoc, string, error) {
+	if sameVersionReference(fromRef, toRef) {
+		doc, label, err := load(fromRef)
+		if err != nil {
+			return nil, "", nil, "", fmt.Errorf("加载基准版本 %q 失败：%w", fromRef, err)
+		}
+		return doc, label, doc, label, nil
+	}
+
+	var from *modao.KiwiDoc
+	var fromLabel string
+	var fromErr error
+	var pending sync.WaitGroup
+	pending.Go(func() {
+		from, fromLabel, fromErr = load(fromRef)
+	})
+	to, toLabel, toErr := load(toRef)
+	pending.Wait()
+	if fromErr != nil {
+		return nil, "", nil, "", fmt.Errorf("加载基准版本 %q 失败：%w", fromRef, fromErr)
+	}
+	if toErr != nil {
+		return nil, "", nil, "", fmt.Errorf("加载目标版本 %q 失败：%w", toRef, toErr)
+	}
+	return from, fromLabel, to, toLabel, nil
+}
 
 func runDiff(ctx context.Context, app *cli.App, args []string) error {
 	set := cli.NewFlagSet("modao-d2c diff", app.Stderr)
@@ -53,23 +96,16 @@ func runDiff(ctx context.Context, app *cli.App, args []string) error {
 	runCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	var versionList *modao.ZeroBrowserVersionListResult
-	ensureVersions := func() (*modao.ZeroBrowserVersionListResult, error) {
-		if versionList != nil {
-			return versionList, nil
-		}
-		res, vErr := modao.ListVersionsZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserHistoryOptions{})
-		if vErr != nil {
-			return nil, vErr
-		}
-		versionList = res
-		return res, nil
-	}
+	ensureVersions := sync.OnceValues(func() (*modao.ZeroBrowserVersionListResult, error) {
+		return modao.ListVersionsZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserHistoryOptions{})
+	})
 
 	loadVersionDoc := func(ref string) (*modao.KiwiDoc, string, error) {
 		q := strings.TrimSpace(ref)
 		if q == "" || strings.EqualFold(q, "current") || strings.EqualFold(q, "head") {
-			docRes, dErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{})
+			docRes, dErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
+				Transient: true, Scope: &modao.KiwiScope{Roots: []string{id}},
+			})
 			if dErr != nil {
 				return nil, "", dErr
 			}
@@ -87,7 +123,7 @@ func runDiff(ctx context.Context, app *cli.App, args []string) error {
 		if mErr != nil {
 			return nil, "", mErr
 		}
-		doc, _, _, fErr := modao.FetchVersionDocZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, matched, modao.ZeroBrowserHistoryOptions{})
+		doc, _, _, fErr := modao.FetchVersionDocZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, matched, modao.ZeroBrowserHistoryOptions{BoardID: id})
 		if fErr != nil {
 			return nil, "", fErr
 		}
@@ -100,13 +136,9 @@ func runDiff(ctx context.Context, app *cli.App, args []string) error {
 		return doc, label, nil
 	}
 
-	oldDoc, fromLabel, err := loadVersionDoc(*fromRef)
+	oldDoc, fromLabel, newDoc, toLabel, err := loadDiffVersionDocs(*fromRef, *toRef, loadVersionDoc)
 	if err != nil {
-		return cli.Exit(4, "加载基准版本 %q 失败：%w", *fromRef, err)
-	}
-	newDoc, toLabel, err := loadVersionDoc(*toRef)
-	if err != nil {
-		return cli.Exit(4, "加载目标版本 %q 失败：%w", *toRef, err)
+		return cli.Exit(4, "%w", err)
 	}
 
 	diffReport, err := modao.DiffBoardKiwi(oldDoc, newDoc, id, fromLabel, toLabel)
@@ -167,8 +199,10 @@ func runSVG(ctx context.Context, app *cli.App, args []string) error {
 	defer cancel()
 
 	docRes, err := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
-		NoCache: *noCache,
-		Offline: *offline,
+		Transient: true,
+		Scope:     &modao.KiwiScope{Roots: []string{choose(nID, bID)}},
+		NoCache:   *noCache,
+		Offline:   *offline,
 	})
 	if err != nil {
 		return err
@@ -188,7 +222,7 @@ func runSVG(ctx context.Context, app *cli.App, args []string) error {
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return err
 		}
-		if err := securefs.WriteFileAtomic(dest, svgBytes, 0o644); err != nil {
+		if err := modao.SaveSVG(dest, svgBytes); err != nil {
 			return err
 		}
 		return writeEnvelope(app, "svg", map[string]any{

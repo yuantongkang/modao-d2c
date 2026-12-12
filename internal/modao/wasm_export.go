@@ -46,26 +46,45 @@ type WASMExportResult struct {
 // CollectSubtreeImageHashes gathers all unique image SHA-1 hashes referenced by
 // fillPaints, strokePaints, or symbolOverrides under nodeID (including referenced
 // SYMBOL definitions for INSTANCE nodes).
-func CollectSubtreeImageHashes(doc *KiwiDoc, nodeID string) []string {
+func CollectSubtreeResources(doc *KiwiDoc, nodeID string) (imageHashes, fontFamilies []string) {
 	if doc == nil {
-		return nil
+		return nil, nil
 	}
 	root := doc.ByID[strings.TrimSpace(nodeID)]
 	if root == nil {
-		return nil
+		return nil, nil
 	}
-	seen := make(map[string]struct{})
-	var out []string
+	seenHashes := make(map[string]struct{})
+	seenFonts := make(map[string]struct{}, 16)
 	addHash := func(h string) {
 		h = strings.TrimSpace(strings.ToLower(h))
 		if len(h) < 16 || !assetHashPattern.MatchString(h) {
 			return
 		}
-		if _, ok := seen[h]; ok {
+		if _, ok := seenHashes[h]; ok {
 			return
 		}
-		seen[h] = struct{}{}
-		out = append(out, h)
+		seenHashes[h] = struct{}{}
+		imageHashes = append(imageHashes, h)
+	}
+	addFont := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		key := strings.ToLower(s)
+		if _, ok := seenFonts[key]; ok {
+			return
+		}
+		seenFonts[key] = struct{}{}
+		fontFamilies = append(fontFamilies, s)
+	}
+	addFontName := func(name *KiwiFontName) {
+		if name == nil {
+			return
+		}
+		addFont(name.Family)
+		addFont(name.Postscript)
 	}
 	collectPaints := func(paints []KiwiPaint) {
 		for _, p := range paints {
@@ -90,15 +109,35 @@ func CollectSubtreeImageHashes(doc *KiwiDoc, nodeID string) []string {
 		visited[id] = true
 		collectPaints(n.FillPaints)
 		collectPaints(n.StrokePaints)
+		addFontName(n.FontName)
+		if n.TextData != nil {
+			for i := range n.TextData.StyleOverrideTable {
+				addFontName(n.TextData.StyleOverrideTable[i].FontName)
+			}
+			for i := range n.TextData.FontMetaData {
+				addFontName(&n.TextData.FontMetaData[i].Key)
+			}
+		}
+		if !n.InheritTextStyle.IsZero() {
+			if style := doc.ByID[n.InheritTextStyle.String()]; style != nil {
+				addFontName(style.FontName)
+			}
+		}
 		if n.SymbolData != nil {
 			for _, ov := range n.SymbolData.SymbolOverrides {
 				if ov != nil {
 					collectPaints(ov.FillPaints)
 					collectPaints(ov.StrokePaints)
+					addFontName(ov.FontName)
+					if ov.TextData != nil {
+						for i := range ov.TextData.StyleOverrideTable {
+							addFontName(ov.TextData.StyleOverrideTable[i].FontName)
+						}
+					}
 				}
 			}
-			if symID := n.SymbolData.SymbolID.String(); symID != "" {
-				if sym := doc.ByID[symID]; sym != nil {
+			if !n.SymbolData.SymbolID.IsZero() {
+				if sym := doc.ByID[n.SymbolData.SymbolID.String()]; sym != nil {
 					walk(sym, depth+1)
 				}
 			}
@@ -108,7 +147,12 @@ func CollectSubtreeImageHashes(doc *KiwiDoc, nodeID string) []string {
 		}
 	}
 	walk(root, 0)
-	return out
+	return imageHashes, fontFamilies
+}
+
+func CollectSubtreeImageHashes(doc *KiwiDoc, nodeID string) []string {
+	imageHashes, _ := CollectSubtreeResources(doc, nodeID)
+	return imageHashes
 }
 
 // ExportLayerWASM invokes Pixso's internal FusionCore WASM export pipeline

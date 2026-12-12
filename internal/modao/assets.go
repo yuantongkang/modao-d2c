@@ -73,7 +73,7 @@ func FetchDSLAssets(
 		auth = loaded
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = sharedModaoHTTPClient(30 * time.Second)
 	}
 	if strings.TrimSpace(pixOrigin) == "" {
 		pixOrigin = "https://ps.modao.cc"
@@ -106,10 +106,10 @@ func FetchDSLAssets(
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for i, item := range unique {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(idx int, asset DSLImageAsset) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 			t0 := time.Now()
 			endpoint := pixOrigin + "/api/pix/image-url/" + asset.ImageHash

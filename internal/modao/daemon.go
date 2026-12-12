@@ -1011,7 +1011,7 @@ func (d *Daemon) handleCapture(w http.ResponseWriter, r *http.Request) {
 				rev := docRes.Revision
 				revPtr = &rev
 			}
-			if !req.ExpandSection && len(manifest.Targets) == 1 {
+			if !req.ExpandSection && len(manifest.Targets) == 1 && isSection(docRes.Doc, manifest.Targets[0].ID) {
 				if _, dslErr := KiwiToDSL(docRes.Doc, manifest.Targets[0].ID); dslErr != nil {
 					var secErr *SectionNodesError
 					if errors.As(dslErr, &secErr) {
@@ -1162,7 +1162,7 @@ func (d *Daemon) handleInspect(w http.ResponseWriter, r *http.Request) {
 		}); zbErr == nil && docRes != nil && docRes.Doc != nil {
 			rev := docRes.Revision
 			revPtr = &rev
-			dslRes, dslErr := KiwiToDSL(docRes.Doc, req.BoardID)
+			dslRes, spec, dslErr := KiwiToDesignSpec(docRes.Doc, req.BoardID)
 			if dslErr != nil {
 				d.errTotal.Add(1)
 				writeServiceJSON(w, http.StatusOK, DaemonInspectResponse{
@@ -1186,7 +1186,6 @@ func (d *Daemon) handleInspect(w http.ResponseWriter, r *http.Request) {
 				outDir = filepath.Join(daemonHome(d.config), "out", "inspect", SafeName(req.BoardID))
 			}
 			var jsxBytes, cssBytes int
-			var spec *DesignSpec
 			if req.WithCode {
 				capRes, cErr := CallDSL2CodeZeroBrowser(r.Context(), d.config, nil, shareURL, req.BoardID, dslRes, ZeroBrowserD2COptions{
 					Language: req.Language,
@@ -1205,9 +1204,8 @@ func (d *Daemon) handleInspect(w http.ResponseWriter, r *http.Request) {
 				}
 				jsxBytes = capRes.Package.JSXBytes
 				cssBytes = capRes.Package.CSSBytes
-				spec, _ = BuildDesignSpec(dslRes.DSLBytes)
 			} else {
-				spec, _ = SaveDesignSpecDirectory(outDir, dslRes.DSLBytes)
+				spec, _ = SaveDesignSpecDirectoryWithSpec(outDir, dslRes.DSLBytes, spec)
 			}
 			if docRes.CacheHit {
 				d.cacheHits.Add(1)
@@ -1325,7 +1323,6 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch RAM-cached KiwiDoc (<5ms): enables 100% zero-browser native Metal-GL slice export
 	// AND preloads subtree image hashes if Chrome fallback is ever needed.
-	var hashes []string
 	var docRes *ZeroBrowserDocResult
 	if dr, zbErr := FetchDocumentZeroBrowser(r.Context(), d.config, nil, shareURL, ZeroBrowserDocOptions{
 		Offline:       req.Offline,
@@ -1336,10 +1333,6 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 		if revPtr == nil && dr.Revision.Cacheable() {
 			rev := dr.Revision
 			revPtr = &rev
-		}
-		hashes = CollectSubtreeImageHashes(docRes.Doc, req.Options.LayerID)
-		if len(hashes) == 0 && req.Options.Board.ID != "" {
-			hashes = CollectSubtreeImageHashes(docRes.Doc, req.Options.Board.ID)
 		}
 	}
 
@@ -1380,8 +1373,14 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 		d.evictTabIfDead(tab.baseURL, tab)
 		tab.opMu.Unlock()
 	}()
-	if len(hashes) > 0 {
-		tab.automation.SetBoardImageHashes(req.Options.LayerID, hashes)
+	if docRes != nil {
+		hashes := CollectSubtreeImageHashes(docRes.Doc, req.Options.LayerID)
+		if len(hashes) == 0 && req.Options.Board.ID != "" {
+			hashes = CollectSubtreeImageHashes(docRes.Doc, req.Options.Board.ID)
+		}
+		if len(hashes) > 0 {
+			tab.automation.SetBoardImageHashes(req.Options.LayerID, hashes)
+		}
 	}
 	res, sliceErr := tab.automation.ExportSlice(r.Context(), req.Options)
 	if sliceErr == nil && revPtr != nil && revPtr.Cacheable() {

@@ -64,19 +64,17 @@ func runAssets(ctx context.Context, app *cli.App, args []string) error {
 			return cli.Exit(2, "使用 --url 时缺少 --board-id（或 --url 中的 item-id）")
 		}
 		docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
-			NoCache: *noCache,
-			Offline: *offline,
+			Transient: true,
+			Scope:     &modao.KiwiScope{Roots: []string{id}},
+			NoCache:   *noCache,
+			Offline:   *offline,
 		})
 		if zbErr != nil {
 			return zbErr
 		}
-		dslRes, dslErr := modao.KiwiToDSL(docRes.Doc, id)
+		_, spec, dslErr := modao.KiwiToDesignSpec(docRes.Doc, id)
 		if dslErr != nil {
 			return dslErr
-		}
-		spec, specErr := modao.BuildDesignSpec(dslRes.DSLBytes)
-		if specErr != nil {
-			return specErr
 		}
 		assets = append(assets, spec.ImageAssets...)
 		if *exportSVG {

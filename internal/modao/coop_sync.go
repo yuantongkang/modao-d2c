@@ -36,6 +36,7 @@ type ZeroBrowserDocResult struct {
 }
 
 type ZeroBrowserDocOptions struct {
+	Scope         *KiwiScope
 	NoCache       bool
 	Offline       bool
 	Transient     bool
@@ -211,7 +212,7 @@ func FetchDocumentZeroBrowser(
 		if err != nil {
 			return nil, fmt.Errorf("加载 Kiwi schema 失败：%w", err)
 		}
-		doc, err := DecodePixsoDoc(schema, raw)
+		doc, err := decodeScopedDoc(config, schema, raw, rev, opts)
 		if err != nil {
 			return nil, fmt.Errorf("解码 FIC_DOCUMENT 失败：%w", err)
 		}
@@ -250,7 +251,7 @@ func FetchDocumentZeroBrowser(
 		if raw, readErr := os.ReadFile(cachePath); readErr == nil && len(raw) > 32 {
 			tDec := time.Now()
 			schema, _ := loadSchemaForDoc(ctx, config, "")
-			doc, decErr := DecodePixsoDoc(schema, raw)
+			doc, decErr := decodeScopedDoc(config, schema, raw, rev, opts)
 			if decErr == nil && len(doc.Nodes) > 0 {
 				memoizeDoc(opts, memKey, doc, len(raw))
 				return &ZeroBrowserDocResult{
@@ -273,6 +274,8 @@ func FetchDocumentZeroBrowser(
 			return nil, tokErr
 		}
 		rev = freshRev
+		cachePath = docBinaryCachePath(config, rev.FileKey, rev.RevisionKey)
+		memKey = docMemKey(config, rev)
 		wsToken = strings.TrimSpace(rev.wsToken)
 	}
 	if wsToken == "" {
@@ -287,7 +290,7 @@ func FetchDocumentZeroBrowser(
 	fetchMS := time.Since(tFetch).Milliseconds()
 
 	tDec := time.Now()
-	doc, err := DecodePixsoDoc(schema, rawDoc)
+	doc, err := decodeScopedDoc(config, schema, rawDoc, rev, opts)
 	if err != nil {
 		return nil, fmt.Errorf("解码 FIC_DOCUMENT 失败：%w", err)
 	}

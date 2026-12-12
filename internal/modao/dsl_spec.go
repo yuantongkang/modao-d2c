@@ -296,6 +296,10 @@ func BuildDesignSpec(rawDSL []byte) (*DesignSpec, error) {
 	if err := json.Unmarshal(rawDSL, &root); err != nil {
 		return nil, fmt.Errorf("解析 DSL JSON 失败：%w", err)
 	}
+	return buildDesignSpec(root)
+}
+
+func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 	nodes, ok := root["pixTreeDslNodes"].([]any)
 	if !ok || len(nodes) == 0 {
 		return nil, fmt.Errorf("DSL 缺少 pixTreeDslNodes")
@@ -787,14 +791,16 @@ func extractAutoLayout(raw any) *SpecAutoLayout {
 	return &SpecAutoLayout{Mode: mode, Gap: gap, PaddingTop: pt, PaddingR: pr, PaddingB: pb, PaddingL: pl}
 }
 
-// SaveDesignSpecDirectory writes dsl.json, design-spec.json, and design-spec.md atomically.
-func SaveDesignSpecDirectory(dir string, rawDSL []byte) (*DesignSpec, error) {
+func SaveDesignSpecDirectoryWithSpec(dir string, rawDSL []byte, spec *DesignSpec) (*DesignSpec, error) {
 	if len(rawDSL) == 0 {
 		return nil, fmt.Errorf("DSL 为空")
 	}
-	spec, err := BuildDesignSpec(rawDSL)
-	if err != nil {
-		return nil, err
+	if spec == nil {
+		var err error
+		spec, err = BuildDesignSpec(rawDSL)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return spec, err
@@ -807,6 +813,11 @@ func SaveDesignSpecDirectory(dir string, rawDSL []byte) (*DesignSpec, error) {
 	}
 	_ = securefs.WriteFileAtomic(filepath.Join(dir, "design-spec.md"), []byte(FormatDesignSpecMarkdown(spec)), 0o644)
 	return spec, nil
+}
+
+// SaveDesignSpecDirectory writes dsl.json, design-spec.json, and design-spec.md atomically.
+func SaveDesignSpecDirectory(dir string, rawDSL []byte) (*DesignSpec, error) {
+	return SaveDesignSpecDirectoryWithSpec(dir, rawDSL, nil)
 }
 
 func extractTextSpec(m map[string]any, fills []string) *SpecText {
@@ -867,14 +878,36 @@ func floatField(m map[string]any, keys ...string) float64 {
 
 func floatFieldOK(m map[string]any, keys ...string) (float64, bool) {
 	for _, k := range keys {
-		if v, ok := m[k].(float64); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
-			return v, true
+		var value float64
+		switch v := m[k].(type) {
+		case float64:
+			value = v
+		case float32:
+			value = float64(v)
+		case int:
+			value = float64(v)
+		case int64:
+			value = float64(v)
+		case json.Number:
+			parsed, err := v.Float64()
+			if err != nil {
+				continue
+			}
+			value = parsed
+		default:
+			continue
+		}
+		if !math.IsNaN(value) && !math.IsInf(value, 0) {
+			return value, true
 		}
 	}
 	return 0, false
 }
 
 func stringSliceField(m map[string]any, key string) []string {
+	if values, ok := m[key].([]string); ok && len(values) > 0 {
+		return append([]string(nil), values...)
+	}
 	arr, ok := m[key].([]any)
 	if !ok || len(arr) == 0 {
 		return nil

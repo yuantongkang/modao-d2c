@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,9 +68,10 @@ func (d *kiwiTypeDef) fieldByVal(id uint32) *kiwiFieldDef {
 
 // KiwiSchema is a compiled binary Kiwi schema parsed from pixso.binary.
 type KiwiSchema struct {
-	Version string
-	Defs    []*kiwiTypeDef
-	ByName  map[string]*kiwiTypeDef
+	fingerprint string
+	Version     string
+	Defs        []*kiwiTypeDef
+	ByName      map[string]*kiwiTypeDef
 
 	// Pre-resolved hot type definitions to avoid millions of map lookups during decode.
 	tPixsoNode      *kiwiTypeDef
@@ -409,6 +410,7 @@ func ParseKiwiBinarySchema(raw []byte) (*KiwiSchema, error) {
 		byName[def.Name] = def
 	}
 	schema := &KiwiSchema{
+		fingerprint:     SHA256Bytes(raw),
 		Version:         version,
 		Defs:            defs,
 		ByName:          byName,
@@ -954,6 +956,14 @@ type KiwiDoc struct {
 	ByID          map[string]*KiwiNode
 	Children      map[string][]*KiwiNode
 	Pages         []*KiwiNode
+	childCounts   map[string]int
+}
+
+func (doc *KiwiDoc) childCount(id string) int {
+	if doc.childCounts != nil {
+		return doc.childCounts[id]
+	}
+	return len(doc.Children[id])
 }
 
 // DecodePixsoMessage unwraps framing/ZSTD and decodes a PixsoMsg using schema.
@@ -1003,13 +1013,7 @@ func BuildKiwiDoc(schemaVersion string, msg *KiwiMsg) *KiwiDoc {
 		if n == nil || n.Phase == "REMOVED" {
 			continue
 		}
-		id := n.ID()
-		doc.ByID[id] = n
-	}
-	for _, n := range msg.Nodes {
-		if n == nil || n.Phase == "REMOVED" {
-			continue
-		}
+		doc.ByID[n.ID()] = n
 		if n.HasParent {
 			pid := n.ParentGUID.String()
 			doc.Children[pid] = append(doc.Children[pid], n)
@@ -1018,36 +1022,14 @@ func BuildKiwiDoc(schemaVersion string, msg *KiwiMsg) *KiwiDoc {
 			doc.Pages = append(doc.Pages, n)
 		}
 	}
+	byPosition := func(left, right *KiwiNode) int {
+		return strings.Compare(right.ParentPosition, left.ParentPosition)
+	}
 	for _, kids := range doc.Children {
-		sort.SliceStable(kids, func(i, j int) bool {
-			return compareKiwiPosDesc(kids[i].ParentPosition, kids[j].ParentPosition)
-		})
+		slices.SortStableFunc(kids, byPosition)
 	}
-	sort.SliceStable(doc.Pages, func(i, j int) bool {
-		return compareKiwiPosDesc(doc.Pages[i].ParentPosition, doc.Pages[j].ParentPosition)
-	})
+	slices.SortStableFunc(doc.Pages, byPosition)
 	return doc
-}
-
-// compareKiwiPosDesc matches Modao's layer-tree ordering (parentIndex.position descending).
-func compareKiwiPosDesc(a, b string) bool {
-	maxLen := len(a)
-	if len(b) > maxLen {
-		maxLen = len(b)
-	}
-	for i := 0; i < maxLen; i++ {
-		ca, cb := -1, -1
-		if i < len(a) {
-			ca = int(a[i])
-		}
-		if i < len(b) {
-			cb = int(b[i])
-		}
-		if ca != cb {
-			return ca > cb
-		}
-	}
-	return false
 }
 
 // FindPage locates a CANVAS page by exact name, trimmed name, or node ID (e.g. "0:1").
@@ -1197,6 +1179,10 @@ func DecodePathBlob(blob []byte) string {
 // --- Schema-driven fast typed decoders ---
 
 func (s *KiwiSchema) DecodePixsoMsg(data []byte) (*KiwiMsg, error) {
+	return s.decodeMessage(data, nil)
+}
+
+func (s *KiwiSchema) decodeMessage(data []byte, offsets *[]int) (*KiwiMsg, error) {
 	def := s.ByName["PixsoMsg"]
 	if def == nil {
 		return nil, errors.New("Kiwi schema 缺少 PixsoMsg")
@@ -1245,6 +1231,13 @@ func (s *KiwiSchema) DecodePixsoMsg(data []byte) (*KiwiMsg, error) {
 			if err != nil {
 				return nil, err
 			}
+			if int(n) > len(data)-bb.pos {
+				return nil, ioErrBounds("pixsoNodes")
+			}
+			if offsets != nil {
+				*offsets = make([]int, n+1)
+				(*offsets)[0] = bb.pos
+			}
 			msg.Nodes = make([]*KiwiNode, 0, n)
 			for i := uint32(0); i < n; i++ {
 				node, err := s.decodeNode(bb)
@@ -1252,6 +1245,9 @@ func (s *KiwiSchema) DecodePixsoMsg(data []byte) (*KiwiMsg, error) {
 					return nil, fmt.Errorf("解码 PixsoNode[%d] 失败：%w", i, err)
 				}
 				msg.Nodes = append(msg.Nodes, node)
+				if offsets != nil {
+					(*offsets)[i+1] = bb.pos
+				}
 			}
 		case "blobs":
 			n, err := bb.ReadVarUint()
