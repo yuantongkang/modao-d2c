@@ -15,6 +15,10 @@ import (
 )
 
 func runInspect(ctx context.Context, app *cli.App, args []string) error {
+	return inspectBoard(ctx, app, args, true)
+}
+
+func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarget bool) error {
 	set := cli.NewFlagSet("modao-d2c inspect", app.Stderr)
 	configPath := set.String("config", "", "可选 YAML 配置路径")
 	shareURL := set.String("url", "", "墨刀分享链接")
@@ -138,7 +142,7 @@ func runInspect(ctx context.Context, app *cli.App, args []string) error {
 				if err := modao.SaveCaptureDirectory(dest, target, capRes); err != nil {
 					return err
 				}
-				if revPtr != nil && revPtr.Cacheable() {
+				if persistTarget && revPtr != nil && revPtr.Cacheable() {
 					_ = cache.RecordInspectTarget(*revPtr, target.Page, target, dest)
 				}
 				jsxBytes = capRes.Package.JSXBytes
@@ -172,7 +176,7 @@ func runInspect(ctx context.Context, app *cli.App, args []string) error {
 	}
 
 	// Fast path 3: Legacy version-pinned cache check (when --browser is used).
-	if !*noCache {
+	if persistTarget && !*noCache {
 		if rev, rErr := modao.CheckDocumentRevision(runCtx, config, nil, config.Browser.ShareURL); rErr == nil && rev.Cacheable() {
 			revPtr = &rev
 			if entry, ok := cache.LookupTarget(rev, target.Page, target, true); ok {

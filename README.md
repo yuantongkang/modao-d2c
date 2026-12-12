@@ -19,6 +19,10 @@
 
 说明：零浏览器指**读取、代码生成、渲染与切图阶段**不启动 Chrome，不等于免登录或免授权；首次 `auth login` 扫码登录、或显式传 `--browser` / `--headed` 时仍使用独立 Chrome。Windows x64（AMD Radeon 780M D3D11 ANGLE）已实测验证 `0.2.0` 原生离屏渲染与热守护进程（`1886×543` 1× PNG 热渲染 **72 ms**、2× PNG **204 ms**，`openTabs: []`）。Windows / Linux 下纯 Go 的 `check`、`boards`、`inspect`、`diff`、`assets`、`svg` 与 `capture --skip-screens` 同样零浏览器运行；截图/切图在未配置原生后端时默认自动回退 Chrome，Windows 也可按 [`experimental/nativegl/README.md`](experimental/nativegl/README.md) 自行构建 ANGLE 后端。
 
+### HTTPS 远程采稿（v0.5.0）
+
+在已登录墨刀的主机运行 `server`，其他电脑使用 `remote` 查询画板、下载采稿包和切图。服务端限定可访问的分享稿，客户端通过配对文件验证服务端证书和身份。见 [Windows 服务端与 Mac 客户端部署说明](SERVER.md)。
+
 ### 批量定位与重复采稿（v0.4.0）
 
 `boards --find '1:2,1:3,1:2'` 只读取一次文档，按输入顺序返回 `nodes`，保留重复项。单个 ID 继续返回 `node`。任一 ID 为空或找不到时整次查询失败。按名称搜索用 `--filter`。
@@ -50,6 +54,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | `assets` / `svg` | 是 | 批量提取画板原图与无损矢量图标 SVG |
 | `history` / `diff` | 是 | 历史版本列表、历史代码导出与双版本结构/样式/文案量化差异 |
 | `daemon start\|status\|stop` | 是 | 启动常驻零浏览器热渲染守护进程（RAM Kiwi 缓存 + 常驻 Metal-GL 渲染池） |
+| `server` / `remote` | 按操作 | [部署 HTTPS 采稿服务](SERVER.md)，在 Windows 上处理任务，Mac 取回 JSON 或已校验的 ZIP |
 | `doctor [--native-only]` | 是 | 检查登录态与零浏览器原生 GPU 渲染环境（`--native-only` 直接验证离屏 GPU 像素与 PNG/JPEG 编解码） |
 
 ## 安装
@@ -57,7 +62,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | 方式 | 运行环境 | 说明 |
 | --- | --- | --- |
 | npm registry（推荐） | Node.js 22+（无需装 Go） | [查看 `@yuantongkang/modao-d2c`](https://www.npmjs.com/package/@yuantongkang/modao-d2c)；macOS 内置原生 Metal-GL 渲染组件 |
-| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.4.0` |
+| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.5.0` |
 | GitHub Actions 安装包 | 同 npm 安装 | 可从 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm` tarball 安装 |
 
 ```sh
@@ -76,7 +81,7 @@ modao-d2c doctor --native-only   # macOS 验证原生 Metal-GL 离屏 GPU
 share_url='https://modao.cc/design/share/REPLACE_WITH_SHARE_ID'
 
 # 1. 首次登录 & 零浏览器验活
-modao-d2c auth login --url "$share_url"
+modao-d2c auth ensure --url "$share_url"
 modao-d2c auth verify --fast --url "$share_url"
 
 # 2. 推荐：启动后台热渲染守护进程（RAM Kiwi + 常驻原生 GPU，单次渲染 ~113ms）

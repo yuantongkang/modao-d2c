@@ -34,6 +34,8 @@ func newApp() *cli.App {
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 	}
 	app.Commands = map[string]cli.Command{
+		"server":  {Summary: "启动配对访问的 HTTPS 采稿服务", Run: func(ctx context.Context, args []string) error { return runServer(ctx, app, args) }},
+		"remote":  {Summary: "在已配对的服务端执行查询或导出并下载结果", Run: func(ctx context.Context, args []string) error { return runRemote(ctx, app, args) }},
 		"auth":    {Summary: "墨刀登录态管理（支持 --fast 零浏览器验活）", Usage: "auth status|path|login|verify|ensure", Run: func(ctx context.Context, args []string) error { return runAuth(ctx, app, args) }},
 		"check":   {Summary: "零浏览器检查线上版本指纹与本地缓存状态", Run: func(ctx context.Context, args []string) error { return runCheck(ctx, app, args) }},
 		"boards":  {Summary: "零浏览器枚举页面/画板并支持跨页搜索", Run: func(ctx context.Context, args []string) error { return runBoards(ctx, app, args) }},
