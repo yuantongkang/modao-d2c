@@ -377,14 +377,18 @@ func addCoverage(coverage []float64, start, end, weight float64) {
 	if end <= start {
 		return
 	}
-	column := int(math.Floor(start))
-	for column < len(coverage) && float64(column) < end {
-		left := math.Max(start, float64(column))
-		right := math.Min(end, float64(column+1))
-		if right > left {
-			coverage[column] += (right - left) * weight
-		}
-		column++
+	// 只有首尾像素需要计算部分覆盖，中间整段共享同一权重。
+	first, last := int(start), int(end)
+	if first == last {
+		coverage[first] += (end - start) * weight
+		return
+	}
+	coverage[first] += (float64(first+1) - start) * weight
+	for i := first + 1; i < last; i++ {
+		coverage[i] += weight
+	}
+	if last < len(coverage) {
+		coverage[last] += (end - float64(last)) * weight
 	}
 }
 

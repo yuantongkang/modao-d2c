@@ -9,8 +9,78 @@ import (
 
 	tfont "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
+	"github.com/go-text/typesetting/font/opentype/tables"
 	"github.com/go-text/typesetting/shaping"
+	"golang.org/x/image/math/fixed"
 )
+
+// 有些字体把相邻字对（如空格与标点的两种顺序）分在多个类表中。
+// 仅补齐仍为原始字宽的简单水平字对，在换行和额外字距计算前应用一次。
+func restorePairKerning(run *shaping.Output, text []rune) {
+	if run.Face == nil || run.Face.Upem() == 0 || len(run.Glyphs) < 2 {
+		return
+	}
+	var indices []uint16
+	for _, feature := range run.Face.GPOS.Features {
+		if feature.Tag != ot.MustNewTag("kern") {
+			continue
+		}
+		// 多套语言特有的字距规则由塑形器选择。
+		if indices != nil && !slices.Equal(indices, feature.LookupListIndices) {
+			return
+		}
+		indices = feature.LookupListIndices
+	}
+	if len(indices) == 0 {
+		return
+	}
+	scale := float64(run.Size) / float64(run.Face.Upem())
+	for i := 0; i+1 < len(run.Glyphs); i++ {
+		first, second := &run.Glyphs[i], &run.Glyphs[i+1]
+		a, b := first.ClusterIndex, second.ClusterIndex
+		if a < 0 || b != a+1 || b >= len(text) || text[a] > 127 || text[b] > 127 || first.GlyphID == 0 || second.GlyphID == 0 {
+			continue
+		}
+		nominal := fixed.Int26_6(math.Round(float64(run.Face.HorizontalAdvance(first.GlyphID)) * scale))
+		if first.Advance != nominal || nominal <= 0 || first.XOffset != 0 || second.XOffset != 0 {
+			continue
+		}
+		units := classPairAdjustment(run.Face, indices, tables.GlyphID(first.GlyphID), tables.GlyphID(second.GlyphID))
+		delta := fixed.Int26_6(math.Round(float64(units) * scale))
+		first.Advance += delta
+		first.XAdvance += delta
+		run.Advance += delta
+	}
+}
+
+func classPairAdjustment(face *tfont.Face, indices []uint16, first, second tables.GlyphID) int16 {
+	for _, index := range indices {
+		if int(index) >= len(face.GPOS.Lookups) {
+			continue
+		}
+		for _, sub := range face.GPOS.Lookups[index].Subtables {
+			pair, ok := sub.(tables.PairPos)
+			if !ok {
+				continue
+			}
+			p, ok := pair.Data.(tables.PairPosData2)
+			if !ok || p.ValueFormat1 != tables.XAdvance || p.ValueFormat2 != 0 || p.ClassDef1 == nil || p.ClassDef2 == nil || p.Cov() == nil {
+				continue
+			}
+			if _, covered := p.Cov().Index(first); !covered {
+				continue
+			}
+			left, _ := p.ClassDef1.Class(first)
+			right, found := p.ClassDef2.Class(second)
+			if found {
+				if adjust := p.Record(left, right).ValueRecord1.XAdvance; adjust != 0 {
+					return adjust
+				}
+			}
+		}
+	}
+	return 0
+}
 
 // 保留塑形器的字距和定位调整，恢复字宽舍入到 1/64 像素时丢失的小数。
 func glyphAdvance(run shaping.Output, glyph shaping.Glyph) float64 {
@@ -75,28 +145,35 @@ func glyphEdges(outline tfont.GlyphOutline, origin pathPoint, scale float64, sam
 }
 
 type glyphSampling struct {
-	grid   int
-	levels int // 独立分块切图用 8 位定点，画板内用归一化的 8 位通道。
+	quantizePaint bool
+	grid          int
+	levels        int // 独立分块切图用 8 位定点，画板内用归一化的 8 位通道。
+	regular       bool
 }
 
 // 每组四个旋转采样点。逐边只访问其覆盖的采样行，非零环绕填充保留字腔。
 func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) error {
-	samples := sampling.grid
-	rows := make([][]crossing, mask.Rect.Dy()*4*samples)
+	xSamples, ySamples := sampling.grid, 4*sampling.grid
+	grid := float64(256 * sampling.grid)
+	// 独立大字形的 16 个采样点均匀排列，保留顶点的小数精度。
+	if sampling.regular {
+		xSamples, ySamples = 4, 4
+		grid = 65536 * 4
+	}
+	rows := make([][]crossing, mask.Rect.Dy()*ySamples)
 	budget := 4 << 20
 	for _, e := range edges {
-		// 在设备坐标中按八位定点对齐顶点，再与采样行求交。
-		grid := float64(256 * samples)
+		// 在设备坐标中对齐顶点，再与采样行求交。
 		e.x0, e.y0 = math.Round(e.x0*grid)/grid, math.Round(e.y0*grid)/grid
 		e.x1, e.y1 = math.Round(e.x1*grid)/grid, math.Round(e.y1*grid)/grid
-		lo := max(0, int(math.Ceil(min(e.y0, e.y1)*float64(4*samples)-0.5)))
-		hi := min(len(rows), int(math.Ceil(max(e.y0, e.y1)*float64(4*samples)-0.5)))
+		lo := max(0, int(math.Ceil(min(e.y0, e.y1)*float64(ySamples)-0.5)))
+		hi := min(len(rows), int(math.Ceil(max(e.y0, e.y1)*float64(ySamples)-0.5)))
 		budget -= max(0, hi-lo)
 		if budget < 0 {
 			return fmt.Errorf("%w：字形交点过多", ErrGoRenderUnsupported)
 		}
 		for i := lo; i < hi; i++ {
-			y := (float64(i) + 0.5) / float64(4*samples)
+			y := (float64(i) + 0.5) / float64(ySamples)
 			x := e.x0 + (y-e.y0)*(e.x1-e.x0)/(e.y1-e.y0)
 			rows[i] = append(rows[i], crossing{x, cmp.Compare(e.y1, e.y0)})
 		}
@@ -104,21 +181,24 @@ func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) er
 	for row, xs := range rows {
 		slices.SortFunc(xs, func(a, b crossing) int { return cmp.Compare(a.x, b.x) })
 		offset := [...]float64{0.375, 0.875, 0.125, 0.625}[row%4]
+		if sampling.regular {
+			offset = .5
+		}
 		wind := 0
-		base := row / (4 * samples) * mask.Stride
+		base := row / ySamples * mask.Stride
 		for i := 0; i+1 < len(xs); i++ {
 			wind += xs[i].delta
 			if wind == 0 {
 				continue
 			}
-			lo := max(0, int(math.Ceil(xs[i].x*float64(samples)-offset)))
-			hi := min(mask.Rect.Dx()*samples, int(math.Ceil(xs[i+1].x*float64(samples)-offset)))
+			lo := max(0, int(math.Ceil(xs[i].x*float64(xSamples)-offset)))
+			hi := min(mask.Rect.Dx()*xSamples, int(math.Ceil(xs[i+1].x*float64(xSamples)-offset)))
 			for j := lo; j < hi; j++ {
-				mask.Pix[base+j/samples]++
+				mask.Pix[base+j/xSamples]++
 			}
 		}
 	}
-	count := 4 * samples * samples
+	count := xSamples * ySamples
 	for i, v := range mask.Pix {
 		mask.Pix[i] = byte(min(255, (int(v)*sampling.levels+count/2)/count))
 	}

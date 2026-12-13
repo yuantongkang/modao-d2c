@@ -1,6 +1,7 @@
 package modao
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -158,9 +159,12 @@ func layerMask(part *image.NRGBA, kind string) *image.Alpha {
 
 // 在当前图层的像素坐标系中记录导出画布和最近的裁剪画框。
 type renderWindow struct {
-	canvas, clip image.Rectangle
-	offset       pathPoint
-	textInk      bool
+	canvas, clip   image.Rectangle
+	offset         pathPoint
+	textInk        bool
+	supersampled   bool
+	backdrop       *image.NRGBA
+	backdropOrigin image.Point
 }
 
 func (w renderWindow) child(m KiwiMatrix, sx, sy, scale float64) renderWindow {
@@ -171,7 +175,7 @@ func (w renderWindow) child(m KiwiMatrix, sx, sy, scale float64) renderWindow {
 	}
 	// 即使子层位于半像素位置，也必须在卷积前裁掉画框外的源像素。
 	origin := image.Pt(int(math.Round(tx)), int(math.Round(ty)))
-	return renderWindow{canvas: w.canvas.Sub(origin), clip: w.clip.Sub(origin)}
+	return renderWindow{canvas: w.canvas.Sub(origin), clip: w.clip.Sub(origin), supersampled: w.supersampled}
 }
 
 func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent *KiwiNode, children []*KiwiNode, depth int, overrides []*KiwiNode, sx, sy float64, window renderWindow) error {
@@ -202,14 +206,39 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 		matrix.M02 += window.offset.x / scene.scale
 		matrix.M12 += window.offset.y / scene.scale
 		var offset pathPoint
-		if sx == 1 && sy == 1 && matrix.M00 == 1 && matrix.M11 == 1 && matrix.M01 == 0 && matrix.M10 == 0 && !child.Mask && (child.Type == "TEXT" || child.Type == "FRAME" || child.Type == "GROUP") {
+		if sx == 1 && sy == 1 && matrix.M00 == 1 && matrix.M11 == 1 && matrix.M01 == 0 && matrix.M10 == 0 && !child.Mask {
 			tx, ty := matrix.M02*scene.scale, matrix.M12*scene.scale
-			offset = pathPoint{tx - math.Round(tx), ty - math.Round(ty)}
-			matrix.M02 = math.Round(tx) / scene.scale
-			matrix.M12 = math.Round(ty) / scene.scale
+			switch child.Type {
+			case "TEXT", "FRAME", "GROUP":
+				offset = pathPoint{tx - math.Round(tx), ty - math.Round(ty)}
+			case "RECTANGLE":
+				if largeForegroundBlur(child.Effects, scene.scale) && !hasVisibleStroke(child) && len(child.FillGeometry) == 0 && len(scene.doc.Children[child.ID()]) == 0 {
+					offset = pathPoint{tx - math.Floor(tx), ty - math.Floor(ty)}
+				}
+			}
+			if offset != (pathPoint{}) {
+				matrix.M02 = (tx - offset.x) / scene.scale
+				matrix.M12 = (ty - offset.y) / scene.scale
+			}
 		}
 		childWindow := window.child(matrix, sx, sy, scene.scale)
 		childWindow.offset = offset
+		// 矩阵已对齐整数落点，分数偏移由子层在栅格化时消化。
+		textBackdrop := child.Type == "TEXT" && len(child.Effects) == 0
+		gradientBackdrop := child.Type == "FRAME" && child.FrameMaskDisabled && len(child.FillPaints) == 1 && child.FillPaints[0].Type == "GRADIENT_LINEAR" && !hasForegroundEffect(child.Effects)
+		if (child.Type == "GROUP" || textBackdrop || gradientBackdrop) && active == nil && !child.Mask && child.EffectiveOpacity() == 1 && !childWindow.canvas.Empty() {
+			childWindow.backdrop = dst
+			childWindow.backdropOrigin = window.canvas.Min.Sub(childWindow.canvas.Min)
+		}
+		// 透明渐变直接混合底色时，先准备背景滤镜的输出。
+		blurBeforePaint := gradientBackdrop && childWindow.backdrop != nil
+		if blurBeforePaint {
+			pos := childWindow.backdropOrigin
+			placement := f64.Aff3{1, 0, float64(pos.X), 0, 1, float64(pos.Y)}
+			if err := scene.applyBackdrop(ctx, dst, child, placement, nil, 0, 0, window.canvas); err != nil {
+				return err
+			}
+		}
 		part, x, y, err := scene.renderClipped(ctx, child, depth+1, nested, childWindow)
 		if err != nil {
 			return err
@@ -254,19 +283,8 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 				continue
 			}
 		}
-		for _, effect := range child.Effects {
-			if effect.Type != "BACKGROUND_BLUR" || effect.HasVisible && !effect.Visible {
-				continue
-			}
-			shape, left, top, err := scene.mask(ctx, child)
-			if err != nil {
-				return err
-			}
-			// 阴影可能改变位图原点，背景模糊依然以原始轮廓为准。
-			placement := transform
-			placement[2] += (placement[0]*(left-x) + placement[1]*(top-y)) * scene.scale
-			placement[5] += (placement[3]*(left-x) + placement[4]*(top-y)) * scene.scale
-			if err := blurLayerBackdrop(ctx, dst, shape, placement, active, effect, scene.scale); err != nil {
+		if !blurBeforePaint {
+			if err := scene.applyBackdrop(ctx, dst, child, transform, active, x, y, window.canvas); err != nil {
 				return err
 			}
 		}
@@ -275,8 +293,39 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 	return nil
 }
 
+func (scene *kiwiScene) applyBackdrop(ctx context.Context, dst *image.NRGBA, child *KiwiNode, transform f64.Aff3, active *image.Alpha, x, y float64, canvas image.Rectangle) error {
+	for _, effect := range child.Effects {
+		if effect.Type != "BACKGROUND_BLUR" || effect.HasVisible && !effect.Visible {
+			continue
+		}
+		shape, left, top, err := scene.mask(ctx, child)
+		if err != nil {
+			return err
+		}
+		// 阴影可能改变位图原点，背景模糊依然以原始轮廓为准。
+		placement := transform
+		placement[2] += (placement[0]*(left-x) + placement[1]*(top-y)) * scene.scale
+		placement[5] += (placement[3]*(left-x) + placement[4]*(top-y)) * scene.scale
+		if err := blurLayerBackdrop(ctx, dst, shape, placement, active, effect, scene.scale, canvas); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 只有完全不透明的底板可以在图层内提前合成，否则会在回写时叠加两次透明度。
+func (w renderWindow) copyOpaqueBackdrop(dst *image.NRGBA) {
+	if w.backdrop == nil || dst.Rect.Empty() {
+		return
+	}
+	area := dst.Rect.Add(w.backdropOrigin)
+	if area.In(w.backdrop.Rect) && w.backdrop.SubImage(area).(*image.NRGBA).Opaque() {
+		draw.Draw(dst, dst.Rect, w.backdrop, area.Min, draw.Src)
+	}
+}
+
 // 只为蒙版及其卷积所需的邻域分配临时画布，避免每张卡片都模糊整张画板。
-func blurLayerBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha, m f64.Aff3, active *image.Alpha, effect KiwiEffect, scale float64) error {
+func blurLayerBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha, m f64.Aff3, active *image.Alpha, effect KiwiEffect, scale float64, canvas image.Rectangle) error {
 	if err := validateEffectRadius(effect.Radius, scale); err != nil {
 		return err
 	}
@@ -289,11 +338,29 @@ func blurLayerBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha
 	if visible.Empty() {
 		return nil
 	}
+	if effect.Radius*scale*gaussianSigmaFactor > gaussianMaxSigma && effect.Saturation == 0 && visible.In(canvas) && m[0] == 1 && m[4] == 1 && m[1] == 0 && m[3] == 0 {
+		if err := validateEffectBlurOp(effect.BlurOpType); err != nil {
+			return err
+		}
+		region := visible.Inset(-int(math.Ceil(scale))).Intersect(dst.Rect)
+		if int64(region.Dx())*int64(region.Dy()) > effectMaxPixels {
+			return fmt.Errorf("%w：背景模糊范围过大", ErrGoRenderUnsupported)
+		}
+		if uniformBackdrop(dst, region) {
+			return ctx.Err()
+		}
+		area := image.NewAlpha(region)
+		drawLayer(area, shape, m, active)
+		return gaussianBackdrop(ctx, dst, area, canvas, effect.Radius*scale*gaussianSigmaFactor)
+	}
 	sigma := effectRadiusSigma(effect.Radius, scale)
 	padding := effectBlurPasses * effectBoxRadius(sigma/math.Sqrt(effectBlurPasses))
 	region := visible.Inset(-padding).Intersect(dst.Rect)
 	if int64(region.Dx())*int64(region.Dy()) > effectMaxPixels {
 		return fmt.Errorf("%w：背景模糊范围过大", ErrGoRenderUnsupported)
+	}
+	if effect.Saturation == 0 && validateEffectBlurOp(effect.BlurOpType) == nil && uniformBackdrop(dst, region) {
+		return ctx.Err()
 	}
 	area := image.NewAlpha(region)
 	drawLayer(area, shape, m, active)
@@ -305,4 +372,23 @@ func blurLayerBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha
 	}
 	draw.Draw(dst, visible, local, visible.Min.Sub(region.Min), draw.Src)
 	return nil
+}
+
+// 核权重归一化时，常量背景经过缩放和卷积仍相同。半透明底色需保留预乘量化。
+func uniformBackdrop(dst *image.NRGBA, region image.Rectangle) bool {
+	first := dst.PixOffset(region.Min.X, region.Min.Y)
+	row := dst.Pix[first : first+region.Dx()*4]
+	if row[3] != 255 && (row[3] != 0 || row[0]|row[1]|row[2] != 0) {
+		return false
+	}
+	if !bytes.Equal(row[4:], row[:len(row)-4]) {
+		return false
+	}
+	for y := region.Min.Y + 1; y < region.Max.Y; y++ {
+		start := dst.PixOffset(region.Min.X, y)
+		if !bytes.Equal(row, dst.Pix[start:start+len(row)]) {
+			return false
+		}
+	}
+	return true
 }

@@ -161,6 +161,38 @@ func TestGoImageFillScalingModes(t *testing.T) {
 	})
 }
 
+func TestImageMinificationUsesCachedPremultipliedLevels(t *testing.T) {
+	source := solidGoImage(8, 8, color.NRGBA{R: 255})
+	for y := range 8 {
+		for x := range 8 {
+			if (x+y)%2 == 0 {
+				source.SetNRGBA(x, y, color.NRGBA{B: 255, A: 255})
+			}
+		}
+	}
+	scene := kiwiScene{scale: 1}
+	scene.images.put("checker", source)
+	got, err := scene.rasterizeImage(t.Context(), source, 2, 2, 0, 0, KiwiPaint{ImageScaleMode: "FILL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := got.NRGBAAt(0, 0); p != (color.NRGBA{B: 255, A: 128}) {
+		t.Fatalf("透明像素污染缩图颜色 %v", p)
+	}
+	if scene.images.area != 64+16+4 {
+		t.Fatalf("缩图预算计数错误 %d", scene.images.area)
+	}
+	level, err := scene.images.mipmap(t.Context(), source, 2)
+	if err != nil || level != scene.images.mips[source][0] || scene.images.area != 84 {
+		t.Fatalf("重复取图未复用缩小层 %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := scene.images.mipmap(ctx, source, 8); !errors.Is(err, context.Canceled) || scene.images.area != 84 {
+		t.Fatalf("取消后的缓存异常 %v", err)
+	}
+}
+
 func TestGoImageFillNormalizedTransform(t *testing.T) {
 	t.Run("stretch", func(t *testing.T) {
 		stripe := image.NewNRGBA(image.Rect(0, 0, 2, 1))

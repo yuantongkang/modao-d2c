@@ -29,7 +29,8 @@ func gradientCoordinate(pos, extent int) int {
 	return pos - min(last, pos/filterTileSize*filterTileSize) + filterTilePadding
 }
 
-func paintLinearGradient(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64, canvas image.Rectangle) (*image.NRGBA, error) {
+func paintLinearGradient(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64, window renderWindow) (*image.NRGBA, error) {
+	canvas := window.canvas
 	paint := node.FillPaints[0]
 	result := image.NewNRGBA(mask.Rect)
 	if paint.HasVisible && !paint.Visible {
@@ -39,25 +40,49 @@ func paintLinearGradient(ctx context.Context, node *KiwiNode, mask *image.Alpha,
 	if err != nil {
 		return nil, err
 	}
+	if node.Type == "FRAME" && left == 0 && top == 0 {
+		window.copyOpaqueBackdrop(result)
+	}
 	origin := image.Pt(int(math.Round(left*scale)), int(math.Round(top*scale))).Sub(canvas.Min)
+	// 轴向渐变在整行或整列上共享色标插值和感知权重，抖动仍以每个像素的局部坐标计算。
+	var columns []gradientColor
+	if source.ramp.matrix.M01 == 0 {
+		columns = make([]gradientColor, mask.Rect.Dx())
+		for x := range columns {
+			columns[x] = source.gradientAt(left+(float64(x)+.5)/scale, 0)
+		}
+	}
 	for y := range mask.Rect.Dy() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		v := gradientCoordinate(origin.Y+y, canvas.Dy())
+		py := top + (float64(y)+0.5)/scale
+		var shade gradientColor
+		if source.ramp.matrix.M00 == 0 {
+			shade = source.gradientAt(0, py)
+		}
 		for x := range mask.Rect.Dx() {
 			coverage := mask.AlphaAt(x, y).A
 			if coverage == 0 {
 				continue
 			}
 			u := gradientCoordinate(origin.X+x, canvas.Dx())
-			px := left + (float64(x)+0.5)/scale
-			py := top + (float64(y)+0.5)/scale
-			p := source.gradientPixel(px, py, gradientNoise(u, v), float64(coverage)/255)
+			if columns != nil {
+				shade = columns[x]
+			} else if source.ramp.matrix.M00 != 0 {
+				shade = source.gradientAt(left+(float64(x)+.5)/scale, py)
+			}
+			i := result.PixOffset(x, y)
+			noise := gradientNoise(u, v)
+			if result.Pix[i+3] == 255 {
+				shade.blendOpaque(result.Pix[i:i+4], noise, float64(coverage)/255)
+				continue
+			}
+			p := shade.pixel(noise, float64(coverage)/255)
 			if p[3] == 0 {
 				continue
 			}
-			i := result.PixOffset(x, y)
 			for c := range 3 {
 				result.Pix[i+c] = byte(min(255, (int(p[c])*255+int(p[3])/2)/int(p[3])))
 			}
@@ -117,6 +142,20 @@ func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left,
 	if len(paints) == 1 && paints[0].kind == "SOLID" {
 		fill := paints[0].color
 		opacity := layerOpacity * paints[0].alpha
+		if mask.Opaque() {
+			fill.A = paintClampByte(255 * opacity)
+			if fill.A > 0 {
+				// 先写一行原始通道值，再复制其余行，保留非预乘颜色。
+				row := result.Pix[:result.Stride]
+				for x := 0; x < len(row); x += 4 {
+					row[x], row[x+1], row[x+2], row[x+3] = fill.R, fill.G, fill.B, fill.A
+				}
+				for y := 1; y < bounds.Dy(); y++ {
+					copy(result.Pix[y*result.Stride:], row)
+				}
+			}
+			return result, ctx.Err()
+		}
 		for row := 0; row < bounds.Dy(); row++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err

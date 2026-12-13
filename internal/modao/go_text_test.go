@@ -3,6 +3,7 @@ package modao
 import (
 	"context"
 	"image"
+	"image/color"
 	"os"
 	"path/filepath"
 	"testing"
@@ -22,6 +23,49 @@ func TestTextCoverageBeforePaintOpacity(t *testing.T) {
 	}
 }
 
+func TestTextAtlasUsesRoundedInkBounds(t *testing.T) {
+	var ink pathBounds
+	ink.add(pathPoint{0, 0})
+	ink.add(pathPoint{255, 257})
+	if ink.exceedsTextAtlas() {
+		t.Fatal("面积恰好为 65535 应留在图集内")
+	}
+	ink.add(pathPoint{255.001, 257})
+	if !ink.exceedsTextAtlas() {
+		t.Fatal("右边界不足一像素的部分也要纳入图集面积")
+	}
+	color := KiwiColor{A: 178.5}
+	paints := []KiwiPaint{{Type: "SOLID", Color: &color, HasOpacity: true, Opacity: .7}}
+	quantized := quantizedTextPaints(paints)
+	if quantized[0].Opacity != 179.0/255 || paints[0].Opacity != .7 || color.A != 178.5 {
+		t.Fatalf("大字形透明度量化或原样式错误 %v %v", quantized, paints)
+	}
+}
+
+func TestTextBackdropBlendsOnce(t *testing.T) {
+	base := image.NewNRGBA(image.Rect(10, 20, 14, 24))
+	for i := 0; i < len(base.Pix); i += 4 {
+		copy(base.Pix[i:], []byte{253, 249, 255, 255})
+	}
+	w := renderWindow{backdrop: base, backdropOrigin: image.Pt(11, 21)}
+	result := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	w.copyOpaqueBackdrop(result)
+	drawMaskColor(result, testMask(2, 1, 255), image.Point{}, KiwiColor{A: 127.5}, 1)
+	if c := result.NRGBAAt(0, 0); c != (color.NRGBA{R: 126, G: 124, B: 128, A: 255}) {
+		t.Fatalf("半透明文字混色错误 %v", c)
+	}
+	base.SetNRGBA(12, 21, color.NRGBA{A: 128})
+	result = image.NewNRGBA(result.Rect)
+	w.copyOpaqueBackdrop(result)
+	if result.NRGBAAt(0, 0).A != 0 {
+		t.Fatal("半透明背景不能提前拷贝")
+	}
+	drawMaskColor(result, testMask(2, 1, 255), image.Point{}, KiwiColor{A: 127.5}, 1)
+	if result.NRGBAAt(0, 0).A != 127 {
+		t.Fatal("透明中间层的实心字形透射率错误")
+	}
+}
+
 func TestGlyphSamplingKeepsCountersAndPartialEdges(t *testing.T) {
 	edges := []pathEdge{{0.125, 0, 0.125, 3}, {3, 3, 3, 0}, {1, 2, 1, 1}, {2, 1, 2, 2}}
 	for _, tc := range []struct {
@@ -35,6 +79,17 @@ func TestGlyphSamplingKeepsCountersAndPartialEdges(t *testing.T) {
 		if mask.AlphaAt(0, 1).A != tc.edge || mask.AlphaAt(1, 1).A != 0 || mask.AlphaAt(2, 1).A != 255 {
 			t.Fatalf("采样倍率 %d 的字腔或边缘覆盖异常 %v", tc.grid, mask.Pix)
 		}
+	}
+}
+
+func TestDownsampleText2MatchesNativeHalfCoverageRule(t *testing.T) {
+	source := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	for i, alpha := range []uint8{48, 64, 191, 255} {
+		source.SetNRGBA(i%2, i/2, color.NRGBA{R: 255, G: 255, B: 255, A: alpha})
+	}
+	got := downsampleText2(source).NRGBAAt(0, 0)
+	if got.A != 139 || got.R != 255 || got.G != 255 || got.B != 255 {
+		t.Fatalf("2x 文字覆盖缩小为 %#v，预期半格高值向下并保持白色", got)
 	}
 }
 
