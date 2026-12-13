@@ -193,7 +193,7 @@ func TestRenderTextShapesMixedCJKAndLatinIgnoringNodeOpacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := splitTextStyleRuns(styles)
-	maps, err := scene.textFontMaps(context.Background(), node, runs)
+	maps, err := scene.textFontMaps(context.Background(), node, runs, runes)
 	if err != nil {
 		t.Fatal(err)
 	}

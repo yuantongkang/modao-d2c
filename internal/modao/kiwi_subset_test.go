@@ -91,6 +91,19 @@ func TestScopedDecodeIntegrityAndBypass(t *testing.T) {
 	check("新稿", 2)
 	opts.NoCache, opts.Transient = false, false
 	check("新稿", 2)
+	index := new(sliceDecodeIndex)
+	scope := &KiwiScope{Roots: []string{"1:1"}}
+	for _, name := range []string{"原稿", "新稿"} {
+		raw := message(name)
+		digest := SHA256Bytes(raw)
+		for _, size := range []int{2, 1, 1} {
+			doc, err := index.decode(schema, raw, digest, scope)
+			if err != nil || len(doc.Nodes) != size || doc.ByID["1:1"].Name != name {
+				t.Fatalf("索引解码错误：%s，预期 %d 个节点，错误 %v", name, size, err)
+			}
+			doc.ByID["1:1"].Name = "脏数据"
+		}
+	}
 }
 
 func TestSaveSVGRepairsSameLengthChanges(t *testing.T) {

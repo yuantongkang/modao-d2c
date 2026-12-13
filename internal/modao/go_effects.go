@@ -549,7 +549,7 @@ func blurPremultiplied(ctx context.Context, img *image.NRGBA, sigma float64) (*i
 		}
 		current, next = next, current
 	}
-	result := image.NewNRGBA(bounds)
+	result := &image.NRGBA{Pix: current, Stride: width * 4, Rect: bounds}
 	for row := 0; row < height; row++ {
 		if row&31 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -558,9 +558,12 @@ func blurPremultiplied(ctx context.Context, img *image.NRGBA, sigma float64) (*i
 		}
 		for column := 0; column < width; column++ {
 			source := (row*width + column) * 4
-			target := result.PixOffset(bounds.Min.X+column, bounds.Min.Y+row)
 			alpha := int(current[source+3])
+			if alpha == 255 {
+				continue
+			}
 			if alpha == 0 {
+				clear(current[source : source+4])
 				continue
 			}
 			for channel := 0; channel < 3; channel++ {
@@ -568,71 +571,48 @@ func blurPremultiplied(ctx context.Context, img *image.NRGBA, sigma float64) (*i
 				if value > 255 {
 					value = 255
 				}
-				result.Pix[target+channel] = uint8(value)
+				current[source+channel] = uint8(value)
 			}
-			result.Pix[target+3] = uint8(alpha)
 		}
 	}
 	return result, nil
 }
 
 func effectBlurPacked(ctx context.Context, source, destination []uint8, width, height, radius int, horizontal bool) error {
-	span := radius*2 + 1
-	if horizontal {
-		for row := 0; row < height; row++ {
-			if row&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
+	lines, length, lineStep, step := height, width, 4*width, 4
+	if !horizontal {
+		lines, length, lineStep, step = width, height, 4, 4*width
+	}
+	span := uint32(radius*2 + 1)
+	blur := func(start, end int) error {
+		for line := start; line < end; line++ {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			base := row * width
+			base := line * lineStep
 			var sums [4]uint32
 			for index := -radius; index <= radius; index++ {
-				pixel := (base + effectClampInt(index, width)) * 4
-				for channel := 0; channel < 4; channel++ {
+				pixel := base + effectClampInt(index, length)*step
+				for channel := range sums {
 					sums[channel] += uint32(source[pixel+channel])
 				}
 			}
-			for column := 0; column < width; column++ {
-				target := (base + column) * 4
-				for channel := 0; channel < 4; channel++ {
-					destination[target+channel] = uint8((sums[channel] + uint32(span/2)) / uint32(span))
-				}
-				out := (base + effectClampInt(column-radius, width)) * 4
-				in := (base + effectClampInt(column+radius+1, width)) * 4
-				for channel := 0; channel < 4; channel++ {
-					sums[channel] = sums[channel] - uint32(source[out+channel]) + uint32(source[in+channel])
+			for pos := range length {
+				target := base + pos*step
+				out := base + effectClampInt(pos-radius, length)*step
+				in := base + effectClampInt(pos+radius+1, length)*step
+				for channel, sum := range sums {
+					destination[target+channel] = uint8((sum + span/2) / span)
+					sums[channel] = sum - uint32(source[out+channel]) + uint32(source[in+channel])
 				}
 			}
 		}
 		return nil
 	}
-	for column := 0; column < width; column++ {
-		if column&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		var sums [4]uint32
-		for index := -radius; index <= radius; index++ {
-			pixel := (effectClampInt(index, height)*width + column) * 4
-			for channel := 0; channel < 4; channel++ {
-				sums[channel] += uint32(source[pixel+channel])
-			}
-		}
-		for row := 0; row < height; row++ {
-			target := (row*width + column) * 4
-			for channel := 0; channel < 4; channel++ {
-				destination[target+channel] = uint8((sums[channel] + uint32(span/2)) / uint32(span))
-			}
-			out := (effectClampInt(row-radius, height)*width + column) * 4
-			in := (effectClampInt(row+radius+1, height)*width + column) * 4
-			for channel := 0; channel < 4; channel++ {
-				sums[channel] = sums[channel] - uint32(source[out+channel]) + uint32(source[in+channel])
-			}
-		}
+	if width*height < 64<<10 {
+		return blur(0, lines)
 	}
-	return nil
+	return parallelRanges(lines, blur)
 }
 
 func effectBlurPlane(ctx context.Context, source []float64, width, height int, sigma float64, horizontal bool) ([]float64, error) {
@@ -772,6 +752,10 @@ func compositeBackdrop(ctx context.Context, dst, blurred *image.NRGBA, mask *ima
 			offset := dst.PixOffset(column, row)
 			destinationAlpha := float64(dst.Pix[offset+3]) / 255
 			sourceOffset := blurred.PixOffset(column, row)
+			if coverage == 1 && blurred.Pix[sourceOffset+3] != 0 {
+				copy(dst.Pix[offset:offset+4], blurred.Pix[sourceOffset:sourceOffset+4])
+				continue
+			}
 			sourceAlpha := float64(blurred.Pix[sourceOffset+3]) / 255
 			finalAlpha := destinationAlpha*(1-coverage) + sourceAlpha*coverage
 			if finalAlpha <= 0 {

@@ -36,6 +36,7 @@ type ZeroBrowserDocResult struct {
 }
 
 type ZeroBrowserDocOptions struct {
+	index         *sliceDecodeIndex
 	Scope         *KiwiScope
 	NoCache       bool
 	Offline       bool

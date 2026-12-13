@@ -215,16 +215,26 @@ func filterTiles(canvas, bounds image.Rectangle) iter.Seq[image.Rectangle] {
 func gaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, canvas image.Rectangle, sigma float64) error {
 	region := mask.Rect
 	blurred := image.NewNRGBA(region)
+	var tiles []image.Rectangle
 	for tile := range filterTiles(canvas, region) {
-		if err := ctx.Err(); err != nil {
-			return err
+		tiles = append(tiles, tile)
+	}
+	err := parallelRanges(len(tiles), func(start, end int) error {
+		for _, tile := range tiles[start:end] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			bounds := tile.Inset(-filterTilePadding).Intersect(region)
+			input := image.NewRGBA(bounds.Sub(bounds.Min))
+			draw.Draw(input, input.Rect, dst, bounds.Min, draw.Src)
+			if err := gaussianOutput(ctx, input, blurred, bounds, tile.Intersect(region), sigma, gaussianBackground); err != nil {
+				return err
+			}
 		}
-		bounds := tile.Inset(-filterTilePadding).Intersect(region)
-		input := image.NewRGBA(bounds.Sub(bounds.Min))
-		draw.Draw(input, input.Rect, dst, bounds.Min, draw.Src)
-		if err := gaussianOutput(ctx, input, blurred, bounds, tile.Intersect(region), sigma, gaussianBackground); err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	local := *dst.SubImage(region).(*image.NRGBA)
 	local.Rect = region.Sub(region.Min)
@@ -316,6 +326,10 @@ func gaussianOutput(ctx context.Context, input *image.RGBA, result *image.NRGBA,
 func storePremultiplied(result *image.NRGBA, x, y int, pixel [4]byte) {
 	alpha := int(pixel[3])
 	i := result.PixOffset(x, y)
+	if alpha == 255 {
+		copy(result.Pix[i:i+4], pixel[:])
+		return
+	}
 	if alpha == 0 {
 		clear(result.Pix[i : i+4])
 		return

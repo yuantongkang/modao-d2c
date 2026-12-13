@@ -3,6 +3,7 @@ package modao
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -14,6 +15,12 @@ import (
 
 func multiplyAlpha(img *image.NRGBA, mask *image.Alpha, opacity float64) {
 	for y := 0; y < img.Rect.Dy(); y++ {
+		if opacity == 1 && mask != nil && mask.Rect.Min == (image.Point{}) && img.Rect.Dx() == mask.Rect.Dx() && y < mask.Rect.Dy() {
+			row := mask.Pix[y*mask.Stride:][:mask.Rect.Dx()]
+			if len(row) > 0 && row[0] == 255 && bytes.Equal(row[1:], row[:len(row)-1]) {
+				continue
+			}
+		}
 		for x := 0; x < img.Rect.Dx(); x++ {
 			index := y*img.Stride + 4*x + 3
 			alpha := float64(img.Pix[index]) * opacity
@@ -113,9 +120,29 @@ func drawLayer(dst draw.Image, src image.Image, matrix f64.Aff3, mask *image.Alp
 // 无缩放的图层直接合成。每层按八位预乘颜色舍入，避免浅色背景累积截断误差。
 func compositePixels(dst, src *image.NRGBA, rect image.Rectangle) {
 	area := rect.Intersect(dst.Rect)
+	if area.Dx()*area.Dy() >= 256<<10 {
+		_ = parallelRanges(area.Dy(), func(start, end int) error {
+			rows := area
+			rows.Min.Y, rows.Max.Y = area.Min.Y+start, area.Min.Y+end
+			compositeRows(dst, src, rect, rows)
+			return nil
+		})
+		return
+	}
+	compositeRows(dst, src, rect, area)
+}
+
+func compositeRows(dst, src *image.NRGBA, rect, area image.Rectangle) {
 	for y := area.Min.Y; y < area.Max.Y; y++ {
 		si := src.PixOffset(src.Rect.Min.X+area.Min.X-rect.Min.X, src.Rect.Min.Y+y-rect.Min.Y)
 		di := dst.PixOffset(area.Min.X, y)
+		if area.Dx() >= 64 {
+			row := src.Pix[si : si+4*area.Dx()]
+			if opaqueRow(row) {
+				copy(dst.Pix[di:], row)
+				continue
+			}
+		}
 		for x := area.Min.X; x < area.Max.X; x++ {
 			s, d := src.Pix[si:si+4], dst.Pix[di:di+4]
 			si += 4
@@ -142,6 +169,23 @@ func compositePixels(dst, src *image.NRGBA, rect image.Rectangle) {
 			d[3] = byte((alpha + 127) / 255)
 		}
 	}
+}
+
+func opaqueRow(row []byte) bool {
+	const alpha = 0xff000000ff000000
+	for len(row) >= 16 {
+		pairs := binary.LittleEndian.Uint64(row) & binary.LittleEndian.Uint64(row[8:])
+		if pairs&alpha != alpha {
+			return false
+		}
+		row = row[16:]
+	}
+	for offset := 3; offset < len(row); offset += 4 {
+		if row[offset] != 255 {
+			return false
+		}
+	}
+	return true
 }
 
 func layerMask(part *image.NRGBA, kind string) *image.Alpha {

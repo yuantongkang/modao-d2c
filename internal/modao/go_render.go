@@ -53,15 +53,16 @@ func canExportVector(doc *KiwiDoc, id string, depth int) bool {
 var ErrGoRenderUnsupported = errors.New("纯 Go 渲染暂不支持此图层")
 
 type kiwiScene struct {
-	config    Config
-	auth      *session.Document
-	offline   bool
-	images    goImageCache
-	fonts     goFontCache
-	doc       *KiwiDoc
-	scale     float64
-	remaining int
-	nodes     int
+	config     Config
+	auth       *session.Document
+	offline    bool
+	images     goImageCache
+	imagePaths map[string]string
+	fonts      goFontCache
+	doc        *KiwiDoc
+	scale      float64
+	remaining  int
+	nodes      int
 }
 
 func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize string) error {
@@ -80,6 +81,9 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 		scene = &kiwiScene{doc: doc, config: scene.config, auth: scene.auth, offline: scene.offline, scale: 2 * scale}
 	}
 	scene.nodes, scene.remaining = 0, 8*maxRasterPixels
+	if scene.offline {
+		scene.imagePaths = EnsureCachedImages(ctx, scene.config, scene.auth, CollectSubtreeImageHashes(doc, id), true)
+	}
 	pixels, _, _, err := scene.renderClipped(ctx, root, 0, nil, window)
 	if err != nil {
 		return err
@@ -116,6 +120,9 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
+	}
+	if pixels.Rect.Dx()*pixels.Rect.Dy() >= 256<<10 {
+		return errors.Join(encodeScenePNG(ctx, file, pixels), file.Close(), ctx.Err())
 	}
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 	return errors.Join(encoder.Encode(file, pixels), file.Close(), ctx.Err())
@@ -496,8 +503,9 @@ func shapeMask(ctx context.Context, node *KiwiNode, scale float64) (*image.Alpha
 	flatEnd := int(math.Floor(height - max(radii[2], radii[3])))
 	if flatEnd > flatStart {
 		middle := mask.Pix[flatStart*mask.Stride : flatEnd*mask.Stride]
-		for i := range middle {
-			middle[i] = 255
+		middle[0] = 255
+		for filled := 1; filled < len(middle); filled *= 2 {
+			copy(middle[filled:], middle[:filled])
 		}
 		if fraction := width - math.Trunc(width); fraction > 0 {
 			alpha := paintClampByte(255 * fraction)
