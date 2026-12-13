@@ -92,6 +92,36 @@ func TestPaintKiwiMaskSourceOver(t *testing.T) {
 	}
 }
 
+func TestLinearGradientKeepsPerPixelDither(t *testing.T) {
+	mask := testMask(12, 8, 255)
+	canvas := image.Rect(-508, -510, 940, 942)
+	for _, matrix := range []KiwiMatrix{{M00: 1, M11: 1}, {M01: 1, M10: -1}, {M00: .5, M01: .5, M11: 1}} {
+		paint := KiwiPaint{Type: "GRADIENT_LINEAR", Transform: &matrix, Stops: []KiwiColorStop{
+			{Position: 0, Color: KiwiColor{R: 230, G: 201, B: 255, A: 255}},
+			{Position: 1, Color: KiwiColor{R: 255, G: 255, B: 255, A: 255}},
+		}}
+		node := &KiwiNode{Size: &KiwiVec2{X: 12, Y: 8}, FillPaints: []KiwiPaint{paint}}
+		got, err := paintLinearGradient(t.Context(), node, mask, 0, 0, 1, renderWindow{canvas: canvas})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, err := makeFillSource(paint, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for y := range 8 {
+			for x := range 12 {
+				noise := gradientNoise(gradientCoordinate(508+x, canvas.Dx()), gradientCoordinate(510+y, canvas.Dy()))
+				want := source.gradientAt(float64(x)+.5, float64(y)+.5).pixel(noise, 1)
+				i := got.PixOffset(x, y)
+				if [4]byte(got.Pix[i:i+4]) != want {
+					t.Fatalf("渐变位置 (%d,%d) 错误，矩阵 %v", x, y, matrix)
+				}
+			}
+		}
+	}
+}
+
 func TestPaintKiwiRadialGradient(t *testing.T) {
 	node := &KiwiNode{Size: &KiwiVec2{X: 5, Y: 3}, FillPaints: []KiwiPaint{{
 		Type: "GRADIENT_RADIAL", Stops: []KiwiColorStop{{Color: KiwiColor{R: 255, A: 255}}, {Position: 1, Color: KiwiColor{B: 255, A: 255}}},

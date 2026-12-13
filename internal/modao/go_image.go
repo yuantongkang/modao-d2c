@@ -32,6 +32,7 @@ type goDecodedImage struct {
 type goImageCache struct {
 	mu     sync.Mutex
 	images map[string]goDecodedImage
+	mips   map[*image.NRGBA][]*image.RGBA
 	area   int64
 }
 
@@ -62,7 +63,49 @@ func (cache *goImageCache) put(key string, pixels *image.NRGBA) {
 		cache.images = make(map[string]goDecodedImage)
 	}
 	cache.images[key] = goDecodedImage{pixels: pixels, area: area}
+	if cache.mips == nil {
+		cache.mips = make(map[*image.NRGBA][]*image.RGBA)
+	}
+	cache.mips[pixels] = nil
 	cache.area += area
+}
+
+// 仅为已缓存的原图保留缩小层，所有层共用场景的图片像素预算。
+func (cache *goImageCache) mipmap(ctx context.Context, source *image.NRGBA, ratio float64) (*image.RGBA, error) {
+	// 原生纹理采样的 LOD 偏置为 -0.475，选择最接近的缩小层。
+	level := int(math.Floor(math.Log2(ratio) + .025))
+	if level < 1 || min(source.Rect.Dx(), source.Rect.Dy()) < 2 {
+		return nil, nil
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	layers, cacheable := cache.mips[source]
+	if level <= len(layers) {
+		return layers[level-1], nil
+	}
+	var current *image.RGBA
+	if len(layers) > 0 {
+		current = layers[len(layers)-1]
+	} else {
+		current = image.NewRGBA(source.Rect.Sub(source.Rect.Min))
+		stddraw.Draw(current, current.Rect, source, source.Rect.Min, stddraw.Src)
+	}
+	for i := len(layers); i < level && min(current.Rect.Dx(), current.Rect.Dy()) >= 2; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		current = blurResize(current, current.Rect.Dx()/2, current.Rect.Dy()/2, nil)
+		area := int64(current.Rect.Dx()) * int64(current.Rect.Dy())
+		if cacheable && i == len(layers) && cache.area+area <= goMaxCachedImagePixels {
+			layers = append(layers, current)
+			cache.mips[source] = layers
+			cache.area += area
+		}
+	}
+	return current, nil
 }
 
 func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint KiwiPaint, mask *image.Alpha, left, top float64) (*image.NRGBA, error) {
@@ -307,6 +350,18 @@ func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA,
 	rotation := math.Mod(paint.Rotation, 360) * math.Pi / 180
 	cosine := math.Cos(rotation)
 	sine := math.Sin(rotation)
+	var texture *image.RGBA
+	if rotation == 0 && (mode == "FILL" && !hasCropTransform || mode == "STRETCH" && transform.M01 == 0 && transform.M10 == 0) {
+		sx, sy := sourceWidth64/float64(width), sourceHeight64/float64(height)
+		ratio := min(sx, sy)
+		if mode == "STRETCH" {
+			ratio = min(math.Abs(transform.M00)*sx, math.Abs(transform.M11)*sy)
+		}
+		texture, err = scene.images.mipmap(ctx, source, ratio)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for y := 0; y < height; y++ {
 		if y&63 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -331,6 +386,13 @@ func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA,
 			}
 			if hasCropTransform {
 				sourceX, sourceY = applyNormalizedImageTransform(transform, sourceX, sourceY)
+			}
+			if texture != nil {
+				if sourceX >= 0 && sourceX <= 1 && sourceY >= 0 && sourceY <= 1 {
+					pixel := blurSample(texture, sourceX*float64(texture.Rect.Dx())-.5, sourceY*float64(texture.Rect.Dy())-.5)
+					storePremultiplied(layer, x, y, pixel)
+				}
+				continue
 			}
 			sampleGoImageBilinear(layer, source, x, y, sourceX, sourceY)
 		}

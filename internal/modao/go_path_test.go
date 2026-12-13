@@ -12,6 +12,28 @@ func rasterKiwiPath(ctx context.Context, blob []byte, winding string, scale floa
 	return rasterPathAt(ctx, blob, winding, scale, pathPoint{})
 }
 
+func TestCoverageClipsAndAccumulatesFractionalEdges(t *testing.T) {
+	var row [5]float64
+	addCoverage(row[:], -2, 3.25, .5)
+	addCoverage(row[:], 1.75, 7, .5)
+	addCoverage(row[:], 4.25, 4.5, .5)
+	addCoverage(row[:], 5, 8, 1)
+	if row != [5]float64{.5, .625, 1, .625, .625} {
+		t.Fatalf("扫描行裁剪或边缘覆盖错误 %v", row)
+	}
+}
+
+func TestRoundedFrameKeepsFractionalEdgeOnFlatRows(t *testing.T) {
+	node := &KiwiNode{Type: "FRAME", Size: &KiwiVec2{X: 20.25, Y: 16}, CornerRadius: 3.5}
+	mask, err := shapeMask(t.Context(), node, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mask.AlphaAt(20, 8).A != 64 || mask.AlphaAt(19, 8).A != 255 || mask.AlphaAt(20, 0).A != 0 {
+		t.Fatal("圆角画框的边缘被错误填满")
+	}
+}
+
 func TestPathSpanPreservesFractionalOrigin(t *testing.T) {
 	for _, scale := range []float64{1, 3} {
 		if got := math.Ceil(pathSpan(31884.999894, 0, 14.00021267, scale)); got != 14*scale {

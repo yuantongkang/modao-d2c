@@ -32,6 +32,8 @@ import (
 const (
 	goTextMaxPixels = 16_777_216
 	goTextMaxGlyphs = 200_000
+	// FusionCore 对整像素外接矩形的面积使用 16 位上限。
+	goTextAtlasMaxArea = 65535
 )
 
 type goTextFontKey struct {
@@ -120,6 +122,15 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 		return nil, err
 	}
 
+	// 独立文字单块导出在两倍分辨率塑形。字体仍由原场景持有并加锁。
+	baseSize := max(width, height, window.canvas.Dx(), window.canvas.Dy())
+	regular := window.textInk && (scene.scale != 1 || baseSize > filterTileSize)
+	downsample := regular && baseSize <= 2*filterTileSize
+	if downsample {
+		scene = &kiwiScene{scale: scene.scale * 2}
+		window.offset = pathPoint{x: window.offset.x * 2, y: window.offset.y * 2}
+		width, height = 2*width, 2*height
+	}
 	paragraphs := splitTextParagraphs(styledRunes)
 	lines, _, err := scene.layoutTextParagraphs(ctx, node, styledRunes, paragraphs, styles, runs, fontMaps)
 	if err != nil {
@@ -164,36 +175,60 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 		}
 		// 在逻辑坐标内对齐字形基线，使各导出倍率采用相同的行内位置。
 		lines[i].baseline = math.Round(baseline/scene.scale)*scene.scale + window.offset.y
-		if window.textInk {
+		if window.textInk || width*height > goTextAtlasMaxArea {
 			addLineInk(&ink, lines[i], textLineX(node, line, scene.scale))
 		}
 		verticalOffset += line.height
 	}
 	// 单独切文字时，原点和输出尺寸由塑形后的字形几何决定。画板内仍使用排版行盒。
-	if ink.set {
+	largePath := !window.textInk && ink.exceedsTextAtlas()
+	var origin pathPoint
+	if window.textInk && ink.set {
+		origin = ink.min
 		w, h := math.Ceil(ink.max.x-ink.min.x), math.Ceil(ink.max.y-ink.min.y)
+		if downsample {
+			w, h = math.Ceil(w/2)*2, math.Ceil(h/2)*2
+		}
 		if !isFinitePositive(w) || !isFinitePositive(h) || max(w, h) > 32768 || w*h > goTextMaxPixels {
 			return nil, errors.New("文字切图尺寸无效或过大")
 		}
 		width, height = int(w), int(h)
 	}
-	canvas := image.NewNRGBA(image.Rect(0, 0, width, height))
-	samples := glyphSampling{grid: 1, levels: 255}
-	// 单块导出会先以两倍分辨率采样，再合并每个输出像素的覆盖率。
-	if (window.textInk || !window.canvas.Empty()) && max(width, height, window.canvas.Dx(), window.canvas.Dy()) <= 2*filterTileSize {
+	samples := glyphSampling{grid: 1, levels: 255, regular: regular}
+	if window.textInk || !window.canvas.Empty() && baseSize <= 2*filterTileSize {
 		samples.grid = 2
-	} else if window.textInk {
+	}
+	if window.textInk && baseSize > 2*filterTileSize {
 		samples.levels = 256
+	}
+	canvas := image.NewNRGBA(image.Rect(0, 0, width, height))
+	if window.supersampled {
+		samples = glyphSampling{grid: 1, levels: 255, quantizePaint: true}
+	} else if largePath {
+		// 超出图集容量的字形按 4×4 规则网格覆盖，绘制前先量化填充透明度。
+		samples = glyphSampling{grid: 2, levels: 256, regular: true, quantizePaint: true}
+	}
+	if !window.textInk && !window.supersampled {
+		window.copyOpaqueBackdrop(canvas)
 	}
 	for _, line := range lines {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := drawTextLine(canvas, line, node, styles, window.offset.x-ink.min.x, line.baseline-ink.min.y, scene.scale, samples); err != nil {
+		if err := drawTextLine(canvas, line, node, styles, window.offset.x-origin.x, line.baseline-origin.y, scene.scale, samples); err != nil {
 			return nil, err
 		}
 	}
+	if downsample {
+		canvas = downsampleText2(canvas)
+	}
 	return canvas, nil
+}
+
+func (ink pathBounds) exceedsTextAtlas() bool {
+	width := math.Ceil(ink.max.x) - math.Floor(ink.min.x)
+	height := math.Ceil(ink.max.y) - math.Floor(ink.min.y)
+	return ink.set && width*height > goTextAtlasMaxArea
 }
 
 func addLineInk(bounds *pathBounds, line goTextLine, x float64) {
@@ -725,6 +760,7 @@ func (scene *kiwiScene) shapeTextParagraph(paragraph []rune, globalStart int, st
 				}
 			}
 			output := shaper.Shape(input)
+			restorePairKerning(&output, paragraph)
 			letterSpacing := fixed.Int26_6(float64(run.style.letterSpacing) * scene.scale)
 			output.AddLetterSpacing(letterSpacing, start == 0, end == len(paragraph))
 			outputs = append(outputs, output)
@@ -868,6 +904,9 @@ func drawTextLine(canvas *image.NRGBA, line goTextLine, node *KiwiNode, styles [
 	for _, output := range line.runs {
 		style := styles[min(len(styles)-1, max(0, line.start+output.Runes.Offset))]
 		paints := sceneTextPaints(node, style)
+		if samples.quantizePaint {
+			paints = quantizedTextPaints(paints)
+		}
 		if err := drawShapedOutput(canvas, output, x, baseline, paints, node, scale, samples); err != nil {
 			return err
 		}
@@ -882,6 +921,22 @@ func drawTextLine(canvas *image.NRGBA, line goTextLine, node *KiwiNode, styles [
 		}
 	}
 	return nil
+}
+
+func quantizedTextPaints(paints []KiwiPaint) []KiwiPaint {
+	result := append([]KiwiPaint(nil), paints...)
+	for i, p := range result {
+		if p.Color == nil || p.Type != "SOLID" {
+			continue
+		}
+		color := *p.Color
+		alpha := textPaintAlpha(color, textPaintOpacity(p))
+		color.A = 255
+		result[i].Color = &color
+		result[i].HasOpacity = true
+		result[i].Opacity = math.Round(float64(float32(alpha)*255)) / 255
+	}
+	return result
 }
 
 func drawShapedOutput(canvas *image.NRGBA, output shaping.Output, x, baseline float64, paints []KiwiPaint, node *KiwiNode, scale float64, samples glyphSampling) error {
@@ -1016,6 +1071,39 @@ func drawMissingGlyph(canvas *image.NRGBA, glyph shaping.Glyph, output shaping.O
 	drawTextMask(canvas, mask, rect.Min, paints, node, scale)
 }
 
+// FusionCore 的 512..1024 文字块先在两倍画布采样，再把四个像素按预乘
+// 覆盖率合并。高值正好半格时使用向下舍入，形成原生图中的 131/135/... 档。
+func downsampleText2(source *image.NRGBA) *image.NRGBA {
+	width, height := source.Rect.Dx()/2, source.Rect.Dy()/2
+	result := image.NewNRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			var premul [3]int
+			alpha := 0
+			for dy := 0; dy < 2; dy++ {
+				for dx := 0; dx < 2; dx++ {
+					sourceOffset := source.PixOffset(2*x+dx, 2*y+dy)
+					a := int(source.Pix[sourceOffset+3])
+					alpha += a
+					premul[0] += int(source.Pix[sourceOffset]) * a / 255
+					premul[1] += int(source.Pix[sourceOffset+1]) * a / 255
+					premul[2] += int(source.Pix[sourceOffset+2]) * a / 255
+				}
+			}
+			outAlpha := int(averageFour(alpha))
+			destinationOffset := result.PixOffset(x, y)
+			result.Pix[destinationOffset+3] = uint8(outAlpha)
+			if outAlpha != 0 {
+				for channel := 0; channel < 3; channel++ {
+					outPremul := (premul[channel] + 2) / 4
+					result.Pix[destinationOffset+channel] = uint8(min(255, (outPremul*255+outAlpha/2)/outAlpha))
+				}
+			}
+		}
+	}
+	return result
+}
+
 func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, originY, scale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
 	if len(outline.Segments) == 0 {
 		return nil
@@ -1042,7 +1130,11 @@ func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, 
 		return nil
 	}
 	mask := image.NewAlpha(image.Rect(0, 0, right-left, bottom-top))
-	edges, err := glyphEdges(outline, pathPoint{originX - float64(left), originY - float64(top)}, scale, samples.grid)
+	quality := samples.grid
+	if samples.regular {
+		quality = 4
+	}
+	edges, err := glyphEdges(outline, pathPoint{originX - float64(left), originY - float64(top)}, scale, quality)
 	if err != nil {
 		return err
 	}
@@ -1107,6 +1199,8 @@ func drawMaskColor(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, f
 	red, green, blue := normalizeKiwiRGB(fill)
 	value := color.NRGBA{R: paintClampByte(red), G: paintClampByte(green), B: paintClampByte(blue)}
 	strength := float64(float32(textPaintAlpha(fill, opacity)))
+	// 实心区域与背景混合时先量化剩余透射率，边缘覆盖率仍按最近值量化。
+	fullAlpha := 255 - byte(math.Round(255*(1-strength)))
 	for y := 0; y < mask.Bounds().Dy(); y++ {
 		for x := 0; x < mask.Bounds().Dx(); x++ {
 			alpha := mask.AlphaAt(x, y).A
@@ -1117,9 +1211,23 @@ func drawMaskColor(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, f
 			if !image.Pt(px, py).In(canvas.Bounds()) {
 				continue
 			}
+			dst := canvas.NRGBAAt(px, py)
+			if dst.A == 255 {
+				// 图集覆盖率与油墨透明度相乘后直接混合，最后才写回八位颜色。
+				a := float64(alpha) * strength / 255
+				dst.R = byte(math.RoundToEven(float64(dst.R)*(1-a) + float64(value.R)*a))
+				dst.G = byte(math.RoundToEven(float64(dst.G)*(1-a) + float64(value.G)*a))
+				dst.B = byte(math.RoundToEven(float64(dst.B)*(1-a) + float64(value.B)*a))
+				canvas.SetNRGBA(px, py, dst)
+				continue
+			}
 			source := value
-			source.A = byte(math.Round(float64(alpha) * strength))
-			canvas.SetNRGBA(px, py, goTextBlendNRGBA(canvas.NRGBAAt(px, py), source))
+			if alpha == 255 {
+				source.A = fullAlpha
+			} else {
+				source.A = byte(math.Round(float64(alpha) * strength))
+			}
+			canvas.SetNRGBA(px, py, goTextBlendNRGBA(dst, source))
 		}
 	}
 }

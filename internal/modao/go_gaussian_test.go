@@ -123,3 +123,132 @@ func TestGaussianShadowKeepsOffsetAndForeground(t *testing.T) {
 		t.Fatalf("外阴影偏移或着色异常 %v", p)
 	}
 }
+
+func TestBlurFractionalRectangleKeepsSource(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 41, 14))
+	draw.Draw(src, src.Rect, image.White, image.Point{}, draw.Src)
+	node := &KiwiNode{Type: "RECTANGLE", Size: &KiwiVec2{X: 41, Y: 14}, Effects: []KiwiEffect{{Type: effectForegroundBlur, Radius: 16}}}
+	scene := kiwiScene{scale: 1}
+	for _, offset := range []float64{.5, .75} {
+		got, err := scene.blurForeground(t.Context(), src, node, renderWindow{offset: pathPoint{x: offset}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if src.Rect != image.Rect(0, 0, 41, 14) || got.Rect != image.Rect(-16, -16, 58, 30) {
+			t.Fatalf("半像素模糊的源或输出边界错误 %v %v", src.Rect, got.Rect)
+		}
+		left, right := got.NRGBAAt(0, 7).A, got.NRGBAAt(41, 7).A
+		if left == right || (left > right) != (offset == .5) {
+			t.Fatalf("偏移 %g 的两侧透明度为 %d %d", offset, left, right)
+		}
+	}
+}
+
+func TestGaussianBackdropRespectsMaskAcrossTiles(t *testing.T) {
+	canvas := image.Rect(0, 0, 1220, 80)
+	dst := image.NewNRGBA(canvas)
+	draw.Draw(dst, canvas, image.White, image.Point{}, draw.Src)
+	draw.Draw(dst, image.Rect(512, 0, 1220, 80), image.Black, image.Point{}, draw.Src)
+	mask := image.NewAlpha(image.Rect(442, 8, 574, 72))
+	draw.Draw(mask, image.Rect(444, 10, 572, 70), image.Opaque, image.Point{}, draw.Src)
+	if err := gaussianBackdrop(t.Context(), dst, mask, canvas, 15); err != nil {
+		t.Fatal(err)
+	}
+	left, right := dst.NRGBAAt(511, 40), dst.NRGBAAt(512, 40)
+	if left.R <= right.R || left.R > 150 || right.R < 105 || left.A != 255 || right.A != 255 {
+		t.Fatalf("背景分块接缝异常 %v %v", left, right)
+	}
+	if dst.NRGBAAt(511, 9).R != 255 || dst.NRGBAAt(512, 9).R != 0 || mask.Rect.Min != image.Pt(442, 8) {
+		t.Fatal("背景模糊越过遮罩或修改了遮罩位置")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := gaussianBackdrop(ctx, dst, mask, canvas, 15); !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消背景模糊返回 %v", err)
+	}
+}
+
+func TestUniformBackdropChecksOnlyRequestedPixels(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(-4, 2, 32, 11))
+	region := image.Rect(1, 3, 15, 9)
+	draw.Draw(img, region, image.White, image.Point{}, draw.Src)
+	if !uniformBackdrop(img, region) {
+		t.Fatal("相同底色的非零原点子区应可复用")
+	}
+	img.SetNRGBA(14, 8, color.NRGBA{R: 34, A: 255})
+	if uniformBackdrop(img, region) {
+		t.Fatal("末行末列含不同颜色，仍需模糊")
+	}
+	draw.Draw(img, region, image.NewUniform(color.NRGBA{R: 17, A: 127}), image.Point{}, draw.Src)
+	if uniformBackdrop(img, region) {
+		t.Fatal("半透明底色仍需预乘取整")
+	}
+}
+
+func TestBlurredEllipseGroupStrokeAndBudget(t *testing.T) {
+	doc := goSceneFixture()
+	group, ellipse := doc.ByID["1:1"], doc.ByID["1:2"]
+	group.Type, group.FrameMaskDisabled = "GROUP", true
+	group.Size = &KiwiVec2{X: 110, Y: 38}
+	group.Effects = []KiwiEffect{{Type: effectForegroundBlur, Radius: 16}}
+	ellipse.Size = &KiwiVec2{X: 106, Y: 36}
+	ellipse.StrokeWeight, ellipse.HasStrokeWeight = 2, true
+	ellipse.StrokePaints = []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{B: 255, A: 128}}}
+	doc.Children[group.ID()] = []*KiwiNode{ellipse}
+	scene := kiwiScene{scale: 1, doc: doc, remaining: 1 << 20}
+	got, x, y, err := scene.render(t.Context(), group, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x != -16 || y != -16 || got.Rect != image.Rect(0, 0, 142, 70) || got.NRGBAAt(71, 17).B == 0 || got.NRGBAAt(71, 35).R < 250 {
+		t.Fatalf("椭圆编组位置、描边或填充错误 %v %g %g %v %v", got.Rect, x, y, got.NRGBAAt(71, 17), got.NRGBAAt(71, 35))
+	}
+	scene.remaining = 100
+	if _, _, _, err := scene.render(t.Context(), group, 0, nil); !errors.Is(err, ErrGoRenderUnsupported) {
+		t.Fatalf("椭圆编组面积超限返回 %v", err)
+	}
+	ellipse.Transform.M01 = .5
+	if scene.ellipseLayers(group, doc.Children[group.ID()], nil, renderWindow{}) != nil {
+		t.Fatal("倾斜椭圆应保留完整的变换合成路径")
+	}
+}
+
+func TestGaussianOddRadiusAndShadowChannels(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 23, 3))
+	src.SetRGBA(11, 1, color.RGBA{R: 255, A: 255})
+	// sigma 1.47 的核半径为 5，中心权重需左右均分。
+	colorLayer, err := gaussianAxis(t.Context(), src, 1.47, true, gaussianForeground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shadow, err := gaussianAxis(t.Context(), src, 1.47, true, gaussianShadow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for x := range 23 {
+		pixel := shadow.RGBAAt(x, 1)
+		if pixel.R != 0 || pixel.A != colorLayer.RGBAAt(x, 1).A || pixel.A != shadow.RGBAAt(22-x, 1).A {
+			t.Fatalf("阴影通道或对称性错误 x=%d %v", x, pixel)
+		}
+	}
+	if shadow.RGBAAt(11, 1).A <= shadow.RGBAAt(10, 1).A {
+		t.Fatal("奇数半径丢失卷积核中心")
+	}
+}
+
+func TestHalfResizeMatchesFixedPointSample(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 54, 28))
+	for i := range src.Pix {
+		src.Pix[i] = byte(i*17 + i/7)
+	}
+	got := blurResize(src, 27, 14, nil)
+	for y := range 14 {
+		for x := range 27 {
+			want := blurSample(src, 2*float64(x)+.5, 2*float64(y)+.5)
+			i := got.PixOffset(x, y)
+			if [4]byte(got.Pix[i:i+4]) != want {
+				t.Fatalf("二分缩小与纹理采样不一致 (%d,%d)", x, y)
+			}
+		}
+	}
+}

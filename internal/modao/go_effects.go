@@ -244,7 +244,7 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 		if err != nil {
 			return err
 		}
-		if effect.Radius*scale/math.E > gaussianMaxSigma {
+		if effect.Radius*scale*gaussianSigmaFactor > gaussianMaxSigma {
 			return drawGaussianShadow(ctx, target, morphed, image.Pt(shiftX, shiftY), effect.Radius*scale, scale, [3]float64{red, green, blue}, alpha)
 		}
 		shadowAlpha, err := expandPremultipliedMask(ctx, morphed, effectRadiusSigma(effect.Radius, scale), alpha)
@@ -271,6 +271,9 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 		draw.Draw(output, targetBounds, target, targetBounds.Min, draw.Over)
 		*target = *output
 		return nil
+	}
+	if effect.Radius*scale >= 1 && spread == 0 {
+		return gaussianInnerShadow(ctx, target, alphaMask, outline != nil, image.Pt(shiftX, shiftY), effect.Radius*scale, scale, [3]float64{red, green, blue}, alpha)
 	}
 	if outline != nil {
 		// 先模糊完整轮廓再反相，边界以外也是阴影的采样区域。
@@ -768,7 +771,8 @@ func compositeBackdrop(ctx context.Context, dst, blurred *image.NRGBA, mask *ima
 			}
 			offset := dst.PixOffset(column, row)
 			destinationAlpha := float64(dst.Pix[offset+3]) / 255
-			sourceAlpha := float64(blurred.Pix[offset+3]) / 255
+			sourceOffset := blurred.PixOffset(column, row)
+			sourceAlpha := float64(blurred.Pix[sourceOffset+3]) / 255
 			finalAlpha := destinationAlpha*(1-coverage) + sourceAlpha*coverage
 			if finalAlpha <= 0 {
 				clear(dst.Pix[offset : offset+4])
@@ -776,7 +780,7 @@ func compositeBackdrop(ctx context.Context, dst, blurred *image.NRGBA, mask *ima
 			}
 			for channel := 0; channel < 3; channel++ {
 				destination := float64(dst.Pix[offset+channel]) / 255 * destinationAlpha
-				source := float64(blurred.Pix[offset+channel]) / 255 * sourceAlpha
+				source := float64(blurred.Pix[sourceOffset+channel]) / 255 * sourceAlpha
 				premultiplied := destination*(1-coverage) + source*coverage
 				dst.Pix[offset+channel] = uint8(math.Round(255 * effectClamp01(premultiplied/finalAlpha)))
 			}

@@ -5,8 +5,62 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
+	"iter"
 	"math"
 )
+
+func gaussianInnerShadow(ctx context.Context, target *image.NRGBA, mask *image.Alpha, independentOutline bool, offset image.Point, radius, scale float64, rgb [3]float64, opacity float64) error {
+	bounds := mask.Rect.Inset(-int(math.Ceil(radius + scale)))
+	if int64(bounds.Dx())*int64(bounds.Dy()) > effectMaxPixels {
+		return fmt.Errorf("%w：内阴影画布面积超出限制", ErrGoRenderUnsupported)
+	}
+	filtered, err := filterShadowMask(ctx, mask, bounds, radius)
+	if err != nil {
+		return err
+	}
+	sx, sy := float64(filtered.Rect.Dx()-2)/float64(bounds.Dx()), float64(filtered.Rect.Dy()-2)/float64(bounds.Dy())
+	area := mask.Rect.Intersect(target.Rect)
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		v := (float64(y-offset.Y-bounds.Min.Y)+.5)*sy + .5
+		for x := area.Min.X; x < area.Max.X; x++ {
+			coverage := mask.AlphaAt(x, y).A
+			if coverage == 0 {
+				continue
+			}
+			u := (float64(x-offset.X-bounds.Min.X)+.5)*sx + .5
+			shade := float64(255-sampleTexture(filtered, u, v, 3)[3]) / 255 * opacity
+			if shade == 0 {
+				continue
+			}
+			if independentOutline {
+				blendNRGBA(target, x, y, rgb[0], rgb[1], rgb[2], shade*float64(coverage)/255)
+				continue
+			}
+			// 普通内阴影只染色，保留原有填充的透明度。
+			i := target.PixOffset(x, y)
+			for c, ch := range rgb {
+				target.Pix[i+c] = paintClampByte(paintMix(float64(target.Pix[i+c]), ch, shade))
+			}
+		}
+	}
+	return nil
+}
+
+func filterShadowMask(ctx context.Context, mask *image.Alpha, bounds image.Rectangle, radius float64) (*image.RGBA, error) {
+	input := image.NewRGBA(bounds.Sub(bounds.Min))
+	for y := mask.Rect.Min.Y; y < mask.Rect.Max.Y; y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for x := mask.Rect.Min.X; x < mask.Rect.Max.X; x++ {
+			input.Pix[input.PixOffset(x-bounds.Min.X, y-bounds.Min.Y)+3] = mask.AlphaAt(x, y).A
+		}
+	}
+	return filterGaussian(ctx, input, radius*gaussianSigmaFactor, gaussianShadow)
+}
 
 func drawGaussianShadow(ctx context.Context, target *image.NRGBA, mask *image.Alpha, offset image.Point, radius, scale float64, rgb [3]float64, opacity float64) error {
 	pad := int(math.Ceil(radius))
@@ -16,13 +70,7 @@ func drawGaussianShadow(ctx context.Context, target *image.NRGBA, mask *image.Al
 	if int64(area.Dx())*int64(area.Dy()) > effectMaxPixels || int64(bounds.Dx())*int64(bounds.Dy()) > effectMaxPixels {
 		return fmt.Errorf("%w：阴影画布面积超出限制", ErrGoRenderUnsupported)
 	}
-	input := image.NewRGBA(bounds.Sub(bounds.Min))
-	for y := mask.Rect.Min.Y; y < mask.Rect.Max.Y; y++ {
-		for x := mask.Rect.Min.X; x < mask.Rect.Max.X; x++ {
-			input.Pix[input.PixOffset(x-bounds.Min.X, y-bounds.Min.Y)+3] = mask.AlphaAt(x, y).A
-		}
-	}
-	filtered, err := filterGaussian(ctx, input, radius/math.E)
+	filtered, err := filterShadowMask(ctx, mask, bounds, radius)
 	if err != nil {
 		return err
 	}
@@ -35,15 +83,16 @@ func drawGaussianShadow(ctx context.Context, target *image.NRGBA, mask *image.Al
 		for x := shadow.Min.X; x < shadow.Max.X; x++ {
 			u := (float64(x-offset.X-bounds.Min.X)+.5)*sx + .5
 			v := (float64(y-offset.Y-bounds.Min.Y)+.5)*sy + .5
-			coverage := float64(blurSample(filtered, u, v)[3]) * opacity
-			a := int(math.Round(coverage))
+			// 阴影着色阶段以单精度相乘，恰好位于两个透明度等级之间时取较低值。
+			coverage := float64(float32(sampleTexture(filtered, u, v, 3)[3]) * float32(opacity))
+			a := int(math.Ceil(coverage - .5))
 			if a == 0 {
 				continue
 			}
 			i := out.PixOffset(x, y)
 			out.Pix[i+3] = byte(a)
 			for c, channel := range rgb {
-				premul := int(math.Round(channel * coverage / 255))
+				premul := min(a, int(math.Round(channel*coverage/255)))
 				out.Pix[i+c] = byte((premul*255 + a/2) / a)
 			}
 		}
@@ -53,10 +102,20 @@ func drawGaussianShadow(ctx context.Context, target *image.NRGBA, mask *image.Al
 	return nil
 }
 
+type gaussianMode uint8
+
 const (
-	gaussianMaxSigma  = 4.0
-	filterTileSize    = 512
-	filterTilePadding = 128
+	gaussianForeground gaussianMode = iota
+	gaussianBackground
+	gaussianShadow
+)
+
+const (
+	// FusionCore v3.0.10 在生成滤镜参数时使用的单精度半径换算系数。
+	gaussianSigmaFactor = 0.3678796887397766
+	gaussianMaxSigma    = 4.0
+	filterTileSize      = 512
+	filterTilePadding   = 128
 )
 
 // 单个大半径模糊在降采样后卷积。多重效果仍按原顺序逐层应用。
@@ -65,12 +124,28 @@ func largeForegroundBlur(effects []KiwiEffect, scale float64) bool {
 		return false
 	}
 	e := effects[0]
-	return (e.Type == effectForegroundBlur || e.Type == effectLayerBlur) && e.Radius*scale/math.E > gaussianMaxSigma
+	return (!e.HasVisible || e.Visible) && (e.Type == effectForegroundBlur || e.Type == effectLayerBlur) && e.Radius*scale*gaussianSigmaFactor > gaussianMaxSigma
 }
 
 // 在父画框内先裁出效果的输入区域。缩小、卷积和放大都按预乘颜色计算，
 // 边缘复制裁剪后的末行和末列，避免画框外的图形渗入。
 func (scene *kiwiScene) blurForeground(ctx context.Context, src *image.NRGBA, node *KiwiNode, window renderWindow) (*image.NRGBA, error) {
+	if err := validateEffectCanvas(src); err != nil {
+		return nil, err
+	}
+	area := src.Rect
+	if node.Type == "RECTANGLE" && node.Size != nil && window.offset != (pathPoint{}) {
+		// 滤镜覆盖完整几何边界，矩形源像素按中心落点取整。
+		area.Max.X = max(area.Max.X, int(math.Ceil(node.Size.X*scene.scale+window.offset.x-1e-4)))
+		area.Max.Y = max(area.Max.Y, int(math.Ceil(node.Size.Y*scene.scale+window.offset.y-1e-4)))
+		shifted := *src
+		shifted.Rect = src.Rect.Add(image.Pt(int(math.Ceil(window.offset.x-.5)), int(math.Ceil(window.offset.y-.5))))
+		src = &shifted
+	}
+	return scene.blurRegion(ctx, src, area, nil, node, window)
+}
+
+func (scene *kiwiScene) blurRegion(ctx context.Context, src *image.NRGBA, sourceRect image.Rectangle, layers []ellipseLayer, node *KiwiNode, window renderWindow) (*image.NRGBA, error) {
 	scale := scene.scale
 	effect := node.Effects[0]
 	if err := validateEffectRadius(effect.Radius, scale); err != nil {
@@ -79,11 +154,8 @@ func (scene *kiwiScene) blurForeground(ctx context.Context, src *image.NRGBA, no
 	if err := validateEffectBlurOp(effect.BlurOpType); err != nil {
 		return nil, err
 	}
-	if err := validateEffectCanvas(src); err != nil {
-		return nil, err
-	}
 	radius := effect.Radius * scale
-	bounds := src.Rect.Inset(-int(math.Ceil(radius)))
+	bounds := sourceRect.Inset(-int(math.Ceil(radius)))
 	if !window.clip.Empty() {
 		bounds = bounds.Intersect(window.clip)
 		if bounds.Empty() {
@@ -103,34 +175,63 @@ func (scene *kiwiScene) blurForeground(ctx context.Context, src *image.NRGBA, no
 	if canvas.Empty() {
 		canvas = bounds
 	}
-	for y := canvas.Min.Y; y < canvas.Max.Y; {
-		bottom := filterTileEnd(y, canvas.Max.Y)
-		for x := canvas.Min.X; x < canvas.Max.X; {
-			right := filterTileEnd(x, canvas.Max.X)
-			tile := image.Rect(x, y, right, bottom)
-			x = right
-			output := tile.Intersect(bounds)
-			if output.Empty() {
-				continue
-			}
-			inputBounds := bounds
-			if node.Type == "GROUP" {
-				inputBounds = inputBounds.Inset(-int(math.Ceil(scale)))
-				if !window.clip.Empty() {
-					inputBounds = inputBounds.Intersect(window.clip)
-				}
-			}
-			region := tile.Inset(-filterTilePadding).Intersect(inputBounds)
-			if !region.Overlaps(src.Rect) {
-				continue
-			}
-			if err := blurTile(ctx, src, result, node, paint, scale, region, output); err != nil {
-				return nil, err
-			}
+	inputBounds := bounds
+	if node.Type == "GROUP" {
+		inputBounds = inputBounds.Inset(-int(math.Ceil(scale)))
+		if !window.clip.Empty() {
+			inputBounds = inputBounds.Intersect(window.clip)
 		}
-		y = bottom
+	}
+	for tile := range filterTiles(canvas, bounds) {
+		region := tile.Inset(-filterTilePadding).Intersect(inputBounds)
+		if !region.Overlaps(sourceRect) {
+			continue
+		}
+		if err := blurTile(ctx, src, result, node, paint, layers, scale, region, tile.Intersect(bounds)); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
+}
+
+func filterTiles(canvas, bounds image.Rectangle) iter.Seq[image.Rectangle] {
+	return func(yield func(image.Rectangle) bool) {
+		for y := canvas.Min.Y; y < canvas.Max.Y; {
+			bottom := filterTileEnd(y, canvas.Max.Y)
+			for x := canvas.Min.X; x < canvas.Max.X; {
+				right := filterTileEnd(x, canvas.Max.X)
+				tile := image.Rect(x, y, right, bottom)
+				x = right
+				if tile.Overlaps(bounds) && !yield(tile) {
+					return
+				}
+			}
+			y = bottom
+		}
+	}
+}
+
+// 所有分块都读取原始背景，最后一次性按遮罩混合，防止相邻块重复模糊。
+func gaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, canvas image.Rectangle, sigma float64) error {
+	region := mask.Rect
+	blurred := image.NewNRGBA(region)
+	for tile := range filterTiles(canvas, region) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		bounds := tile.Inset(-filterTilePadding).Intersect(region)
+		input := image.NewRGBA(bounds.Sub(bounds.Min))
+		draw.Draw(input, input.Rect, dst, bounds.Min, draw.Src)
+		if err := gaussianOutput(ctx, input, blurred, bounds, tile.Intersect(region), sigma, gaussianBackground); err != nil {
+			return err
+		}
+	}
+	local := *dst.SubImage(region).(*image.NRGBA)
+	local.Rect = region.Sub(region.Min)
+	localMask := *mask
+	localMask.Rect = local.Rect
+	blurred.Rect = local.Rect
+	return compositeBackdrop(ctx, &local, blurred, &localMask)
 }
 
 func filterTileEnd(start, end int) int {
@@ -161,9 +262,17 @@ func (scene *kiwiScene) blurEllipsePaint(node *KiwiNode) (*fillSource, error) {
 	return &source, nil
 }
 
-func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, paint *fillSource, scale float64, bounds, output image.Rectangle) error {
+func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, paint *fillSource, layers []ellipseLayer, scale float64, bounds, output image.Rectangle) error {
 	input := image.NewRGBA(bounds.Sub(bounds.Min))
-	visible := bounds.Intersect(src.Rect)
+	for _, layer := range layers {
+		if err := layer.draw(ctx, input, bounds); err != nil {
+			return err
+		}
+	}
+	var visible image.Rectangle
+	if src != nil {
+		visible = bounds.Intersect(src.Rect)
+	}
 	for y := visible.Min.Y; y < visible.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -183,7 +292,11 @@ func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, pai
 			input.Pix[j+3] = byte(alpha)
 		}
 	}
-	filtered, err := filterGaussian(ctx, input, node.Effects[0].Radius*scale/math.E)
+	return gaussianOutput(ctx, input, result, bounds, output, node.Effects[0].Radius*scale*gaussianSigmaFactor, gaussianForeground)
+}
+
+func gaussianOutput(ctx context.Context, input *image.RGBA, result *image.NRGBA, bounds, output image.Rectangle, sigma float64, mode gaussianMode) error {
+	filtered, err := filterGaussian(ctx, input, sigma, mode)
 	if err != nil {
 		return err
 	}
@@ -194,25 +307,31 @@ func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, pai
 		}
 		for x := output.Min.X; x < output.Max.X; x++ {
 			pixel := blurSample(filtered, (float64(x-bounds.Min.X)+0.5)*xScale+0.5, (float64(y-bounds.Min.Y)+0.5)*yScale+0.5)
-			alpha := int(pixel[3])
-			if alpha == 0 {
-				continue
-			}
-			i := result.PixOffset(x, y)
-			for c := range 3 {
-				result.Pix[i+c] = byte(min(255, (int(pixel[c])*255+alpha/2)/alpha))
-			}
-			result.Pix[i+3] = pixel[3]
+			storePremultiplied(result, x, y, pixel)
 		}
 	}
 	return nil
 }
 
-func filterGaussian(ctx context.Context, input *image.RGBA, sigma float64) (*image.RGBA, error) {
+func storePremultiplied(result *image.NRGBA, x, y int, pixel [4]byte) {
+	alpha := int(pixel[3])
+	i := result.PixOffset(x, y)
+	if alpha == 0 {
+		clear(result.Pix[i : i+4])
+		return
+	}
+	for c := range 3 {
+		result.Pix[i+c] = byte(min(255, (int(pixel[c])*255+alpha/2)/alpha))
+	}
+	result.Pix[i+3] = pixel[3]
+}
+
+func filterGaussian(ctx context.Context, input *image.RGBA, sigma float64, mode gaussianMode) (*image.RGBA, error) {
 	bounds := input.Rect
 	width, height := bounds.Dx(), bounds.Dy()
-	smallW := max(1, int(float64(width)*gaussianMaxSigma/sigma))
-	smallH := max(1, int(float64(height)*gaussianMaxSigma/sigma))
+	shrink := min(1.0, gaussianMaxSigma/sigma)
+	smallW := max(1, int(float64(width)*shrink))
+	smallH := max(1, int(float64(height)*shrink))
 	current := input
 	for current.Rect.Dx() > 2*smallW || current.Rect.Dy() > 2*smallH {
 		w, h := max(smallW, (current.Rect.Dx()+1)/2), max(smallH, (current.Rect.Dy()+1)/2)
@@ -223,11 +342,11 @@ func filterGaussian(ctx context.Context, input *image.RGBA, sigma float64) (*ima
 	}
 	small := blurResize(current, smallW, smallH, input)
 	xScale, yScale := float64(smallW)/float64(width), float64(smallH)/float64(height)
-	horizontal, err := gaussianAxis(ctx, small, min(gaussianMaxSigma, sigma*xScale), true)
+	horizontal, err := gaussianAxis(ctx, small, min(gaussianMaxSigma, sigma*xScale), true, mode)
 	if err != nil {
 		return nil, err
 	}
-	return gaussianAxis(ctx, horizontal, min(gaussianMaxSigma, sigma*yScale), false)
+	return gaussianAxis(ctx, horizontal, min(gaussianMaxSigma, sigma*yScale), false, mode)
 }
 
 func ellipseCoverage(rx, ry float64, x, y int, origin image.Point) float64 {
@@ -256,23 +375,51 @@ func blurEllipsePixel(node *KiwiNode, paint *fillSource, x, y int, origin image.
 		}
 		return result
 	}
-	return paint.gradientPixel(px/scale, py/scale, gradientNoise(x-origin.X, y-origin.Y), coverage)
+	return paint.gradientAt(px/scale, py/scale).pixel(gradientNoise(x-origin.X, y-origin.Y), coverage)
 }
 
-func (paint *fillSource) gradientPixel(x, y, dither, coverage float64) [4]byte {
+type gradientColor struct {
+	level, weight [4]float64
+	alpha         float64
+}
+
+func (paint *fillSource) gradientAt(x, y float64) gradientColor {
 	m := paint.ramp.matrix
 	position := x*m.M00 + y*m.M01 + m.M02 + 1e-5
 	r, g, b, a := interpolateStops(paint.ramp.stops, position)
-	alpha := math.Round(float64(float32(paint.alpha)*255)) * coverage
-	var result [4]byte
+	shade := gradientColor{alpha: math.Round(float64(float32(paint.alpha) * 255))}
 	for c, v := range [4]float64{r, g, b, 255} {
 		level := a * v / 255
 		perceptual := math.Pow(level, 1/2.2)
-		shift := dither*(0.5+2*perceptual*(1-perceptual)) + level - 0.5
-		if c == 3 {
-			shift += 255 * 1e-5
-		}
-		result[c] = byte(math.Round(paintClamp01(level+shift/255) * alpha))
+		shade.level[c] = level
+		shade.weight[c] = 0.5 + 2*perceptual*(1-perceptual)
+	}
+	return shade
+}
+
+func (shade *gradientColor) channel(c int, dither float64) float64 {
+	level := shade.level[c]
+	shift := dither*shade.weight[c] + level - 0.5
+	if c == 3 {
+		shift += 255 * 1e-5
+	}
+	return paintClamp01(level + shift/255)
+}
+
+func (shade gradientColor) blendOpaque(dst []byte, dither, coverage float64) {
+	// 保留着色器对 alpha 的微小偏置，直到预乘颜色与背景完成混合。
+	strength := shade.alpha * coverage
+	back := 1 - shade.channel(3, dither)*strength/255
+	for c := range 3 {
+		dst[c] = paintClampByte(float64(dst[c])*back + shade.channel(c, dither)*strength)
+	}
+}
+
+func (shade gradientColor) pixel(dither, coverage float64) [4]byte {
+	var result [4]byte
+	alpha := shade.alpha * coverage
+	for c := range shade.level {
+		result[c] = byte(math.Round(shade.channel(c, dither) * alpha))
 	}
 	return result
 }
@@ -288,23 +435,27 @@ func gradientNoise(x, y int) float64 {
 }
 
 func blurSample(src *image.RGBA, x, y float64) [4]byte {
+	return sampleTexture(src, x, y, 0)
+}
+
+func sampleTexture(src *image.RGBA, x, y float64, firstChannel int) [4]byte {
 	x = max(0, min(x, float64(src.Rect.Dx()-1)))
 	y = max(0, min(y, float64(src.Rect.Dy()-1)))
 	x0, y0 := int(x), int(y)
 	x1, y1 := min(x0+1, src.Rect.Dx()-1), min(y0+1, src.Rect.Dy()-1)
 	// 纹理坐标的小数部分使用 8 位定点，双线性滤波保留 4 位小数再写入八位通道。
-	u, v := math.Round((x-float64(x0))*256)/256, math.Round((y-float64(y0))*256)/256
+	u, v := int((x-float64(x0))*256+.5), int((y-float64(y0))*256+.5)
+	i, j := y0*src.Stride, y1*src.Stride
 	var out [4]byte
-	for c := range out {
-		top := paintMix(float64(src.Pix[y0*src.Stride+x0*4+c]), float64(src.Pix[y0*src.Stride+x1*4+c]), u)
-		bottom := paintMix(float64(src.Pix[y1*src.Stride+x0*4+c]), float64(src.Pix[y1*src.Stride+x1*4+c]), u)
-		value := math.Round(paintMix(top, bottom, v)*16) / 16
+	for c := firstChannel; c < 4; c++ {
+		top := int(src.Pix[i+x0*4+c])*(256-u) + int(src.Pix[i+x1*4+c])*u
+		bottom := int(src.Pix[j+x0*4+c])*(256-u) + int(src.Pix[j+x1*4+c])*u
+		value := (top*(256-v) + bottom*v + 2048) >> 12
 		// 正好位于两个整数之间时，纹理回写向通道中点取整。
-		if value > 127.5 {
-			out[c] = byte(math.Ceil(value - 0.5))
-		} else {
-			out[c] = byte(math.Round(value))
+		if value > 2040 {
+			value--
 		}
+		out[c] = byte((value + 8) >> 4)
 	}
 	return out
 }
@@ -315,6 +466,22 @@ func blurResize(src *image.RGBA, width, height int, border *image.RGBA) *image.R
 		pad = 1
 	}
 	result := image.NewRGBA(image.Rect(0, 0, width+2*pad, height+2*pad))
+	// 精确二分时采样中心固定在四个相邻像素之间，直接在预乘整数通道上求均值。
+	if pad == 0 && src.Rect.Dx() == 2*width && src.Rect.Dy() == 2*height {
+		for y := range height {
+			top := src.Pix[2*y*src.Stride:][:width*8]
+			bottom := src.Pix[(2*y+1)*src.Stride:][:width*8]
+			row := result.Pix[y*result.Stride:][:width*4]
+			for x := range width {
+				for c := range 4 {
+					i := 8*x + c
+					sum := int(top[i]) + int(top[i+4]) + int(bottom[i]) + int(bottom[i+4])
+					row[4*x+c] = averageFour(sum)
+				}
+			}
+		}
+		return result
+	}
 	for y := -pad; y < height+pad; y++ {
 		for x := -pad; x < width+pad; x++ {
 			input := src
@@ -331,7 +498,15 @@ func blurResize(src *image.RGBA, width, height int, border *image.RGBA) *image.R
 	return result
 }
 
-func gaussianAxis(ctx context.Context, src *image.RGBA, sigma float64, horizontal bool) (*image.RGBA, error) {
+func averageFour(sum int) byte {
+	// 纹理采样在恰好半格时向 127.5 收敛。
+	if sum > 510 {
+		return byte((sum + 1) / 4)
+	}
+	return byte((sum + 2) / 4)
+}
+
+func gaussianAxis(ctx context.Context, src *image.RGBA, sigma float64, horizontal bool, mode gaussianMode) (*image.RGBA, error) {
 	radius := int(math.Ceil(3 * sigma))
 	weights := make([]float64, 2*radius+1)
 	var sum float64
@@ -346,40 +521,66 @@ func gaussianAxis(ctx context.Context, src *image.RGBA, sigma float64, horizonta
 		fraction, weight float64
 	}
 	var taps []tap
-	for k := 0; k < len(weights); {
-		if k == radius || k == len(weights)-1 || (k == 0 && radius%2 != 0) {
-			taps = append(taps, tap{k - radius, 0, weights[k]})
-			k++
-			continue
+	// 奇数半径的核将中心权重均分给左右两次采样，保持两侧采样位置对称。
+	for distance := radius; distance > 0; distance -= 2 {
+		outer, inner := weights[radius-distance], weights[radius-distance+1]
+		if distance == 1 {
+			inner *= .5
 		}
-		weight := weights[k] + weights[k+1]
-		taps = append(taps, tap{k - radius, math.Round(weights[k+1]/weight*256) / 256, weight})
-		k += 2
+		weight := outer + inner
+		taps = append(taps, tap{-distance, math.Round(inner/weight*256) / 256, weight})
+	}
+	leftCount := len(taps)
+	if radius%2 == 0 {
+		taps = append(taps, tap{0, 0, weights[radius]})
+	}
+	for i := leftCount - 1; i >= 0; i-- {
+		t := taps[i]
+		taps = append(taps, tap{-t.offset - 1, 1 - t.fraction, t.weight})
 	}
 	result := image.NewRGBA(src.Rect)
 	width, height := src.Rect.Dx(), src.Rect.Dy()
+	length, stride := width, 4
+	if !horizontal {
+		length, stride = height, src.Stride
+	}
+	// 背景采样在有效纹理边界镜像，前景采样复制最外一圈颜色。
+	indices := make([]int, length+2*radius+1)
+	for i := range indices {
+		index := i - radius
+		if mode == gaussianBackground {
+			span := length - 2
+			p := (index - 1) % (span * 2)
+			if p < 0 {
+				p += span * 2
+			}
+			index = 1 + min(p, span*2-1-p)
+		}
+		indices[i] = max(0, min(length-1, index)) * stride
+	}
+	firstChannel := 0
+	if mode == gaussianShadow {
+		firstChannel = 3
+	}
 	for y := range height {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		for x := range width {
 			var values [4]float64
+			base, pos := y*src.Stride, x+radius
+			if !horizontal {
+				base, pos = x*4, y+radius
+			}
 			for _, tap := range taps {
-				var i, j int
-				if horizontal {
-					i = src.PixOffset(max(0, min(width-1, x+tap.offset)), y)
-					j = src.PixOffset(max(0, min(width-1, x+tap.offset+1)), y)
-				} else {
-					i = src.PixOffset(x, max(0, min(height-1, y+tap.offset)))
-					j = src.PixOffset(x, max(0, min(height-1, y+tap.offset+1)))
-				}
-				for c := range values {
+				i, j := base+indices[pos+tap.offset], base+indices[pos+tap.offset+1]
+				for c := firstChannel; c < 4; c++ {
 					p := paintMix(float64(src.Pix[i+c]), float64(src.Pix[j+c]), tap.fraction)
 					values[c] += math.Round(p*16) / 16 * tap.weight
 				}
 			}
-			for c, v := range values {
-				result.Pix[y*result.Stride+4*x+c] = byte(math.Round(v / sum))
+			for c := firstChannel; c < 4; c++ {
+				result.Pix[y*result.Stride+4*x+c] = byte(math.Round(values[c] / sum))
 			}
 		}
 	}

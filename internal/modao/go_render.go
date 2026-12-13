@@ -14,9 +14,9 @@ import (
 	"github.com/yuantongkang/modao-d2c/internal/session"
 )
 
-const GoPNGRenderer = "go:kiwi-v5"
+const GoPNGRenderer = "go:kiwi-v7"
 const GoSVGRenderer = "go:svg-v1"
-const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v5"
+const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v7"
 
 func canExportVector(doc *KiwiDoc, id string, depth int) bool {
 	node := doc.ByID[id]
@@ -73,10 +73,19 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 	if root == nil {
 		return fmt.Errorf("%w：未找到目标图层 %s", ErrGoRenderUnsupported, id)
 	}
+	window := renderWindow{textInk: captureSize == "" && root.Type == "TEXT"}
+	if scene.supersampleTextFrame(root) {
+		// 小画框先在两倍画布合成文字与底色，最后统一缩小。场景缓存中的倍率保持独立。
+		window.supersampled = true
+		scene = &kiwiScene{doc: doc, config: scene.config, auth: scene.auth, offline: scene.offline, scale: 2 * scale}
+	}
 	scene.nodes, scene.remaining = 0, 8*maxRasterPixels
-	pixels, _, _, err := scene.renderClipped(ctx, root, 0, nil, renderWindow{textInk: captureSize == "" && root.Type == "TEXT"})
+	pixels, _, _, err := scene.renderClipped(ctx, root, 0, nil, window)
 	if err != nil {
 		return err
+	}
+	if window.supersampled {
+		pixels = downsampleText2(pixels)
 	}
 	if matrix := root.Transform; matrix != nil && (matrix.M00 != 1 || matrix.M01 != 0 || matrix.M10 != 0 || matrix.M11 != 1) {
 		pixels, err = rotateRoot(pixels, *matrix)
@@ -110,6 +119,36 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 	}
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 	return errors.Join(encoder.Encode(file, pixels), file.Close(), ctx.Err())
+}
+
+func (scene *kiwiScene) supersampleTextFrame(root *KiwiNode) bool {
+	if root.Type != "FRAME" || root.Size == nil || len(root.Effects) != 0 || hasVisibleStroke(root) || root.EffectiveOpacity() != 1 {
+		return false
+	}
+	w, h := root.Size.X*scene.scale, root.Size.Y*scene.scale
+	if w != math.Trunc(w) || h != math.Trunc(h) || max(w, h) > 2*filterTileSize || min(w, h) < 1 {
+		return false
+	}
+	children := scene.doc.Children[root.ID()]
+	if len(children) == 0 || len(root.FillPaints) != 1 || root.FillPaints[0].Type != "SOLID" {
+		return false
+	}
+	for _, child := range children {
+		if child.Type != "TEXT" || child.Size == nil || child.Mask || len(child.Effects) != 0 {
+			return false
+		}
+		var x, y float64
+		if m := child.Transform; m != nil {
+			if m.M00 != 1 || m.M11 != 1 || m.M01 != 0 || m.M10 != 0 {
+				return false
+			}
+			x, y = m.M02, m.M12
+		}
+		if x < 0 || y < 0 || x+child.Size.X > root.Size.X || y+child.Size.Y > root.Size.Y {
+			return false
+		}
+	}
+	return true
 }
 
 func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, overrides []*KiwiNode) (*image.NRGBA, float64, float64, error) {
@@ -191,6 +230,25 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 		return nil, 0, 0, errors.New("图层透明度无效")
 	}
 	local.HasOpacity = false
+	if window.supersampled && depth == 0 && len(local.FillPaints) == 1 {
+		paint := local.FillPaints[0]
+		if paint.HasOpacity && paint.Opacity >= 0 && paint.Opacity <= 1 {
+			paint.Opacity = math.Round(255*paint.Opacity) / 255
+			local.FillPaints = []KiwiPaint{paint}
+		}
+	}
+	if layers := scene.ellipseLayers(&local, children, overrides, window); len(layers) > 0 && depth < 64 {
+		return scene.renderEllipseGroup(ctx, &local, layers, window, opacity)
+	}
+	var groupOutline *image.Alpha
+	innerShadow := local.Type == "GROUP" && len(local.Effects) == 1 && local.Effects[0].Type == effectInnerShadow && hasForegroundEffect(local.Effects)
+	if innerShadow {
+		var err error
+		groupOutline, err = scene.groupOutline(ctx, &local, children, overrides)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
 	var pixels *image.NRGBA
 	var mask *image.Alpha
 	var left, top float64
@@ -206,6 +264,10 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 		}
 		if err == nil && len(children) > 0 && pixels != nil {
 			childWindow := window
+			// 有独立内阴影轮廓时，子层可逐层与不透明底板混合，避免在透明中间层上重复量化。
+			if groupOutline != nil && local.FrameMaskDisabled && len(local.FillPaints) == 0 && !hasVisibleStroke(&local) {
+				window.copyOpaqueBackdrop(pixels)
+			}
 			if depth == 0 && (!local.FrameMaskDisabled || local.Type == "FRAME") {
 				childWindow.canvas = pixels.Rect
 			}
@@ -226,6 +288,7 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 				return nil, 0, 0, fmt.Errorf("描边 %s：%w", node.ID(), strokeErr)
 			}
 			local.FillPaints = local.StrokePaints
+			window.backdrop = nil
 			stroke, strokeErr := scene.fill(ctx, &local, outline, sx, sy, window)
 			if strokeErr != nil {
 				return nil, 0, 0, strokeErr
@@ -245,15 +308,11 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 		return nil, 0, 0, fmt.Errorf("%w：没有可绘制的内容", ErrGoRenderUnsupported)
 	}
 	if hasForegroundEffect(node.Effects) {
-		if local.Type == "GROUP" && len(local.Effects) == 1 && local.Effects[0].Type == effectInnerShadow {
-			var outline *image.Alpha
-			outline, err = scene.groupOutline(ctx, &local, children, overrides)
-			if err == nil {
-				if outline != nil {
-					outline.Rect = outline.Rect.Sub(image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale))))
-				}
-				err = applyEffectShadow(ctx, pixels, local.Effects[0], scene.scale, outline)
+		if innerShadow {
+			if groupOutline != nil {
+				groupOutline.Rect = groupOutline.Rect.Sub(image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale))))
 			}
+			err = applyEffectShadow(ctx, pixels, local.Effects[0], scene.scale, groupOutline)
 		} else if (local.Type == "GROUP" || left == 0 && top == 0) && largeForegroundBlur(local.Effects, scene.scale) {
 			origin := image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale)))
 			window.clip = window.clip.Sub(origin)
@@ -320,7 +379,7 @@ func (scene *kiwiScene) fill(ctx context.Context, node *KiwiNode, mask *image.Al
 		return image.NewNRGBA(mask.Rect), nil
 	}
 	if len(node.FillPaints) == 1 && node.FillPaints[0].Type == "GRADIENT_LINEAR" && !window.canvas.Empty() && !largeForegroundBlur(node.Effects, scene.scale) {
-		return paintLinearGradient(ctx, node, mask, left, top, scene.scale, window.canvas)
+		return paintLinearGradient(ctx, node, mask, left, top, scene.scale, window)
 	}
 	if !slices.ContainsFunc(node.FillPaints, func(p KiwiPaint) bool { return p.Type == "IMAGE" || p.Type == "GIF" }) {
 		return paintKiwiMask(ctx, node, mask, left, top, scene.scale)
@@ -432,14 +491,29 @@ func shapeMask(ctx context.Context, node *KiwiNode, scale float64) (*image.Alpha
 			radii[index] = min(value*scale, width/2, height/2)
 		}
 	}
-	if radii == [4]float64{} && width == math.Trunc(width) && height == math.Trunc(height) {
-		for i := range mask.Pix {
-			mask.Pix[i] = 255
+	// 上下圆角之间的所有完整扫描行相同，保留最右一列的分数覆盖率。
+	flatStart := int(math.Ceil(max(radii[0], radii[1])))
+	flatEnd := int(math.Floor(height - max(radii[2], radii[3])))
+	if flatEnd > flatStart {
+		middle := mask.Pix[flatStart*mask.Stride : flatEnd*mask.Stride]
+		for i := range middle {
+			middle[i] = 255
 		}
-		return mask, nil
+		if fraction := width - math.Trunc(width); fraction > 0 {
+			alpha := paintClampByte(255 * fraction)
+			for i := mask.Stride - 1; i < len(middle); i += mask.Stride {
+				middle[i] = alpha
+			}
+		}
+		if flatStart == 0 && flatEnd == mask.Rect.Dy() {
+			return mask, ctx.Err()
+		}
 	}
 	coverage := make([]float64, mask.Stride)
 	for row := 0; row < mask.Rect.Dy(); row++ {
+		if row >= flatStart && row < flatEnd {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
