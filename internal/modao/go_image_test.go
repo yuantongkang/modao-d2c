@@ -141,6 +141,12 @@ func TestGoImageFillScalingModes(t *testing.T) {
 		if result.NRGBAAt(0, 0).A == 0 || result.NRGBAAt(1, 1).A == 0 {
 			t.Fatalf("fill left gaps")
 		}
+		paint := node.FillPaints[0]
+		paint.Scale = 0.5
+		filled, err := scene.imageFill(t.Context(), node, paint, testMask(2, 2, 255), 0, 0)
+		if err != nil || !bytes.Equal(filled.Pix, result.Pix) {
+			t.Fatalf("平铺倍率影响了图片填充 %v", err)
+		}
 	})
 	t.Run("tile", func(t *testing.T) {
 		scene := testImageScene(t, encodeGoImageTest(t, "png", solidGoImage(1, 1, color.NRGBA{B: 255, A: 255})), 1)
@@ -259,6 +265,18 @@ func TestGoImageFillMaskAndPaintOpacity(t *testing.T) {
 	}
 	if result.NRGBAAt(0, 0).A != 64 {
 		t.Fatalf("opacity and mask mismatch %#v", result.NRGBAAt(0, 0))
+	}
+}
+
+func TestGoImageFillClearsRGBForTransparentMaskPixels(t *testing.T) {
+	scene := testImageScene(t, encodeGoImageTest(t, "png", solidGoImage(1, 1, color.NRGBA{R: 30, G: 30, B: 30, A: 255})), 1)
+	node := imageFillNode(KiwiVec2{X: 1, Y: 1}, "", 0, "STRETCH")
+	result, err := scene.imageFill(context.Background(), node, node.FillPaints[0], testMask(1, 1, 0), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.NRGBAAt(0, 0); got != (color.NRGBA{}) {
+		t.Fatalf("透明遮罩仍泄漏 RGB：%#v", got)
 	}
 }
 

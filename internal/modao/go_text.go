@@ -27,7 +27,6 @@ import (
 	"github.com/go-text/typesetting/shaping"
 	ximage "golang.org/x/image/draw"
 	"golang.org/x/image/math/fixed"
-	"golang.org/x/image/vector"
 )
 
 const (
@@ -81,6 +80,11 @@ type goTextLine struct {
 // renderText shapes and rasterizes one Modao text node into a local alpha canvas.
 // Node opacity is intentionally not applied; the scene compositor owns layer opacity.
 func (scene *kiwiScene) renderText(ctx context.Context, node *KiwiNode) (*image.NRGBA, error) {
+	return scene.renderTextAt(ctx, node, renderWindow{})
+}
+
+// offset 由合成层传入局部画布的分数像素位移。
+func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window renderWindow) (*image.NRGBA, error) {
 	if scene == nil || node == nil || node.TextData == nil {
 		return nil, errors.New("文字节点为空")
 	}
@@ -125,19 +129,94 @@ func (scene *kiwiScene) renderText(ctx context.Context, node *KiwiNode) (*image.
 		return image.NewNRGBA(image.Rect(0, 0, width, height)), nil
 	}
 
-	canvas := image.NewNRGBA(image.Rect(0, 0, width, height))
+	// 自动高度的文档已经包含字体上下留白。等高多行只在样式统一且没有段间距时均分。
+	autoHeight := node.TextAutoResize == "HEIGHT" || node.TextAutoResize == "WIDTH_AND_HEIGHT"
+	uniform := len(runs) == 1 && node.ParagraphSpacing == 0 && node.LineHeight != nil && node.LineHeight.Units == "RAW"
+	if autoHeight && (len(lines) == 1 || uniform) {
+		for i := range lines {
+			lines[i].height = float64(height) / float64(len(lines))
+		}
+	}
 	verticalOffset := textVerticalOffset(node.TextAlignVertical, float64(height), textLinesHeight(lines))
+	var ink pathBounds
+	for i, line := range lines {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		naturalHeight := scene.textNaturalLineHeight(line)
+		baseline := verticalOffset + line.baseline + (line.height-naturalHeight)/2
+		// 单一样式的自动行盒由首选字体确定。回退的汉字、表情仅替换字形，
+		// 不能让更高的回退字体挪动整行的基线。
+		if autoHeight && len(runs) == 1 && len(line.runs) > 0 && line.runs[0].Face != nil {
+			style := runs[0].style
+			primary := fontMaps[keyTextStyle(style)].ResolveFace('M')
+			if uniform && naturalHeight > line.height+scene.scale && textFamilyKey(line.runs[0].Face.Describe().Family) != textFamilyKey(style.fontName.Family) {
+				baseline = verticalOffset + line.height*line.baseline/naturalHeight
+			} else if primary != nil && primary.Upem() != 0 && primary != line.runs[0].Face {
+				if metrics, ok := primary.FontHExtents(); ok {
+					em := style.fontSize * scene.scale / float64(primary.Upem())
+					baseline = verticalOffset + (line.height+float64(metrics.Ascender+metrics.Descender)*em)/2
+					if style.hasLineHeight {
+						baseline += max(0, line.height-style.lineHeight*scene.scale) / 2
+					}
+				}
+			}
+		}
+		// 在逻辑坐标内对齐字形基线，使各导出倍率采用相同的行内位置。
+		lines[i].baseline = math.Round(baseline/scene.scale)*scene.scale + window.offset.y
+		if window.textInk {
+			addLineInk(&ink, lines[i], textLineX(node, line, scene.scale))
+		}
+		verticalOffset += line.height
+	}
+	// 单独切文字时，原点和输出尺寸由塑形后的字形几何决定。画板内仍使用排版行盒。
+	if ink.set {
+		w, h := math.Ceil(ink.max.x-ink.min.x), math.Ceil(ink.max.y-ink.min.y)
+		if !isFinitePositive(w) || !isFinitePositive(h) || max(w, h) > 32768 || w*h > goTextMaxPixels {
+			return nil, errors.New("文字切图尺寸无效或过大")
+		}
+		width, height = int(w), int(h)
+	}
+	canvas := image.NewNRGBA(image.Rect(0, 0, width, height))
+	samples := glyphSampling{grid: 1, levels: 255}
+	// 单块导出会先以两倍分辨率采样，再合并每个输出像素的覆盖率。
+	if (window.textInk || !window.canvas.Empty()) && max(width, height, window.canvas.Dx(), window.canvas.Dy()) <= 2*filterTileSize {
+		samples.grid = 2
+	} else if window.textInk {
+		samples.levels = 256
+	}
 	for _, line := range lines {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		baseline := verticalOffset + line.baseline + (line.height-scene.textNaturalLineHeight(line))/2
-		if err := drawTextLine(canvas, line, node, styles, baseline, scene.scale); err != nil {
+		if err := drawTextLine(canvas, line, node, styles, window.offset.x-ink.min.x, line.baseline-ink.min.y, scene.scale, samples); err != nil {
 			return nil, err
 		}
-		verticalOffset += line.height
 	}
 	return canvas, nil
+}
+
+func addLineInk(bounds *pathBounds, line goTextLine, x float64) {
+	for _, run := range line.runs {
+		for _, glyph := range run.Glyphs {
+			if glyph.Width != 0 && glyph.Height != 0 {
+				left := x + (float64(glyph.XOffset)+float64(glyph.XBearing))/64
+				top := line.baseline - (float64(glyph.YOffset)+float64(glyph.YBearing))/64
+				width, height := float64(glyph.Width)/64, float64(glyph.Height)/64
+				if run.Face != nil && run.Face.Upem() != 0 {
+					if ext, ok := run.Face.GlyphExtents(glyph.GlyphID); ok {
+						unit := float64(run.Size) / (64 * float64(run.Face.Upem()))
+						left = x + float64(glyph.XOffset)/64 + float64(ext.XBearing)*unit
+						top = line.baseline - float64(glyph.YOffset)/64 - float64(ext.YBearing)*unit
+						width, height = float64(ext.Width)*unit, float64(ext.Height)*unit
+					}
+				}
+				bounds.add(pathPoint{left, top})
+				bounds.add(pathPoint{left + width, top - height})
+			}
+			x += glyphAdvance(run, glyph)
+		}
+	}
 }
 
 func (cache *goFontCache) init() {
@@ -551,6 +630,10 @@ func (scene *kiwiScene) layoutTextParagraphs(
 	fontMaps map[string]*fontscan.FontMap,
 ) ([]goTextLine, bool, error) {
 	maxWidth := textFixed(node.Size.X * scene.scale)
+	if node.TextAutoResize == "WIDTH_AND_HEIGHT" {
+		// 自动宽度量化到逻辑像素，给字形 advance 留出不足一个逻辑像素的舍入余量。
+		maxWidth = textFixed((node.Size.X + 1) * scene.scale)
+	}
 	allLines := make([]goTextLine, 0, len(paragraphs))
 	remaining := int(node.MaxLines)
 	limitedLines := remaining > 0
@@ -763,8 +846,8 @@ func (scene *kiwiScene) textNaturalLineHeight(line goTextLine) float64 {
 	return float64(ascent-descent) / 64
 }
 
-func drawTextLine(canvas *image.NRGBA, line goTextLine, node *KiwiNode, styles []goTextStyle, baseline, scale float64) error {
-	width := float64(canvas.Bounds().Dx())
+func textLineX(node *KiwiNode, line goTextLine, scale float64) float64 {
+	width := math.Round(node.Size.X * scale)
 	total := 0.0
 	for _, output := range line.runs {
 		total += float64(output.Advance) / 64
@@ -777,10 +860,15 @@ func drawTextLine(canvas *image.NRGBA, line goTextLine, node *KiwiNode, styles [
 	case "RIGHT", "END":
 		x = width - total
 	}
+	return x
+}
+
+func drawTextLine(canvas *image.NRGBA, line goTextLine, node *KiwiNode, styles []goTextStyle, shiftX, baseline, scale float64, samples glyphSampling) error {
+	x := textLineX(node, line, scale) + shiftX
 	for _, output := range line.runs {
 		style := styles[min(len(styles)-1, max(0, line.start+output.Runes.Offset))]
 		paints := sceneTextPaints(node, style)
-		if err := drawShapedOutput(canvas, output, x, baseline, style, paints); err != nil {
+		if err := drawShapedOutput(canvas, output, x, baseline, paints, node, scale, samples); err != nil {
 			return err
 		}
 		if strings.Contains(strings.ToUpper(style.decoration), "UNDERLINE") {
@@ -789,53 +877,55 @@ func drawTextLine(canvas *image.NRGBA, line goTextLine, node *KiwiNode, styles [
 		if strings.Contains(strings.ToUpper(style.decoration), "STRIKE") {
 			drawTextDecoration(canvas, x, x+float64(output.Advance)/64, baseline-style.fontSize*scale*0.3, style, paints, canvas.Bounds().Dx())
 		}
-		x += float64(output.Advance) / 64
+		for _, glyph := range output.Glyphs {
+			x += glyphAdvance(output, glyph)
+		}
 	}
 	return nil
 }
 
-func drawShapedOutput(canvas *image.NRGBA, output shaping.Output, x, baseline float64, style goTextStyle, paints []KiwiPaint) error {
+func drawShapedOutput(canvas *image.NRGBA, output shaping.Output, x, baseline float64, paints []KiwiPaint, node *KiwiNode, scale float64, samples glyphSampling) error {
 	if output.Face == nil || output.Size == 0 {
 		return errors.New("塑形结果缺少字体")
 	}
 	pixelScale := float64(output.Size) / 64 / float64(output.Face.Upem())
 	for _, glyph := range output.Glyphs {
 		if glyph.GlyphID == 0 || (glyph.Width == 0 && glyph.Height == 0) {
-			x += float64(glyph.Advance) / 64
+			x += glyphAdvance(output, glyph)
 			continue
 		}
 		dotX := x + float64(glyph.XOffset)/64
 		dotY := baseline - float64(glyph.YOffset)/64
-		if err := drawGlyphData(canvas, output.Face.GlyphData(glyph.GlyphID), glyph, output, dotX, dotY, pixelScale, paints); err != nil {
+		if err := drawGlyphData(canvas, output.Face.GlyphData(glyph.GlyphID), glyph, output, dotX, dotY, pixelScale, paints, node, scale, samples); err != nil {
 			return err
 		}
-		x += float64(glyph.Advance) / 64
+		x += glyphAdvance(output, glyph)
 	}
 	return nil
 }
 
-func drawGlyphData(canvas *image.NRGBA, data tfont.GlyphData, glyph shaping.Glyph, output shaping.Output, originX, originY, scale float64, paints []KiwiPaint) error {
+func drawGlyphData(canvas *image.NRGBA, data tfont.GlyphData, glyph shaping.Glyph, output shaping.Output, originX, originY, scale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
 	switch value := data.(type) {
 	case tfont.GlyphOutline:
-		return drawGlyphOutline(canvas, value, originX, originY, scale, paints, output)
+		return drawGlyphOutline(canvas, value, originX, originY, scale, paints, node, sceneScale, samples)
 	case tfont.GlyphBitmap:
 		if value.Outline != nil {
-			if err := drawGlyphOutline(canvas, *value.Outline, originX, originY, scale, paints, output); err == nil {
+			if err := drawGlyphOutline(canvas, *value.Outline, originX, originY, scale, paints, node, sceneScale, samples); err == nil {
 				return nil
 			}
 		}
 		if err := drawGlyphBitmap(canvas, value, glyph, output, originX, originY); err != nil {
-			drawMissingGlyph(canvas, glyph, output, originX, originY, paints)
+			drawMissingGlyph(canvas, glyph, output, originX, originY, paints, node, sceneScale)
 		}
 		return nil
 	case tfont.GlyphSVG:
 		if value.Outline.Segments != nil {
-			return drawGlyphOutline(canvas, value.Outline, originX, originY, scale, paints, output)
+			return drawGlyphOutline(canvas, value.Outline, originX, originY, scale, paints, node, sceneScale, samples)
 		}
-		drawMissingGlyph(canvas, glyph, output, originX, originY, paints)
+		drawMissingGlyph(canvas, glyph, output, originX, originY, paints, node, sceneScale)
 		return nil
 	default:
-		drawMissingGlyph(canvas, glyph, output, originX, originY, paints)
+		drawMissingGlyph(canvas, glyph, output, originX, originY, paints, node, sceneScale)
 		return nil
 	}
 }
@@ -874,7 +964,7 @@ func drawGlyphBitmap(canvas *image.NRGBA, bitmap tfont.GlyphBitmap, glyph shapin
 	}
 	scaled := image.NewNRGBA(rect)
 	ximage.CatmullRom.Scale(scaled, scaled.Bounds(), source, source.Bounds().Add(sourcePoint), draw.Over, nil)
-	draw.Draw(canvas, rect, scaled, image.Point{}, draw.Over)
+	draw.Draw(canvas, rect, scaled, rect.Min, draw.Over)
 	return nil
 }
 
@@ -897,7 +987,7 @@ func decodeGlyphBitmap(bitmap tfont.GlyphBitmap) image.Image {
 	return result
 }
 
-func drawMissingGlyph(canvas *image.NRGBA, glyph shaping.Glyph, output shaping.Output, originX, originY float64, paints []KiwiPaint) {
+func drawMissingGlyph(canvas *image.NRGBA, glyph shaping.Glyph, output shaping.Output, originX, originY float64, paints []KiwiPaint, node *KiwiNode, scale float64) {
 	em := float64(output.Size) / 64
 	width := em * 0.55
 	height := em * 0.72
@@ -923,10 +1013,10 @@ func drawMissingGlyph(canvas *image.NRGBA, glyph shaping.Glyph, output shaping.O
 			}
 		}
 	}
-	drawTextMask(canvas, mask, rect.Min, paints, output)
+	drawTextMask(canvas, mask, rect.Min, paints, node, scale)
 }
 
-func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, originY, scale float64, paints []KiwiPaint, output shaping.Output) error {
+func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, originY, scale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
 	if len(outline.Segments) == 0 {
 		return nil
 	}
@@ -952,55 +1042,18 @@ func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, 
 		return nil
 	}
 	mask := image.NewAlpha(image.Rect(0, 0, right-left, bottom-top))
-	rasterizer := vector.NewRasterizer(mask.Bounds().Dx(), mask.Bounds().Dy())
-	hasContour := false
-	for _, segment := range outline.Segments {
-		points := segment.ArgsSlice()
-		if len(points) == 0 {
-			continue
-		}
-		first := transformTextPoint(points[0], originX-float64(left), originY-float64(top), scale)
-		switch segment.Op {
-		case ot.SegmentOpMoveTo:
-			if hasContour {
-				rasterizer.ClosePath()
-			}
-			rasterizer.MoveTo(first.x, first.y)
-			hasContour = true
-		case ot.SegmentOpLineTo:
-			rasterizer.LineTo(first.x, first.y)
-		case ot.SegmentOpQuadTo:
-			if len(points) == 2 {
-				second := transformTextPoint(points[1], originX-float64(left), originY-float64(top), scale)
-				rasterizer.QuadTo(first.x, first.y, second.x, second.y)
-			}
-		case ot.SegmentOpCubeTo:
-			if len(points) == 3 {
-				second := transformTextPoint(points[1], originX-float64(left), originY-float64(top), scale)
-				third := transformTextPoint(points[2], originX-float64(left), originY-float64(top), scale)
-				rasterizer.CubeTo(first.x, first.y, second.x, second.y, third.x, third.y)
-			}
-		}
+	edges, err := glyphEdges(outline, pathPoint{originX - float64(left), originY - float64(top)}, scale, samples.grid)
+	if err != nil {
+		return err
 	}
-	if hasContour {
-		rasterizer.ClosePath()
+	if err := sampleGlyph(mask, edges, samples); err != nil {
+		return err
 	}
-	white := image.NewUniform(color.Alpha{255})
-	rasterizer.Draw(mask, mask.Bounds(), white, image.Point{})
-	drawTextMask(canvas, mask, image.Pt(left, top), paints, output)
+	drawTextMask(canvas, mask, image.Pt(left, top), paints, node, sceneScale)
 	return nil
 }
 
-type textPoint struct {
-	x float32
-	y float32
-}
-
-func transformTextPoint(point ot.SegmentPoint, originX, originY, scale float64) textPoint {
-	return textPoint{x: float32(originX + float64(point.X)*scale), y: float32(originY - float64(point.Y)*scale)}
-}
-
-func drawTextMask(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, paints []KiwiPaint, output shaping.Output) {
+func drawTextMask(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, paints []KiwiPaint, node *KiwiNode, scale float64) {
 	if len(paints) == 0 {
 		paints = []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 0, G: 0, B: 0, A: 1}, Visible: true, HasVisible: true, Opacity: 1, HasOpacity: true}}
 	}
@@ -1018,9 +1071,9 @@ func drawTextMask(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, pa
 			if paint.Color == nil {
 				continue
 			}
-			drawMaskColor(canvas, mask, offset, textPaintColor(*paint.Color, opacity))
+			drawMaskColor(canvas, mask, offset, *paint.Color, opacity)
 		case "GRADIENT_LINEAR", "GRADIENT_RADIAL":
-			drawMaskGradient(canvas, mask, offset, paint, opacity, output)
+			drawMaskGradient(canvas, mask, offset, paint, node, scale)
 		}
 	}
 }
@@ -1050,7 +1103,10 @@ func textEmbeddedAlpha(value float64) bool {
 	return value > 0 && value < 1
 }
 
-func drawMaskColor(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, value color.NRGBA) {
+func drawMaskColor(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, fill KiwiColor, opacity float64) {
+	red, green, blue := normalizeKiwiRGB(fill)
+	value := color.NRGBA{R: paintClampByte(red), G: paintClampByte(green), B: paintClampByte(blue)}
+	strength := float64(float32(textPaintAlpha(fill, opacity)))
 	for y := 0; y < mask.Bounds().Dy(); y++ {
 		for x := 0; x < mask.Bounds().Dx(); x++ {
 			alpha := mask.AlphaAt(x, y).A
@@ -1062,25 +1118,23 @@ func drawMaskColor(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, v
 				continue
 			}
 			source := value
-			source.A = uint8(uint16(source.A) * uint16(alpha) / 255)
+			source.A = byte(math.Round(float64(alpha) * strength))
 			canvas.SetNRGBA(px, py, goTextBlendNRGBA(canvas.NRGBAAt(px, py), source))
 		}
 	}
 }
 
-func drawMaskGradient(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, paint KiwiPaint, opacity float64, output shaping.Output) {
+func drawMaskGradient(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, paint KiwiPaint, node *KiwiNode, scale float64) {
 	stops := paint.Stops
 	if len(stops) < 2 {
 		if paint.Color != nil {
-			drawMaskColor(canvas, mask, offset, textPaintColor(*paint.Color, opacity))
+			drawMaskColor(canvas, mask, offset, *paint.Color, textPaintOpacity(paint))
 		}
 		return
 	}
-	start, end := textGradientPoints(&paint)
-	dx, dy := end.X-start.X, end.Y-start.Y
-	lengthSquared := dx*dx + dy*dy
-	if lengthSquared <= 0 || math.IsNaN(lengthSquared) {
-		drawMaskColor(canvas, mask, offset, textPaintColor(stops[0].Color, opacity))
+	source, err := makeFillSource(paint, node)
+	if err != nil || source.ramp == nil {
+		drawMaskColor(canvas, mask, offset, stops[0].Color, textPaintOpacity(paint))
 		return
 	}
 	for y := 0; y < mask.Bounds().Dy(); y++ {
@@ -1090,57 +1144,26 @@ func drawMaskGradient(canvas *image.NRGBA, mask *image.Alpha, offset image.Point
 				continue
 			}
 			px, py := offset.X+x, offset.Y+y
-			t := ((float64(px)-start.X)*dx + (float64(py)-start.Y)*dy) / lengthSquared
-			t = math.Max(0, math.Min(1, t))
-			value := textGradientAt(stops, t, opacity)
-			value.A = uint8(uint16(value.A) * uint16(alpha) / 255)
-			canvas.SetNRGBA(px, py, goTextBlendNRGBA(canvas.NRGBAAt(px, py), value))
+			red, green, blue, opacity := source.sample((float64(px)+0.5)/scale, (float64(py)+0.5)/scale)
+			blendNRGBA(canvas, px, py, red, green, blue, opacity*float64(alpha)/255)
 		}
 	}
 }
 
-func textGradientPoints(paint *KiwiPaint) (KiwiVec2, KiwiVec2) {
-	if paint.Transform == nil {
-		return KiwiVec2{X: 0, Y: 0}, KiwiVec2{X: 1, Y: 0}
-	}
-	matrix := paint.Transform
-	return KiwiVec2{X: matrix.M02, Y: matrix.M12}, KiwiVec2{X: matrix.M00 + matrix.M02, Y: matrix.M10 + matrix.M12}
-}
-
-func textGradientAt(stops []KiwiColorStop, position, opacity float64) color.NRGBA {
-	position = math.Max(0, math.Min(1, position))
-	for index := 1; index < len(stops); index++ {
-		if position > stops[index].Position && index+1 < len(stops) {
-			continue
-		}
-		left, right := stops[index-1], stops[index]
-		span := right.Position - left.Position
-		if span <= 0 {
-			return textPaintColor(right.Color, opacity)
-		}
-		ratio := math.Max(0, math.Min(1, (position-left.Position)/span))
-		return textPaintColor(KiwiColor{
-			R: left.Color.R + (right.Color.R-left.Color.R)*ratio,
-			G: left.Color.G + (right.Color.G-left.Color.G)*ratio,
-			B: left.Color.B + (right.Color.B-left.Color.B)*ratio,
-			A: left.Color.A + (right.Color.A-left.Color.A)*ratio,
-		}, opacity)
-	}
-	return textPaintColor(stops[len(stops)-1].Color, opacity)
-}
-
-func textPaintColor(value KiwiColor, opacity float64) color.NRGBA {
-	red, green, blue := normalizeKiwiRGB(value)
+func textPaintAlpha(value KiwiColor, opacity float64) float64 {
 	alpha := value.A
 	if alpha > 1 {
 		alpha /= 255
 	}
-	alpha = math.Max(0, math.Min(1, alpha))
 	if opacity > 1 {
 		opacity /= 255
 	}
-	opacity = math.Max(0, math.Min(1, opacity))
-	return color.NRGBA{R: paintClampByte(red), G: paintClampByte(green), B: paintClampByte(blue), A: paintClampByte(255 * alpha * opacity)}
+	return paintClamp01(alpha) * paintClamp01(opacity)
+}
+
+func textPaintColor(value KiwiColor, opacity float64) color.NRGBA {
+	red, green, blue := normalizeKiwiRGB(value)
+	return color.NRGBA{R: paintClampByte(red), G: paintClampByte(green), B: paintClampByte(blue), A: paintClampByte(255 * textPaintAlpha(value, opacity))}
 }
 
 func goTextBlendNRGBA(destination, source color.NRGBA) color.NRGBA {

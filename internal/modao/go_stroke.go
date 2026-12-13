@@ -81,8 +81,8 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 	if len(node.StrokeGeometry) == 1 {
 		return scene.pathMask(ctx, node, node.StrokeGeometry[0])
 	}
-	if len(node.StrokeGeometry) > 1 || len(node.DashPattern) > 0 {
-		return nil, 0, 0, fmt.Errorf("%w：多路径或虚线描边", ErrGoRenderUnsupported)
+	if len(node.StrokeGeometry) > 1 || (mask != nil && len(node.DashPattern) > 0) {
+		return nil, 0, 0, fmt.Errorf("%w：多路径或闭合形状虚线描边", ErrGoRenderUnsupported)
 	}
 	weight := node.StrokeWeight
 	if !node.HasStrokeWeight && weight == 0 {
@@ -137,9 +137,15 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 	if !bounds.set {
 		return nil, 0, 0, errors.New("描边路径为空")
 	}
+	if len(node.DashPattern) > 0 {
+		edges, err = dashedEdges(ctx, edges, node.DashPattern)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
 	left, top = bounds.min.x-weight/2, bounds.min.y-weight/2
 	right, bottom := bounds.max.x+weight/2, bounds.max.y+weight/2
-	if node.Type == "LINE" && node.Size.Y == 0 && node.StrokeCap != "ROUND" && node.StrokeCap != "SQUARE" {
+	if (node.Type == "LINE" || len(node.DashPattern) > 0) && node.Size.Y == 0 && node.StrokeCap != "ROUND" && node.StrokeCap != "SQUARE" {
 		left, right = 0, node.Size.X
 	}
 	width, height := math.Ceil((right-left)*scene.scale), math.Ceil((bottom-top)*scene.scale)
@@ -168,7 +174,18 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 		for y := loY; y < hiY; y++ {
 			for x := loX; x < hiX; x++ {
 				px, py := float64(x)+0.5-x0, float64(y)+0.5-y0
-				along := min(1.0, max(0.0, (px*dx+py*dy)/length))
+				along := (px*dx + py*dy) / length
+				if len(node.DashPattern) > 0 && node.StrokeCap != "ROUND" {
+					extension := 0.0
+					if node.StrokeCap == "SQUARE" {
+						extension = radius / math.Sqrt(length)
+					}
+					if along < -extension || along >= 1+extension {
+						continue
+					}
+				} else {
+					along = min(1.0, max(0.0, along))
+				}
 				coverage := min(1.0, max(0.0, radius+0.5-math.Hypot(px-along*dx, py-along*dy)), weight*scene.scale)
 				offset := y*mask.Stride + x
 				mask.Pix[offset] = max(mask.Pix[offset], paintClampByte(coverage*255))
@@ -176,4 +193,46 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 		}
 	}
 	return mask, left, top, nil
+}
+
+// 先在逻辑坐标中按弧长切分，折线转角保留虚线相位，新的子路径从实段开始。
+func dashedEdges(ctx context.Context, edges []pathEdge, pattern []float64) ([]pathEdge, error) {
+	for _, length := range pattern {
+		if !isFinitePositive(length) {
+			return nil, errors.New("虚线长度必须是有限正数")
+		}
+	}
+	var result []pathEdge
+	var index, steps int
+	var remaining float64
+	for i, edge := range edges {
+		if i == 0 || edges[i-1].x1 != edge.x0 || edges[i-1].y1 != edge.y0 {
+			index, remaining = 0, pattern[0]
+		}
+		dx, dy := edge.x1-edge.x0, edge.y1-edge.y0
+		length := math.Hypot(dx, dy)
+		for pos := 0.0; pos < length; {
+			steps++
+			if steps > maxPathEdges {
+				return nil, fmt.Errorf("%w：虚线分段过多", ErrGoRenderUnsupported)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := min(length, pos+remaining)
+			if end <= pos {
+				return nil, errors.New("虚线步长过小")
+			}
+			if index%2 == 0 {
+				result = append(result, pathEdge{edge.x0 + dx*pos/length, edge.y0 + dy*pos/length, edge.x0 + dx*end/length, edge.y0 + dy*end/length})
+			}
+			remaining -= end - pos
+			if remaining <= 1e-9 {
+				index++
+				remaining = pattern[index%len(pattern)]
+			}
+			pos = end
+		}
+	}
+	return result, nil
 }

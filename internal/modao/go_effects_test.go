@@ -81,6 +81,11 @@ func TestApplyGoEffectsInnerShadowStaysInside(t *testing.T) {
 	if result.NRGBAAt(1, 1).A != 0 {
 		t.Fatalf("内阴影溢出到透明区域：%v", result.NRGBAAt(1, 1))
 	}
+	img.Pix[img.PixOffset(4, 4)+3] = 128
+	result, err = applyGoEffects(t.Context(), img, []KiwiEffect{shadow}, 1)
+	if err != nil || result.NRGBAAt(4, 4).A != 128 {
+		t.Fatalf("内阴影改变了半透明填充的透明度 %v", err)
+	}
 }
 
 func TestApplyGoEffectsLayerBlurAndInvisible(t *testing.T) {
@@ -190,6 +195,54 @@ func TestApplyGoEffectsShadowsUseNonZeroOrigin(t *testing.T) {
 	}
 	if outerResult.NRGBAAt(15, 25).A != 255 {
 		t.Fatal("非零原点前景位置错误")
+	}
+}
+
+func TestDropShadowCombinesAlphaBeforeQuantization(t *testing.T) {
+	source := image.NewNRGBA(image.Rect(0, 0, 10, 10))
+	for y := range 10 {
+		for x := range 10 {
+			source.Pix[source.PixOffset(x, y)+3] = 255
+		}
+	}
+	mask := effectAlphaMask(source)
+	candidate, err := expandPremultipliedMask(t.Context(), mask, 0, 25.5/255)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := expandPremultipliedMask(t.Context(), mask, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidate.Pix[candidate.PixOffset(4, 4)] != 26 || baseline.Pix[baseline.PixOffset(4, 4)] != 255 {
+		t.Fatalf("阴影透明度量化错误：候选 %d，原值 %d", candidate.Pix[candidate.PixOffset(4, 4)], baseline.Pix[baseline.PixOffset(4, 4)])
+	}
+	shadow := KiwiEffect{
+		Type:       effectDropShadow,
+		Color:      &KiwiColor{A: 25.5},
+		Radius:     0,
+		Offset:     &KiwiVec2{Y: 2},
+		HasVisible: true,
+		Visible:    true,
+	}
+	result, err := applyGoEffects(t.Context(), source, []KiwiEffect{shadow}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOutside := false
+	for y := result.Rect.Min.Y; y < result.Rect.Max.Y; y++ {
+		for x := result.Rect.Min.X; x < result.Rect.Max.X; x++ {
+			alpha := result.NRGBAAt(x, y).A
+			if alpha > 26 && alpha < 255 {
+				t.Fatalf("阴影透明度超过颜色 alpha：%v", result.NRGBAAt(x, y))
+			}
+			if y >= source.Rect.Max.Y && alpha == 26 {
+				foundOutside = true
+			}
+		}
+	}
+	if !foundOutside {
+		t.Fatal("偏移区域没有量化后的阴影")
 	}
 }
 

@@ -10,6 +10,78 @@ import (
 	"golang.org/x/image/font/gofont/goregular"
 )
 
+func TestTextCoverageBeforePaintOpacity(t *testing.T) {
+	mask := image.NewAlpha(image.Rect(0, 0, 5, 1))
+	copy(mask.Pix, []byte{0, 64, 128, 191, 255})
+	canvas := image.NewNRGBA(mask.Rect)
+	drawMaskColor(canvas, mask, image.Point{}, KiwiColor{A: 178.5}, 1)
+	for x, want := range []byte{0, 45, 90, 134, 178} {
+		if got := canvas.NRGBAAt(x, 0).A; got != want {
+			t.Fatalf("覆盖率 %d 的透明度为 %d，预期 %d", mask.Pix[x], got, want)
+		}
+	}
+}
+
+func TestGlyphSamplingKeepsCountersAndPartialEdges(t *testing.T) {
+	edges := []pathEdge{{0.125, 0, 0.125, 3}, {3, 3, 3, 0}, {1, 2, 1, 1}, {2, 1, 2, 2}}
+	for _, tc := range []struct {
+		grid int
+		edge byte
+	}{{1, 255}, {2, 223}} {
+		mask := image.NewAlpha(image.Rect(0, 0, 3, 3))
+		if err := sampleGlyph(mask, edges, glyphSampling{grid: tc.grid, levels: 255}); err != nil {
+			t.Fatal(err)
+		}
+		if mask.AlphaAt(0, 1).A != tc.edge || mask.AlphaAt(1, 1).A != 0 || mask.AlphaAt(2, 1).A != 255 {
+			t.Fatalf("采样倍率 %d 的字腔或边缘覆盖异常 %v", tc.grid, mask.Pix)
+		}
+	}
+}
+
+func TestRenderTextAtAppliesSubpixelOffsets(t *testing.T) {
+	node := &KiwiNode{
+		Size:       &KiwiVec2{X: 40, Y: 20},
+		FontSize:   14,
+		FontName:   &KiwiFontName{Family: "Go", Style: "Regular"},
+		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, G: 1, B: 1, A: 1}, HasVisible: true, Visible: true}},
+		TextData:   &KiwiTextData{Characters: "MCP"},
+	}
+	scene := testTextScene(t, 1)
+	scene.fonts.init()
+	base, err := scene.renderText(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shifted, err := scene.renderTextAt(t.Context(), node, renderWindow{offset: pathPoint{x: 1.5, y: 2.5}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	basePixels, shiftedPixels := 0, 0
+	for y := 0; y < base.Rect.Dy(); y++ {
+		for x := 0; x < base.Rect.Dx(); x++ {
+			if base.NRGBAAt(x, y).A > 0 {
+				basePixels++
+			}
+			if shifted.NRGBAAt(x, y).A > 0 {
+				shiftedPixels++
+				if x < 1 || y < 2 {
+					t.Fatalf("文字未应用正向局部位移 (%d,%d)", x, y)
+				}
+			}
+		}
+	}
+	if basePixels == 0 || shiftedPixels == 0 {
+		t.Fatalf("位移后字形数量异常 %d -> %d", basePixels, shiftedPixels)
+	}
+	ink, err := scene.renderTextAt(t.Context(), node, renderWindow{textInk: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Rect != image.Rect(0, 0, 40, 20) || ink.Rect.Dx() >= 40 || ink.Rect.Dy() >= 20 || ink.Rect.Empty() {
+		t.Fatalf("排版框或字形边界错误 %v %v", base.Rect, ink.Rect)
+	}
+}
+
 func TestTextStyledRunesUsesUTF16StyleOffsets(t *testing.T) {
 	node := &KiwiNode{
 		FontSize: 18,

@@ -146,7 +146,13 @@ func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint Kiw
 		for x := 0; x < width; x++ {
 			offset := layer.PixOffset(x, y)
 			maskAlpha := float64(mask.AlphaAt(x, y).A) / 255
-			layer.Pix[offset+3] = paintImageAlphaByte(float64(layer.Pix[offset+3]) * maskAlpha * opacity)
+			alpha := paintImageAlphaByte(float64(layer.Pix[offset+3]) * maskAlpha * opacity)
+			layer.Pix[offset+3] = alpha
+			if alpha == 0 {
+				layer.Pix[offset] = 0
+				layer.Pix[offset+1] = 0
+				layer.Pix[offset+2] = 0
+			}
 		}
 	}
 	return layer, nil
@@ -283,7 +289,8 @@ func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA,
 	}
 	hasCropTransform := transform.M00 != 1 || transform.M01 != 0 || transform.M02 != 0 ||
 		transform.M10 != 0 || transform.M11 != 1 || transform.M12 != 0
-	if mode == "STRETCH" {
+	// Kiwi 的 scale 是平铺单元倍率。FILL 和 FIT 根据目标边框确定实际缩放。
+	if mode != "TILE" {
 		scale = 1
 	}
 	layer := image.NewNRGBA(image.Rect(0, 0, width, height))
