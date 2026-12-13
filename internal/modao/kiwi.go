@@ -441,6 +441,10 @@ func ParseKiwiBinarySchema(raw []byte) (*KiwiSchema, error) {
 // UnwrapPixsoFrame detects Modao/Pixso binary framing ("pixso-kw" / "pix-flat" v1/v2/v3)
 // and decompresses ZSTD payloads in pure Go.
 func UnwrapPixsoFrame(raw []byte) ([]byte, error) {
+	return unwrapPixsoFrame(raw, nil)
+}
+
+func unwrapPixsoFrame(raw, buffer []byte) ([]byte, error) {
 	if len(raw) < 10 {
 		return raw, nil
 	}
@@ -461,7 +465,7 @@ func UnwrapPixsoFrame(raw []byte) ([]byte, error) {
 		tag := string(raw[11:15])
 		payload := raw[off:]
 		if tag == "ZSTD" {
-			return decompressZstd(payload)
+			return decompressZstdInto(payload, buffer)
 		}
 		return payload, nil
 	case 2:
@@ -475,7 +479,7 @@ func UnwrapPixsoFrame(raw []byte) ([]byte, error) {
 		tag := string(raw[11 : 11+tagLen])
 		payload := raw[11+tagLen:]
 		if tag == "compress:zstd" {
-			return decompressZstd(payload)
+			return decompressZstdInto(payload, buffer)
 		}
 		return payload, nil
 	case 1:
@@ -491,7 +495,7 @@ var (
 	zstdDecErr  error
 )
 
-func decompressZstd(src []byte) ([]byte, error) {
+func decompressZstdInto(src, buffer []byte) ([]byte, error) {
 	zstdDecOnce.Do(func() {
 		zstdDec, zstdDecErr = zstd.NewReader(nil,
 			zstd.WithDecoderConcurrency(0),
@@ -501,7 +505,7 @@ func decompressZstd(src []byte) ([]byte, error) {
 	if zstdDecErr != nil {
 		return nil, zstdDecErr
 	}
-	return zstdDec.DecodeAll(src, nil)
+	return zstdDec.DecodeAll(src, buffer)
 }
 
 func (s *KiwiSchema) skipValueDef(bb *KiwiByteBuffer, typeIdx int, def *kiwiTypeDef) error {
@@ -1187,6 +1191,10 @@ func (s *KiwiSchema) DecodePixsoMsg(data []byte) (*KiwiMsg, error) {
 }
 
 func (s *KiwiSchema) decodeMessage(data []byte, offsets *[]int) (*KiwiMsg, error) {
+	return s.decodeIndexedMessage(data, offsets, nil)
+}
+
+func (s *KiwiSchema) decodeIndexedMessage(data []byte, offsets *[]int, selection *nodeSelection) (*KiwiMsg, error) {
 	def := s.ByName["PixsoMsg"]
 	if def == nil {
 		return nil, errors.New("Kiwi schema 缺少 PixsoMsg")
@@ -1237,6 +1245,19 @@ func (s *KiwiSchema) decodeMessage(data []byte, offsets *[]int) (*KiwiMsg, error
 			}
 			if int(n) > len(data)-bb.pos {
 				return nil, ioErrBounds("pixsoNodes")
+			}
+			if selection != nil && bb.pos == selection.start {
+				msg.Nodes = make([]*KiwiNode, 0, len(selection.positions))
+				for _, pos := range selection.positions {
+					bb.pos = pos
+					node, err := s.decodeNode(bb)
+					if err != nil {
+						return nil, err
+					}
+					msg.Nodes = append(msg.Nodes, node)
+				}
+				bb.pos = selection.end
+				continue
 			}
 			if offsets != nil {
 				*offsets = make([]int, n+1)

@@ -269,7 +269,35 @@ func validatePNGAndDecode(raw []byte, expectedWidth, expectedHeight int) (PNGInf
 	if err != nil {
 		return info, nil, fmt.Errorf("IDAT zlib 头无效：%w", err)
 	}
-	inflated, readErr := io.Copy(io.Discard, io.LimitReader(zr, expectedInflated+1))
+	var unfiltered *image.NRGBA
+	var inflated int64
+	var readErr error
+	if colorType == 6 && bitDepth == 8 && interlace == 0 && !sawPLTE {
+		var filter [1]byte
+		for row := range info.Height {
+			if _, readErr = io.ReadFull(zr, filter[:]); readErr != nil {
+				break
+			}
+			inflated++
+			if filter[0] != 0 {
+				unfiltered = nil
+				break
+			}
+			if unfiltered == nil {
+				unfiltered = image.NewNRGBA(image.Rect(0, 0, info.Width, info.Height))
+			}
+			stride := unfiltered.Stride
+			if _, readErr = io.ReadFull(zr, unfiltered.Pix[row*stride:(row+1)*stride]); readErr != nil {
+				break
+			}
+			inflated += int64(stride)
+		}
+	}
+	if unfiltered == nil && readErr == nil {
+		remaining, err := io.Copy(io.Discard, io.LimitReader(zr, expectedInflated-inflated+1))
+		inflated += remaining
+		readErr = err
+	}
 	if readErr != nil {
 		_ = zr.Close()
 		return info, nil, fmt.Errorf("IDAT 解压失败：%w", readErr)
@@ -301,6 +329,10 @@ func validatePNGAndDecode(raw []byte, expectedWidth, expectedHeight int) (PNGInf
 		return info, nil, fmt.Errorf("IDAT 解压后 %d 字节，期望 %d", inflated, expectedInflated)
 	}
 
+	if unfiltered != nil {
+		info.Inflated = true
+		return info, unfiltered, nil
+	}
 	decoded, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return info, nil, fmt.Errorf("PNG 完整解码失败：%w", err)

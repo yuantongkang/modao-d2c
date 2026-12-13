@@ -1,6 +1,7 @@
 package modao
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -156,14 +157,24 @@ func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left,
 			}
 			return result, ctx.Err()
 		}
+		var alpha [256]byte
+		for coverage := range alpha {
+			alpha[coverage] = paintClampByte(float64(coverage) * opacity)
+		}
 		for row := 0; row < bounds.Dy(); row++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			for col, coverage := range mask.Pix[row*mask.Stride : row*mask.Stride+bounds.Dx()] {
-				fill.A = paintClampByte(float64(coverage) * opacity)
-				if fill.A > 0 {
-					result.SetNRGBA(col, row, fill)
+			pixels := result.Pix[row*result.Stride : (row+1)*result.Stride]
+			line := mask.Pix[row*mask.Stride:][:bounds.Dx()]
+			if row > 0 && bytes.Equal(line, mask.Pix[(row-1)*mask.Stride:][:bounds.Dx()]) {
+				copy(pixels, result.Pix[(row-1)*result.Stride:])
+				continue
+			}
+			for col, coverage := range line {
+				if value := alpha[coverage]; value > 0 {
+					pixel := pixels[4*col : 4*col+4]
+					pixel[0], pixel[1], pixel[2], pixel[3] = fill.R, fill.G, fill.B, value
 				}
 			}
 		}
@@ -382,7 +393,7 @@ func paintClamp01(value float64) float64 {
 }
 
 func paintClamp(value, minimum, maximum float64) float64 {
-	return math.Max(minimum, math.Min(maximum, value))
+	return max(minimum, min(maximum, value))
 }
 
 func paintMix(start, end, fraction float64) float64 {

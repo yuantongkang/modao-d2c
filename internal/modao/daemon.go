@@ -81,6 +81,7 @@ type Daemon struct {
 	auth          *session.Document
 	tabs          map[string]*warmDocTab
 	nativePool    *NativeRenderPool
+	sliceIndex    sliceDecodeIndex
 	revMu         sync.Mutex
 	revCache      map[string]cachedRevEntry
 	lastActivity  time.Time
@@ -1284,11 +1285,16 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch RAM-cached KiwiDoc (<5ms): enables 100% zero-browser native Metal-GL slice export
 	// AND preloads subtree image hashes if Chrome fallback is ever needed.
-	docRes, docErr := FetchDocumentZeroBrowser(r.Context(), d.config, nil, shareURL, ZeroBrowserDocOptions{
+	docOptions := ZeroBrowserDocOptions{
 		Offline:       req.Offline,
 		NoCache:       req.NoCache,
 		PrecheckedRev: revPtr,
-	})
+	}
+	if req.Options.GoOnly && req.NoCache {
+		docOptions.Scope = sliceScope(req.Options)
+		docOptions.index = &d.sliceIndex
+	}
+	docRes, docErr := FetchDocumentZeroBrowser(r.Context(), d.config, nil, shareURL, docOptions)
 	if docErr != nil && (req.Options.GoOnly || req.Offline) {
 		d.errTotal.Add(1)
 		writeServiceJSON(w, http.StatusOK, DaemonSliceResponse{Error: docErr.Error(), DurationMS: time.Since(started).Milliseconds()})

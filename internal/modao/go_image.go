@@ -34,6 +34,16 @@ type goImageCache struct {
 	images map[string]goDecodedImage
 	mips   map[*image.NRGBA][]*image.RGBA
 	area   int64
+	limit  int64
+}
+
+var sharedImages = goImageCache{limit: 8 << 20}
+
+func (cache *goImageCache) pixelLimit() int64 {
+	if cache.limit > 0 {
+		return cache.limit
+	}
+	return goMaxCachedImagePixels
 }
 
 func (cache *goImageCache) get(key string) (*image.NRGBA, bool) {
@@ -48,7 +58,7 @@ func (cache *goImageCache) put(key string, pixels *image.NRGBA) {
 		return
 	}
 	area := int64(pixels.Rect.Dx()) * int64(pixels.Rect.Dy())
-	if area <= 0 || area > goMaxCachedImagePixels {
+	if area <= 0 || area > cache.pixelLimit() {
 		return
 	}
 	cache.mu.Lock()
@@ -56,8 +66,13 @@ func (cache *goImageCache) put(key string, pixels *image.NRGBA) {
 	if _, exists := cache.images[key]; exists {
 		return
 	}
-	if cache.area+area > goMaxCachedImagePixels {
-		return
+	if cache.area+area > cache.pixelLimit() {
+		if cache.limit == 0 {
+			return
+		}
+		clear(cache.images)
+		clear(cache.mips)
+		cache.area = 0
 	}
 	if cache.images == nil {
 		cache.images = make(map[string]goDecodedImage)
@@ -99,7 +114,7 @@ func (cache *goImageCache) mipmap(ctx context.Context, source *image.NRGBA, rati
 		}
 		current = blurResize(current, current.Rect.Dx()/2, current.Rect.Dy()/2, nil)
 		area := int64(current.Rect.Dx()) * int64(current.Rect.Dy())
-		if cacheable && i == len(layers) && cache.area+area <= goMaxCachedImagePixels {
+		if cacheable && i == len(layers) && cache.area+area <= cache.pixelLimit() {
 			layers = append(layers, current)
 			cache.mips[source] = layers
 			cache.area += area
@@ -211,7 +226,7 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 			if cached, ok := scene.images.get(blobKey); ok {
 				return cached, nil
 			}
-			decoded, err := decodeGoImage(ctx, blob)
+			decoded, err := decodeSharedImage(ctx, blobKey, blob)
 			if err == nil {
 				scene.images.put(blobKey, decoded)
 				return decoded, nil
@@ -229,8 +244,10 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 	if cached, ok := scene.images.get(cacheKey); ok {
 		return cached, nil
 	}
-	paths := EnsureCachedImages(ctx, scene.config, scene.auth, []string{hash}, scene.offline)
-	path := paths[hash]
+	path := scene.imagePaths[hash]
+	if path == "" {
+		path = EnsureCachedImages(ctx, scene.config, scene.auth, []string{hash}, scene.offline)[hash]
+	}
 	if path == "" {
 		return nil, fmt.Errorf("图片资源未缓存或下载失败：%s", hash)
 	}
@@ -238,12 +255,23 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 	if err != nil {
 		return nil, fmt.Errorf("读取图片资源 %s：%w", hash, err)
 	}
-	decoded, err := decodeGoImage(ctx, encoded)
+	decoded, err := decodeSharedImage(ctx, "blob:"+SHA256Bytes(encoded), encoded)
 	if err != nil {
 		return nil, fmt.Errorf("解码图片资源 %s：%w", hash, err)
 	}
 	scene.images.put(cacheKey, decoded)
 	return decoded, nil
+}
+
+func decodeSharedImage(ctx context.Context, key string, encoded []byte) (*image.NRGBA, error) {
+	if pixels, ok := sharedImages.get(key); ok {
+		return pixels, ctx.Err()
+	}
+	pixels, err := decodeGoImage(ctx, encoded)
+	if err == nil {
+		sharedImages.put(key, pixels)
+	}
+	return pixels, err
 }
 
 func decodeGoImage(ctx context.Context, encoded []byte) (*image.NRGBA, error) {
@@ -357,7 +385,14 @@ func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA,
 		if mode == "STRETCH" {
 			ratio = min(math.Abs(transform.M00)*sx, math.Abs(transform.M11)*sy)
 		}
-		texture, err = scene.images.mipmap(ctx, source, ratio)
+		cache := &scene.images
+		sharedImages.mu.Lock()
+		_, shared := sharedImages.mips[source]
+		sharedImages.mu.Unlock()
+		if shared {
+			cache = &sharedImages
+		}
+		texture, err = cache.mipmap(ctx, source, ratio)
 		if err != nil {
 			return nil, err
 		}

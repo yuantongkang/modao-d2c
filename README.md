@@ -77,7 +77,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | 方式 | 运行环境 | 说明 |
 | --- | --- | --- |
 | npm registry（推荐） | Node.js 22+（无需装 Go） | [查看 `@yuantongkang/modao-d2c`](https://www.npmjs.com/package/@yuantongkang/modao-d2c)；macOS 内置原生 Metal-GL 渲染组件 |
-| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.6.2` |
+| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.6.3` |
 | GitHub Actions 安装包 | 同 npm 安装 | 可从 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm` tarball 安装 |
 
 ```sh

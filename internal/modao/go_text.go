@@ -44,10 +44,11 @@ type goTextFontKey struct {
 
 // goFontCache is shared by a scene. Its zero value is ready for use.
 type goFontCache struct {
-	mu    sync.Mutex
-	faces map[goTextFontKey]*tfont.Face
-	files map[string]*tfont.Face
-	paths map[string]string
+	mu      sync.Mutex
+	faces   map[goTextFontKey]*tfont.Face
+	files   map[string]*tfont.Font
+	paths   map[string]string
+	sources map[textSourceKey]textSources
 }
 
 type goTextQuietLogger struct{}
@@ -117,7 +118,7 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 		return image.NewNRGBA(image.Rect(0, 0, width, height)), nil
 	}
 	runs := splitTextStyleRuns(styles)
-	fontMaps, err := scene.textFontMaps(ctx, node, runs)
+	fontMaps, err := scene.textFontMaps(ctx, node, runs, styledRunes)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +260,7 @@ func (cache *goFontCache) init() {
 		cache.faces = make(map[goTextFontKey]*tfont.Face)
 	}
 	if cache.files == nil {
-		cache.files = make(map[string]*tfont.Face)
+		cache.files = make(map[string]*tfont.Font)
 	}
 	if cache.paths == nil {
 		cache.paths = make(map[string]string)
@@ -437,7 +438,7 @@ func splitTextParagraphs(runes []rune) []goTextParagraph {
 	return paragraphs
 }
 
-func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs []goTextRun) (map[string]*fontscan.FontMap, error) {
+func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs []goTextRun, text []rune) (map[string]*fontscan.FontMap, error) {
 	paths, hints := scene.textFontSources(ctx, node)
 	maps := make(map[string]*fontscan.FontMap)
 	for _, run := range runs {
@@ -469,6 +470,9 @@ func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs [
 					alias.Family = family
 					fontMap.AddFace(face, location, alias)
 				}
+			}
+			if source.families[run.style.fontName.Family] && coversText(faces[0], text, node.MaxLines > 0) {
+				break
 			}
 		}
 		if !loaded {
@@ -516,9 +520,24 @@ func prioritizeTextFontSources(sources []goTextFontSource, families []string) []
 	return ordered
 }
 
+func coversText(face *tfont.Face, text []rune, ellipsis bool) bool {
+	for _, char := range text {
+		if _, covered := face.NominalGlyph(char); !covered && char != '\n' && char != '\r' {
+			return false
+		}
+	}
+	if ellipsis {
+		_, ok := face.NominalGlyph('…')
+		return ok
+	}
+	return true
+}
+
+var familyKeyReplacer = strings.NewReplacer(" ", "", "-", "", "_", "")
+
 func textFamilyKey(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
-	return strings.NewReplacer(" ", "", "-", "", "_", "").Replace(value)
+	return familyKeyReplacer.Replace(value)
 }
 
 type goTextFontSource struct {
@@ -526,7 +545,34 @@ type goTextFontSource struct {
 	families map[string]bool
 }
 
+type textSourceKey struct {
+	name     KiwiFontName
+	metadata KiwiFontMetaData
+	weight   int
+}
+
+type textSources struct {
+	paths []goTextFontSource
+	hints []string
+}
+
 func (scene *kiwiScene) textFontSources(ctx context.Context, node *KiwiNode) ([]goTextFontSource, []string) {
+	if node.FontName == nil || len(node.TextData.FontMetaData) != 1 {
+		return scene.resolveTextSources(ctx, node)
+	}
+	key := textSourceKey{*node.FontName, node.TextData.FontMetaData[0], nodeTextWeight(node)}
+	if sources, ok := scene.fonts.sources[key]; ok {
+		return sources.paths, sources.hints
+	}
+	paths, hints := scene.resolveTextSources(ctx, node)
+	if scene.fonts.sources == nil {
+		scene.fonts.sources = make(map[textSourceKey]textSources)
+	}
+	scene.fonts.sources[key] = textSources{paths, hints}
+	return paths, hints
+}
+
+func (scene *kiwiScene) resolveTextSources(ctx context.Context, node *KiwiNode) ([]goTextFontSource, []string) {
 	var sources []goTextFontSource
 	index := make(map[string]int)
 	add := func(path string, families ...string) {
@@ -616,32 +662,10 @@ func (cache *goFontCache) cachedTextFaces(path string, weight int, style string)
 	cache.init()
 	base := cache.files[path]
 	if base == nil {
-		file, err := os.Open(path)
+		var err error
+		base, err = parsedFonts.load(path)
 		if err != nil {
 			return nil, err
-		}
-		faces, parseErr := tfont.ParseTTC(file)
-		_ = file.Close()
-		if parseErr != nil {
-			file, err = os.Open(path)
-			if err != nil {
-				return nil, err
-			}
-			face, singleErr := tfont.ParseTTF(file)
-			_ = file.Close()
-			if singleErr != nil {
-				return nil, parseErr
-			}
-			faces = []*tfont.Face{face}
-		}
-		for _, face := range faces {
-			if face != nil && face.Font != nil {
-				base = face
-				break
-			}
-		}
-		if base == nil {
-			return nil, errors.New("字体文件不含可用字形")
 		}
 		cache.files[path] = base
 	}
@@ -649,7 +673,7 @@ func (cache *goFontCache) cachedTextFaces(path string, weight int, style string)
 	if cached := cache.faces[key]; cached != nil {
 		return []*tfont.Face{cached}, nil
 	}
-	face := tfont.NewFace(base.Font)
+	face := tfont.NewFace(base)
 	face.SetVariations([]tfont.Variation{{Tag: ot.MustNewTag("wght"), Value: clampTextWeight(weight)}})
 	cache.faces[key] = face
 	return []*tfont.Face{face}, nil

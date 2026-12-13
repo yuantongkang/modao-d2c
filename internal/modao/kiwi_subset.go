@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/yuantongkang/modao-d2c/internal/securefs"
 )
@@ -34,6 +35,20 @@ func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]
 		}
 	}
 	var visit func(*KiwiNode)
+	var visitSymbol func(*KiwiSymbolData)
+	visitSymbol = func(symbol *KiwiSymbolData) {
+		if symbol == nil {
+			return
+		}
+		if !symbol.SymbolID.IsZero() {
+			visit(doc.ByID[symbol.SymbolID.String()])
+		}
+		for _, override := range symbol.SymbolOverrides {
+			if override != nil {
+				visitSymbol(override.SymbolData)
+			}
+		}
+	}
 	visit = func(node *KiwiNode) {
 		if node == nil || nodes[node] {
 			return
@@ -56,9 +71,7 @@ func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]
 				}
 			}
 		}
-		if node.SymbolData != nil && !node.SymbolData.SymbolID.IsZero() {
-			visit(doc.ByID[node.SymbolData.SymbolID.String()])
-		}
+		visitSymbol(node.SymbolData)
 		for _, style := range []KiwiGUID{node.InheritTextStyle, node.InheritFillStyle} {
 			if !style.IsZero() {
 				visit(doc.ByID[style.String()])
@@ -177,7 +190,75 @@ func (scope KiwiScope) decode(schema *KiwiSchema, data []byte) *KiwiDoc {
 	return doc
 }
 
+type nodeSelection struct {
+	start, end int
+	positions  []int
+	frameSize  int
+}
+
+type sliceDecodeIndex struct {
+	mu           sync.Mutex
+	digest, root string
+	schema       *KiwiSchema
+	selection    *nodeSelection
+}
+
+func (index *sliceDecodeIndex) decode(schema *KiwiSchema, raw []byte, digest string, scope *KiwiScope) (*KiwiDoc, error) {
+	root := scope.Roots[0]
+	index.mu.Lock()
+	var selection *nodeSelection
+	if index.digest == digest && index.root == root && index.schema == schema {
+		selection = index.selection
+	}
+	index.mu.Unlock()
+	var buffer []byte
+	if selection != nil {
+		buffer = make([]byte, 0, selection.frameSize)
+	}
+	data, err := unwrapPixsoFrame(raw, buffer)
+	if err != nil {
+		return nil, err
+	}
+	if selection != nil {
+		msg, err := schema.decodeIndexedMessage(data, nil, selection)
+		if err != nil {
+			return nil, err
+		}
+		return BuildKiwiDoc(schema.Version, msg), nil
+	}
+	var offsets []int
+	msg, err := schema.decodeMessage(data, &offsets)
+	if err != nil {
+		return nil, err
+	}
+	doc := BuildKiwiDoc(schema.Version, msg)
+	if doc.ByID[root] == nil || len(offsets) != len(doc.Nodes)+1 {
+		return doc, nil
+	}
+	nodes, _ := scope.selectNodes(doc)
+	selection = &nodeSelection{start: offsets[0], end: offsets[len(doc.Nodes)], frameSize: len(data)}
+	for offset, node := range doc.Nodes {
+		if node.Phase != "REMOVED" && doc.ByID[node.ID()] != node {
+			return doc, nil
+		}
+		if nodes[node] {
+			selection.positions = append(selection.positions, offsets[offset])
+		}
+	}
+	index.mu.Lock()
+	index.digest, index.root, index.schema, index.selection = digest, root, schema, selection
+	index.mu.Unlock()
+	return doc, nil
+}
+
 func decodeScopedDoc(config Config, schema *KiwiSchema, raw []byte, rev DocumentRevision, opts ZeroBrowserDocOptions) (*KiwiDoc, error) {
+	if opts.index != nil && opts.NoCache && opts.Scope != nil && len(opts.Scope.Roots) == 1 && schema != nil {
+		digest := strings.TrimPrefix(rev.RevisionKey, "offline-sha256:")
+		if !opts.Offline || digest == rev.RevisionKey {
+			digest = SHA256Bytes(raw)
+		}
+		return opts.index.decode(schema, raw, digest, opts.Scope)
+	}
 	if opts.Scope == nil || !opts.Transient || opts.NoCache || schema == nil {
 		return DecodePixsoDoc(schema, raw)
 	}
