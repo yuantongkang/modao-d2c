@@ -13,7 +13,7 @@ modao-d2c slice --url "$share_url" --board-id 1:2 --layer-id 1:3 --format png --
 modao-d2c capture --url "$share_url" --board-id 1:2 --out ./out/capture
 ```
 
-PNG 回执的 `sourcePath` 为 `go:kiwi-v2`。`slice` 省略格式时沿用 SVG，显式加 `--go-only` 且省略格式时输出 PNG。简单矢量 SVG 使用 `go:svg-v1`，复杂合成以 SVG 内嵌 PNG 保存，标记为 `go:svg-embedded-png-v2`。离线切图请先准备已授权的文档、图片与字体缓存，再加 `--offline`。`--no-cache` 强制重新解码文档。
+PNG 回执的 `sourcePath` 为 `go:kiwi-v5`。`slice` 省略格式时沿用 SVG，显式加 `--go-only` 且省略格式时输出 PNG。简单矢量 SVG 使用 `go:svg-v1`，复杂合成以 SVG 内嵌 PNG 保存，标记为 `go:svg-embedded-png-v5`。单独切文字时按字形边界输出，画板内的文字和整板截图使用原始排版尺寸。离线切图请先准备已授权的文档、图片与字体缓存，再加 `--offline`。`--no-cache` 强制重新解码文档。
 
 纯 Go 模式遇到不支持的图层会返回错误。字体缺失、竖排、特殊混合、滤镜、抗锯齿和边界取整都可能影响还原精度。本机需要参考引擎时可显式使用 `--native-only`，或使用 `--browser` 选择独立 Chrome。
 

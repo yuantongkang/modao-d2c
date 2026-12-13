@@ -23,6 +23,50 @@ type paintRamp struct {
 	stops  []paintStop
 }
 
+// 每个导出块的纹理坐标从留白边缘重新开始，同一渐变跨块时仍按画板坐标插值。
+func gradientCoordinate(pos, extent int) int {
+	last := max(0, (extent-filterTileSize-1)/filterTileSize) * filterTileSize
+	return pos - min(last, pos/filterTileSize*filterTileSize) + filterTilePadding
+}
+
+func paintLinearGradient(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64, canvas image.Rectangle) (*image.NRGBA, error) {
+	paint := node.FillPaints[0]
+	result := image.NewNRGBA(mask.Rect)
+	if paint.HasVisible && !paint.Visible {
+		return result, nil
+	}
+	source, err := makeFillSource(paint, node)
+	if err != nil {
+		return nil, err
+	}
+	origin := image.Pt(int(math.Round(left*scale)), int(math.Round(top*scale))).Sub(canvas.Min)
+	for y := range mask.Rect.Dy() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		v := gradientCoordinate(origin.Y+y, canvas.Dy())
+		for x := range mask.Rect.Dx() {
+			coverage := mask.AlphaAt(x, y).A
+			if coverage == 0 {
+				continue
+			}
+			u := gradientCoordinate(origin.X+x, canvas.Dx())
+			px := left + (float64(x)+0.5)/scale
+			py := top + (float64(y)+0.5)/scale
+			p := source.gradientPixel(px, py, gradientNoise(u, v), float64(coverage)/255)
+			if p[3] == 0 {
+				continue
+			}
+			i := result.PixOffset(x, y)
+			for c := range 3 {
+				result.Pix[i+c] = byte(min(255, (int(p[c])*255+int(p[3])/2)/int(p[3])))
+			}
+			result.Pix[i+3] = p[3]
+		}
+	}
+	return result, nil
+}
+
 func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64) (*image.NRGBA, error) {
 	if ctx == nil {
 		return nil, errors.New("缺少渲染上下文")

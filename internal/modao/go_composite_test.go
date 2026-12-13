@@ -32,6 +32,19 @@ func TestGoCompositeRotatedMask(t *testing.T) {
 	}
 }
 
+func TestIndependentCornersDefaultToSquare(t *testing.T) {
+	node := &KiwiNode{Type: "FRAME", Size: &KiwiVec2{X: 40, Y: 20}, CornerRadius: 8, CornerToolIndependent: true, HasCornerTopLeft: true, CornerTopLeft: 8, HasCornerTopRight: true, CornerTopRight: 8}
+	mask, err := shapeMask(t.Context(), node, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []int{0, 39} {
+		if mask.AlphaAt(x, 0).A != 0 || mask.AlphaAt(x, 19).A != 255 {
+			t.Fatalf("独立圆角错误，x=%d", x)
+		}
+	}
+}
+
 func TestGoInstanceOverrideAndGroupOpacity(t *testing.T) {
 	doc := goSceneFixture()
 	master := doc.ByID["1:1"]
@@ -68,6 +81,26 @@ func TestGoOverflowAndClipping(t *testing.T) {
 		if pixels.Bounds() != image.Rect(0, 0, want, 6) {
 			t.Fatalf("画板裁边结果错误 %v", pixels.Bounds())
 		}
+	}
+}
+
+func TestDashedStrokeCarriesPhaseAcrossEdges(t *testing.T) {
+	edges := []pathEdge{{0, 0, 3, 0}, {3, 0, 3, 7}, {20, 0, 22, 0}}
+	got, err := dashedEdges(t.Context(), edges, []float64{2, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []pathEdge{{0, 0, 2, 0}, {3, 3, 3, 5}, {20, 0, 22, 0}}
+	if len(got) != len(want) {
+		t.Fatalf("虚线段数错误 %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("虚线分段错误 %v", got)
+		}
+	}
+	if _, err := dashedEdges(t.Context(), edges, []float64{2, 0}); err == nil {
+		t.Fatal("未拒绝无效虚线间距")
 	}
 }
 

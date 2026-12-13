@@ -90,10 +90,15 @@ func instanceChild(base *KiwiNode, overrides []*KiwiNode) (*KiwiNode, []*KiwiNod
 func drawLayer(dst draw.Image, src image.Image, matrix f64.Aff3, mask *image.Alpha) {
 	if matrix[0] == 1 && matrix[1] == 0 && matrix[3] == 0 && matrix[4] == 1 && matrix[2] == math.Round(matrix[2]) && matrix[5] == math.Round(matrix[5]) {
 		rect := src.Bounds().Add(image.Pt(int(matrix[2]), int(matrix[5])))
-		if mask == nil {
-			draw.Draw(dst, rect, src, src.Bounds().Min, draw.Over)
-		} else {
+		target, dstNRGBA := dst.(*image.NRGBA)
+		pixels, srcNRGBA := src.(*image.NRGBA)
+		switch {
+		case mask != nil:
 			draw.DrawMask(dst, rect, src, src.Bounds().Min, mask, rect.Min, draw.Over)
+		case dstNRGBA && srcNRGBA:
+			compositePixels(target, pixels, rect)
+		default:
+			draw.Draw(dst, rect, src, src.Bounds().Min, draw.Over)
 		}
 		return
 	}
@@ -102,6 +107,40 @@ func drawLayer(dst draw.Image, src image.Image, matrix f64.Aff3, mask *image.Alp
 		options = &draw.Options{DstMask: mask}
 	}
 	draw.ApproxBiLinear.Transform(dst, matrix, src, src.Bounds(), draw.Over, options)
+}
+
+// 无缩放的图层直接合成。每层按八位预乘颜色舍入，避免浅色背景累积截断误差。
+func compositePixels(dst, src *image.NRGBA, rect image.Rectangle) {
+	area := rect.Intersect(dst.Rect)
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		si := src.PixOffset(src.Rect.Min.X+area.Min.X-rect.Min.X, src.Rect.Min.Y+y-rect.Min.Y)
+		di := dst.PixOffset(area.Min.X, y)
+		for x := area.Min.X; x < area.Max.X; x++ {
+			s, d := src.Pix[si:si+4], dst.Pix[di:di+4]
+			si += 4
+			di += 4
+			a := int(s[3])
+			if a == 0 {
+				continue
+			}
+			if a == 255 || d[3] == 0 {
+				copy(d, s)
+				continue
+			}
+			if d[3] == 255 {
+				for c := range 3 {
+					d[c] = byte((int(s[c])*a+127)/255 + (int(d[c])*(255-a)+127)/255)
+				}
+				continue
+			}
+			back := int(d[3]) * (255 - a)
+			alpha := a*255 + back
+			for c := range 3 {
+				d[c] = byte((int(s[c])*a*255 + int(d[c])*back + alpha/2) / alpha)
+			}
+			d[3] = byte((alpha + 127) / 255)
+		}
+	}
 }
 
 func layerMask(part *image.NRGBA, kind string) *image.Alpha {
@@ -117,7 +156,25 @@ func layerMask(part *image.NRGBA, kind string) *image.Alpha {
 	return mask
 }
 
-func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent *KiwiNode, children []*KiwiNode, depth int, overrides []*KiwiNode, sx, sy float64) error {
+// 在当前图层的像素坐标系中记录导出画布和最近的裁剪画框。
+type renderWindow struct {
+	canvas, clip image.Rectangle
+	offset       pathPoint
+	textInk      bool
+}
+
+func (w renderWindow) child(m KiwiMatrix, sx, sy, scale float64) renderWindow {
+	tx, ty := m.M02*scale, m.M12*scale
+	if sx != 1 || sy != 1 || m.M00 != 1 || m.M11 != 1 || m.M01 != 0 || m.M10 != 0 ||
+		math.Abs(tx) > 1e8 || math.Abs(ty) > 1e8 {
+		return renderWindow{}
+	}
+	// 即使子层位于半像素位置，也必须在卷积前裁掉画框外的源像素。
+	origin := image.Pt(int(math.Round(tx)), int(math.Round(ty)))
+	return renderWindow{canvas: w.canvas.Sub(origin), clip: w.clip.Sub(origin)}
+}
+
+func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent *KiwiNode, children []*KiwiNode, depth int, overrides []*KiwiNode, sx, sy float64, window renderWindow) error {
 	var active *image.Alpha
 	for step := range len(children) {
 		index := len(children) - 1 - step
@@ -141,7 +198,19 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 		if !paintMatrixFinite(matrix) || math.Abs(matrix.M00*matrix.M11-matrix.M10*matrix.M01) < 1e-12 {
 			return errors.New("子图层变换不可逆")
 		}
-		part, x, y, err := scene.render(ctx, child, depth+1, nested)
+		// 子像素平移随布局层向下传递，文字在最终落点栅格化，避免层层插值。
+		matrix.M02 += window.offset.x / scene.scale
+		matrix.M12 += window.offset.y / scene.scale
+		var offset pathPoint
+		if sx == 1 && sy == 1 && matrix.M00 == 1 && matrix.M11 == 1 && matrix.M01 == 0 && matrix.M10 == 0 && !child.Mask && (child.Type == "TEXT" || child.Type == "FRAME" || child.Type == "GROUP") {
+			tx, ty := matrix.M02*scene.scale, matrix.M12*scene.scale
+			offset = pathPoint{tx - math.Round(tx), ty - math.Round(ty)}
+			matrix.M02 = math.Round(tx) / scene.scale
+			matrix.M12 = math.Round(ty) / scene.scale
+		}
+		childWindow := window.child(matrix, sx, sy, scene.scale)
+		childWindow.offset = offset
+		part, x, y, err := scene.renderClipped(ctx, child, depth+1, nested, childWindow)
 		if err != nil {
 			return err
 		}
@@ -189,20 +258,51 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 			if effect.Type != "BACKGROUND_BLUR" || effect.HasVisible && !effect.Visible {
 				continue
 			}
-			shape, _, _, err := scene.mask(ctx, child)
+			shape, left, top, err := scene.mask(ctx, child)
 			if err != nil {
 				return err
 			}
-			area := image.NewAlpha(dst.Rect)
-			drawLayer(area, shape, transform, active)
-			local := *dst
-			local.Rect = local.Rect.Sub(local.Rect.Min)
-			area.Rect = local.Rect
-			if err := applyGoBackdrop(ctx, &local, area, []KiwiEffect{effect}, scene.scale); err != nil {
+			// 阴影可能改变位图原点，背景模糊依然以原始轮廓为准。
+			placement := transform
+			placement[2] += (placement[0]*(left-x) + placement[1]*(top-y)) * scene.scale
+			placement[5] += (placement[3]*(left-x) + placement[4]*(top-y)) * scene.scale
+			if err := blurLayerBackdrop(ctx, dst, shape, placement, active, effect, scene.scale); err != nil {
 				return err
 			}
 		}
 		drawLayer(dst, part, transform, active)
 	}
+	return nil
+}
+
+// 只为蒙版及其卷积所需的邻域分配临时画布，避免每张卡片都模糊整张画板。
+func blurLayerBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha, m f64.Aff3, active *image.Alpha, effect KiwiEffect, scale float64) error {
+	if err := validateEffectRadius(effect.Radius, scale); err != nil {
+		return err
+	}
+	w, h := float64(shape.Rect.Dx()), float64(shape.Rect.Dy())
+	x0 := m[2] + min(0.0, m[0]*w) + min(0.0, m[1]*h)
+	y0 := m[5] + min(0.0, m[3]*w) + min(0.0, m[4]*h)
+	x1 := m[2] + max(0.0, m[0]*w) + max(0.0, m[1]*h)
+	y1 := m[5] + max(0.0, m[3]*w) + max(0.0, m[4]*h)
+	visible := image.Rect(int(math.Floor(x0)), int(math.Floor(y0)), int(math.Ceil(x1)), int(math.Ceil(y1))).Intersect(dst.Rect)
+	if visible.Empty() {
+		return nil
+	}
+	sigma := effectRadiusSigma(effect.Radius, scale)
+	padding := effectBlurPasses * effectBoxRadius(sigma/math.Sqrt(effectBlurPasses))
+	region := visible.Inset(-padding).Intersect(dst.Rect)
+	if int64(region.Dx())*int64(region.Dy()) > effectMaxPixels {
+		return fmt.Errorf("%w：背景模糊范围过大", ErrGoRenderUnsupported)
+	}
+	area := image.NewAlpha(region)
+	drawLayer(area, shape, m, active)
+	area.Rect = region.Sub(region.Min)
+	local := image.NewNRGBA(area.Rect)
+	draw.Draw(local, local.Rect, dst, region.Min, draw.Src)
+	if err := applyGoBackdrop(ctx, local, area, []KiwiEffect{effect}, scale); err != nil {
+		return err
+	}
+	draw.Draw(dst, visible, local, visible.Min.Sub(region.Min), draw.Src)
 	return nil
 }

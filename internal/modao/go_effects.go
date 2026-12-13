@@ -50,7 +50,7 @@ func applyGoEffects(ctx context.Context, img *image.NRGBA, effects []KiwiEffect,
 		}
 		switch effect.Type {
 		case effectDropShadow, effectInnerShadow:
-			if err := applyEffectShadow(ctx, result, effect, scale); err != nil {
+			if err := applyEffectShadow(ctx, result, effect, scale, nil); err != nil {
 				return nil, fmt.Errorf("效果 %d：%w", index, err)
 			}
 		case effectForegroundBlur, effectLayerBlur:
@@ -202,7 +202,7 @@ func blurEffectLayer(ctx context.Context, img *image.NRGBA, sigma float64) (*ima
 	return blurPremultiplied(ctx, expanded, sigma)
 }
 
-func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffect, scale float64) error {
+func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffect, scale float64, outline *image.Alpha) error {
 	if err := validateEffectRadius(effect.Radius, scale); err != nil {
 		return err
 	}
@@ -232,7 +232,10 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 		return errors.New("阴影扩散无效")
 	}
 	spread := effect.Spread * scale
-	alphaMask := effectAlphaMask(target)
+	alphaMask := outline
+	if alphaMask == nil {
+		alphaMask = effectAlphaMask(target)
+	}
 	shiftX := int(math.Round(offsetX * scale))
 	shiftY := int(math.Round(offsetY * scale))
 	targetBounds := target.Bounds()
@@ -241,7 +244,10 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 		if err != nil {
 			return err
 		}
-		shadowAlpha, err := expandPremultipliedMask(ctx, morphed, effectRadiusSigma(effect.Radius, scale))
+		if effect.Radius*scale/math.E > gaussianMaxSigma {
+			return drawGaussianShadow(ctx, target, morphed, image.Pt(shiftX, shiftY), effect.Radius*scale, scale, [3]float64{red, green, blue}, alpha)
+		}
+		shadowAlpha, err := expandPremultipliedMask(ctx, morphed, effectRadiusSigma(effect.Radius, scale), alpha)
 		if err != nil {
 			return err
 		}
@@ -259,11 +265,35 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 				if shade <= 0 {
 					continue
 				}
-				blendNRGBA(output, x, y, red, green, blue, shade*alpha)
+				blendNRGBA(output, x, y, red, green, blue, shade)
 			}
 		}
 		draw.Draw(output, targetBounds, target, targetBounds.Min, draw.Over)
 		*target = *output
+		return nil
+	}
+	if outline != nil {
+		// 先模糊完整轮廓再反相，边界以外也是阴影的采样区域。
+		mask, err := applyEffectMaskSpread(ctx, outline, -spread)
+		if err != nil {
+			return err
+		}
+		blurred, err := expandPremultipliedMask(ctx, mask, effectRadiusSigma(effect.Radius, scale), 1)
+		if err != nil {
+			return err
+		}
+		area := outline.Rect.Intersect(targetBounds)
+		for y := area.Min.Y; y < area.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for x := area.Min.X; x < area.Max.X; x++ {
+				shade := 1 - effectSampleMaskAlpha(blurred, x-shiftX, y-shiftY)
+				if shade > 0 {
+					blendNRGBA(target, x, y, red, green, blue, shade*alpha*effectSampleMaskAlpha(outline, x, y))
+				}
+			}
+		}
 		return nil
 	}
 	inverse := effectInnerShadowMask(alphaMask, shiftX, shiftY)
@@ -271,7 +301,7 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 	if err != nil {
 		return err
 	}
-	shadowAlpha, err := expandPremultipliedMask(ctx, morphed, effectRadiusSigma(effect.Radius, scale))
+	shadowAlpha, err := expandPremultipliedMask(ctx, morphed, effectRadiusSigma(effect.Radius, scale), 1)
 	if err != nil {
 		return err
 	}
@@ -282,11 +312,13 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 				continue
 			}
 			offset := target.PixOffset(x, y)
-			coverage := float64(target.Pix[offset+3]) / 255
-			if coverage <= 0 {
+			if target.Pix[offset+3] == 0 {
 				continue
 			}
-			blendNRGBA(target, x, y, red, green, blue, shade*coverage*alpha)
+			// 内阴影只在原有覆盖范围内着色，不能给半透明渐变额外叠加不透明度。
+			for c, channel := range [3]float64{red, green, blue} {
+				target.Pix[offset+c] = paintClampByte(paintMix(float64(target.Pix[offset+c]), channel, shade*alpha))
+			}
 		}
 	}
 	return nil
@@ -348,7 +380,7 @@ func effectSampleMaskAlpha(img *image.Alpha, x, y int) float64 {
 	return float64(img.AlphaAt(x, y).A) / 255
 }
 
-func expandPremultipliedMask(ctx context.Context, mask *image.Alpha, sigma float64) (*image.Alpha, error) {
+func expandPremultipliedMask(ctx context.Context, mask *image.Alpha, sigma, opacity float64) (*image.Alpha, error) {
 	padding := int(math.Ceil(sigma * 3))
 	sourceBounds := mask.Bounds()
 	resultBounds := sourceBounds.Inset(-padding)
@@ -367,10 +399,12 @@ func expandPremultipliedMask(ctx context.Context, mask *image.Alpha, sigma float
 		}
 	}
 	if sigma <= 0 {
+		scaleShadowMask(result, opacity)
 		return result, nil
 	}
 	radius := effectBoxRadius(sigma / math.Sqrt(float64(effectBlurPasses)))
 	if radius <= 0 {
+		scaleShadowMask(result, opacity)
 		return result, nil
 	}
 	blurWidth, blurHeight := result.Bounds().Dx(), result.Bounds().Dy()
@@ -390,10 +424,19 @@ func expandPremultipliedMask(ctx context.Context, mask *image.Alpha, sigma float
 	}
 	for row := 0; row < blurHeight; row++ {
 		for column := 0; column < blurWidth; column++ {
-			result.Pix[result.PixOffset(resultBounds.Min.X+column, resultBounds.Min.Y+row)] = uint8(math.Round(effectClamp01(plane[row*blurWidth+column]) * 255))
+			result.Pix[result.PixOffset(resultBounds.Min.X+column, resultBounds.Min.Y+row)] = uint8(math.Round(effectClamp01(plane[row*blurWidth+column]) * opacity * 255))
 		}
 	}
 	return result, nil
+}
+
+func scaleShadowMask(mask *image.Alpha, opacity float64) {
+	if opacity == 1 {
+		return
+	}
+	for i, value := range mask.Pix {
+		mask.Pix[i] = uint8(math.Round(float64(value) * opacity))
+	}
 }
 
 func dilateEffectMask(ctx context.Context, mask *image.Alpha, radius int) (*image.Alpha, error) {

@@ -14,9 +14,9 @@ import (
 	"github.com/yuantongkang/modao-d2c/internal/session"
 )
 
-const GoPNGRenderer = "go:kiwi-v2"
+const GoPNGRenderer = "go:kiwi-v5"
 const GoSVGRenderer = "go:svg-v1"
-const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v2"
+const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v5"
 
 func canExportVector(doc *KiwiDoc, id string, depth int) bool {
 	node := doc.ByID[id]
@@ -74,7 +74,7 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 		return fmt.Errorf("%w：未找到目标图层 %s", ErrGoRenderUnsupported, id)
 	}
 	scene.nodes, scene.remaining = 0, 8*maxRasterPixels
-	pixels, _, _, err := scene.render(ctx, root, 0, nil)
+	pixels, _, _, err := scene.renderClipped(ctx, root, 0, nil, renderWindow{textInk: captureSize == "" && root.Type == "TEXT"})
 	if err != nil {
 		return err
 	}
@@ -113,6 +113,10 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 }
 
 func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, overrides []*KiwiNode) (*image.NRGBA, float64, float64, error) {
+	return scene.renderClipped(ctx, node, depth, overrides, renderWindow{})
+}
+
+func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth int, overrides []*KiwiNode, window renderWindow) (*image.NRGBA, float64, float64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, 0, err
 	}
@@ -130,6 +134,10 @@ func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, o
 	}
 	// 热守护进程中的文档由多个请求共享，样式合并只在副本上执行。
 	local := *node
+	// 普通编组不裁切子图层的阴影和模糊外扩。
+	if local.Type == "GROUP" && !local.HasFrameMask {
+		local.FrameMaskDisabled = true
+	}
 	children := scene.doc.Children[node.ID()]
 	childScaleX, childScaleY := 1.0, 1.0
 	if node.Type == "INSTANCE" {
@@ -188,16 +196,23 @@ func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, o
 	var left, top float64
 	var err error
 	if node.Type == "TEXT" {
-		pixels, err = scene.renderText(ctx, &local)
+		pixels, err = scene.renderTextAt(ctx, &local, window)
 	} else {
 		if local.Type != "LINE" && !(local.Type == "VECTOR" && len(local.FillGeometry) == 0 && len(local.StrokePaints) > 0) {
 			mask, left, top, err = scene.mask(ctx, &local)
 			if err == nil {
-				pixels, err = scene.fill(ctx, &local, mask, left, top)
+				pixels, err = scene.fill(ctx, &local, mask, left, top, window)
 			}
 		}
 		if err == nil && len(children) > 0 && pixels != nil {
-			err = scene.composite(ctx, pixels, &local, children, depth, overrides, childScaleX, childScaleY)
+			childWindow := window
+			if depth == 0 && (!local.FrameMaskDisabled || local.Type == "FRAME") {
+				childWindow.canvas = pixels.Rect
+			}
+			if !local.FrameMaskDisabled {
+				childWindow.clip = pixels.Rect
+			}
+			err = scene.composite(ctx, pixels, &local, children, depth, overrides, childScaleX, childScaleY, childWindow)
 			left += float64(pixels.Rect.Min.X) / scene.scale
 			top += float64(pixels.Rect.Min.Y) / scene.scale
 			pixels.Rect = pixels.Rect.Sub(pixels.Rect.Min)
@@ -211,7 +226,7 @@ func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, o
 				return nil, 0, 0, fmt.Errorf("描边 %s：%w", node.ID(), strokeErr)
 			}
 			local.FillPaints = local.StrokePaints
-			stroke, strokeErr := scene.fill(ctx, &local, outline, sx, sy)
+			stroke, strokeErr := scene.fill(ctx, &local, outline, sx, sy, window)
 			if strokeErr != nil {
 				return nil, 0, 0, strokeErr
 			}
@@ -219,7 +234,7 @@ func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, o
 				pixels, left, top = stroke, sx, sy
 			} else {
 				pos := image.Pt(int(math.Round((sx-left)*scene.scale)), int(math.Round((sy-top)*scene.scale)))
-				draw.Draw(pixels, stroke.Rect.Add(pos), stroke, image.Point{}, draw.Over)
+				compositePixels(pixels, stroke, stroke.Rect.Add(pos))
 			}
 		}
 	}
@@ -230,7 +245,23 @@ func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, o
 		return nil, 0, 0, fmt.Errorf("%w：没有可绘制的内容", ErrGoRenderUnsupported)
 	}
 	if hasForegroundEffect(node.Effects) {
-		pixels, err = applyGoEffects(ctx, pixels, node.Effects, scene.scale)
+		if local.Type == "GROUP" && len(local.Effects) == 1 && local.Effects[0].Type == effectInnerShadow {
+			var outline *image.Alpha
+			outline, err = scene.groupOutline(ctx, &local, children, overrides)
+			if err == nil {
+				if outline != nil {
+					outline.Rect = outline.Rect.Sub(image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale))))
+				}
+				err = applyEffectShadow(ctx, pixels, local.Effects[0], scene.scale, outline)
+			}
+		} else if (local.Type == "GROUP" || left == 0 && top == 0) && largeForegroundBlur(local.Effects, scene.scale) {
+			origin := image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale)))
+			window.clip = window.clip.Sub(origin)
+			window.canvas = window.canvas.Sub(origin)
+			pixels, err = scene.blurForeground(ctx, pixels, &local, window)
+		} else {
+			pixels, err = applyGoEffects(ctx, pixels, node.Effects, scene.scale)
+		}
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -242,6 +273,24 @@ func (scene *kiwiScene) render(ctx context.Context, node *KiwiNode, depth int, o
 		multiplyAlpha(pixels, nil, opacity)
 	}
 	return pixels, left, top, nil
+}
+
+// 包含整幅底板的编组按底板几何轮廓绘制内阴影。渐变填充的透明度、
+// 文字和模糊外扩都不参与轮廓计算。
+func (scene *kiwiScene) groupOutline(ctx context.Context, group *KiwiNode, children, overrides []*KiwiNode) (*image.Alpha, error) {
+	for _, base := range children {
+		child, _ := instanceChild(base, overrides)
+		if child.Type != "FRAME" || child.Mask || !child.IsVisible() || child.EffectiveOpacity() == 0 || child.Size == nil || group.Size == nil || *child.Size != *group.Size {
+			continue
+		}
+		if child.Transform != nil && *child.Transform != (KiwiMatrix{M00: 1, M11: 1}) {
+			continue
+		}
+		if len(child.FillPaints) > 0 || len(child.BackgroundPaints) > 0 {
+			return shapeMask(ctx, child, scene.scale)
+		}
+	}
+	return nil, nil
 }
 
 func hasForegroundEffect(effects []KiwiEffect) bool {
@@ -262,13 +311,16 @@ func hasVisibleStroke(node *KiwiNode) bool {
 	return false
 }
 
-func (scene *kiwiScene) fill(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top float64) (*image.NRGBA, error) {
+func (scene *kiwiScene) fill(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top float64, window renderWindow) (*image.NRGBA, error) {
 	scene.remaining -= len(mask.Pix) * max(1, len(node.FillPaints))
 	if scene.remaining < 0 || len(node.FillPaints) > 64 {
 		return nil, fmt.Errorf("%w：合成总面积或填充层数超限", ErrGoRenderUnsupported)
 	}
 	if len(node.FillPaints) == 0 {
 		return image.NewNRGBA(mask.Rect), nil
+	}
+	if len(node.FillPaints) == 1 && node.FillPaints[0].Type == "GRADIENT_LINEAR" && !window.canvas.Empty() && !largeForegroundBlur(node.Effects, scene.scale) {
+		return paintLinearGradient(ctx, node, mask, left, top, scene.scale, window.canvas)
 	}
 	if !slices.ContainsFunc(node.FillPaints, func(p KiwiPaint) bool { return p.Type == "IMAGE" || p.Type == "GIF" }) {
 		return paintKiwiMask(ctx, node, mask, left, top, scene.scale)
@@ -322,6 +374,9 @@ func (scene *kiwiScene) mask(ctx context.Context, node *KiwiNode) (*image.Alpha,
 		return nil, 0, 0, fmt.Errorf("%w：多条路径或缺少尺寸", ErrGoRenderUnsupported)
 	}
 	switch node.Type {
+	case "REGULAR_POLYGON", "STAR":
+		mask, err := polygonMask(ctx, node, scene.scale)
+		return mask, 0, 0, err
 	case "RECTANGLE", "ROUNDED_RECTANGLE", "FRAME", "GROUP", "ELLIPSE", "INSTANCE", "SYMBOL", "COMPONENT", "SECTION":
 		mask, err := shapeMask(ctx, node, scene.scale)
 		return mask, 0, 0, err
@@ -330,7 +385,7 @@ func (scene *kiwiScene) mask(ctx context.Context, node *KiwiNode) (*image.Alpha,
 	}
 }
 
-// 矩形、圆角和椭圆直接计算每个采样行的左右交点。
+// 椭圆按隐式曲线计算覆盖率，圆角矩形按每个采样行的左右交点填充。
 func shapeMask(ctx context.Context, node *KiwiNode, scale float64) (*image.Alpha, error) {
 	width, height := node.Size.X*scale, node.Size.Y*scale
 	if math.Abs(width-math.Round(width)) < 1e-4 {
@@ -339,35 +394,49 @@ func shapeMask(ctx context.Context, node *KiwiNode, scale float64) (*image.Alpha
 	if math.Abs(height-math.Round(height)) < 1e-4 {
 		height = math.Round(height)
 	}
-	if !isFinitePositive(width) || !isFinitePositive(height) || max(width, height) > 32768 || math.Ceil(width)*math.Ceil(height) > maxRasterPixels {
+	// 宽画板的三倍图可能超过单个矢量路径的面积上限，仍受场景累计像素预算约束。
+	limit := maxRasterPixels
+	if node.Type == "FRAME" {
+		limit = 24 << 20
+	}
+	if !isFinitePositive(width) || !isFinitePositive(height) || max(width, height) > 32768 || math.Ceil(width)*math.Ceil(height) > float64(limit) {
 		return nil, fmt.Errorf("%w：形状尺寸超出范围", ErrGoRenderUnsupported)
 	}
 	rx := min(node.CornerRadius*scale, width/2, height/2)
-	ry := rx
-	if node.Type == "ELLIPSE" {
-		rx, ry = width/2, height/2
-	}
 	if math.IsNaN(rx) || rx < 0 {
 		return nil, errors.New("图层圆角无效")
 	}
 	mask := image.NewAlpha(image.Rect(0, 0, int(math.Ceil(width)), int(math.Ceil(height))))
+	if node.Type == "ELLIPSE" {
+		for y := range mask.Rect.Dy() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			for x := range mask.Rect.Dx() {
+				mask.Pix[y*mask.Stride+x] = paintClampByte(255 * ellipseCoverage(width/2, height/2, x, y, image.Point{}))
+			}
+		}
+		return mask, nil
+	}
 	radii := [4]float64{rx, rx, rx, rx}
-	if node.Type != "ELLIPSE" {
-		for index, has := range []bool{node.HasCornerTopLeft, node.HasCornerTopRight, node.HasCornerBottomLeft, node.HasCornerBottomRight} {
-			if has {
-				value := [4]float64{node.CornerTopLeft, node.CornerTopRight, node.CornerBottomLeft, node.CornerBottomRight}[index]
-				if !paintFinite(value) || value < 0 {
-					return nil, errors.New("独立圆角无效")
-				}
-				radii[index] = min(value*scale, width/2, height/2)
+	// 独立圆角用稀疏字段保存，缺失的角取零，普通圆角才继承统一半径。
+	if node.CornerIndependent || node.CornerToolIndependent {
+		radii = [4]float64{}
+	}
+	for index, has := range []bool{node.HasCornerTopLeft, node.HasCornerTopRight, node.HasCornerBottomLeft, node.HasCornerBottomRight} {
+		if has {
+			value := [4]float64{node.CornerTopLeft, node.CornerTopRight, node.CornerBottomLeft, node.CornerBottomRight}[index]
+			if !paintFinite(value) || value < 0 {
+				return nil, errors.New("独立圆角无效")
 			}
+			radii[index] = min(value*scale, width/2, height/2)
 		}
-		if radii == [4]float64{} && width == math.Trunc(width) && height == math.Trunc(height) {
-			for i := range mask.Pix {
-				mask.Pix[i] = 255
-			}
-			return mask, nil
+	}
+	if radii == [4]float64{} && width == math.Trunc(width) && height == math.Trunc(height) {
+		for i := range mask.Pix {
+			mask.Pix[i] = 255
 		}
+		return mask, nil
 	}
 	coverage := make([]float64, mask.Stride)
 	for row := 0; row < mask.Rect.Dy(); row++ {
@@ -385,15 +454,11 @@ func shapeMask(ctx context.Context, node *KiwiNode, scale float64) (*image.Alpha
 				corner = 2
 			}
 			inset := func(radius float64) float64 {
-				vertical := radius
-				if node.Type == "ELLIPSE" {
-					vertical = ry
-				}
 				edge := min(y, height-y)
-				if edge >= vertical {
+				if edge >= radius {
 					return 0
 				}
-				fraction := 1 - edge/vertical
+				fraction := 1 - edge/radius
 				return radius * (1 - math.Sqrt(1-fraction*fraction))
 			}
 			addCoverage(coverage, inset(radii[corner]), width-inset(radii[corner+1]), 1.0/pathSubSamples)
