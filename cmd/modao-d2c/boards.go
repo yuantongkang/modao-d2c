@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,43 @@ type boardEnumerator interface {
 }
 
 type boardExpandPathFlag = expandPathFlag
+
+type locatedBoard struct {
+	*modao.KiwiNodeLocation
+	Children *[]modao.SectionChildBoard `json:"children,omitempty"`
+}
+
+func boardLookupScope(ids []string, children bool) *modao.KiwiScope {
+	roots := slices.Clone(ids)
+	slices.Sort(roots)
+	return &modao.KiwiScope{Find: true, Roots: slices.Compact(roots), Children: children}
+}
+
+func locateBoards(ctx context.Context, doc *modao.KiwiDoc, ids []string, children bool) ([]locatedBoard, error) {
+	nodes := make([]locatedBoard, len(ids))
+	resolved := make(map[string]locatedBoard)
+	for index, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if previous, ok := resolved[id]; ok {
+			nodes[index] = previous
+			continue
+		}
+		node, err := modao.LocateNodeInKiwiDoc(doc, id)
+		if err != nil {
+			return nil, fmt.Errorf("%w；请核对节点 ID，按名称搜索请用 boards --all-pages --filter <关键词>", err)
+		}
+		board := locatedBoard{KiwiNodeLocation: node}
+		if children {
+			items := doc.VisibleChildren(id)
+			board.Children = &items
+		}
+		resolved[id] = board
+		nodes[index] = board
+	}
+	return nodes, nil
+}
 
 func listBoardsOnPage(
 	ctx context.Context,
@@ -86,7 +124,8 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	var expandPath boardExpandPathFlag
 	set.Var(&expandPath, "expand-path", "按顺序展开的父图层 node id；可重复，多级父节点逐项传入")
 	allPages := set.Bool("all-pages", false, "零浏览器一次性列出文档全部页面的画板")
-	findNode := set.String("find", "", "跨页定位精确节点 ID；多个 ID 用英文逗号分隔，按输入顺序返回 nodes")
+	findNode := set.String("find", "", "跨页定位精确节点 ID；多个 ID 用英文逗号分隔，按输入顺序返回 nodes；按名称搜索用 --filter")
+	children := set.Bool("children", false, "配合 --find 列出每个节点的可见直属子项（含类型与取整尺寸）")
 	offline := set.Bool("offline", false, "仅读取本地 Kiwi 二进制缓存（零网络请求，<60ms）")
 	browserMode := set.Bool("browser", false, "强制使用 Chrome DOM 模式（跳过零浏览器 Kiwi 协议）")
 	tag := set.String("tag", "boards", "Chrome profile 标签")
@@ -103,6 +142,24 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	if err := cli.RejectArgs(set); err != nil {
 		return err
 	}
+	var ids []string
+	set.Visit(func(value *flag.Flag) {
+		if value.Name == "find" {
+			ids = strings.Split(*findNode, ",")
+		}
+	})
+	for index := range ids {
+		ids[index] = strings.TrimSpace(ids[index])
+		if ids[index] == "" {
+			return cli.Exit(2, "--find 的节点 ID 不能为空")
+		}
+	}
+	if *children && len(ids) == 0 {
+		return cli.Exit(2, "--children 需要配合 --find <节点ID> 使用")
+	}
+	if *children && (*filter != "" || *allPages || *page != "" || *expandID != "" || len(expandPath) > 0 || *browserMode || *headed) {
+		return cli.Exit(2, "--children 只支持跨页精确定位，请去掉页面、过滤、展开和浏览器选项")
+	}
 	config, err := loadConfig(*configPath)
 	if err != nil {
 		return err
@@ -117,37 +174,22 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	requestedExpandPath := normalizeExpandPath(expandPath)
 	requestedExpandID := strings.TrimSpace(*expandID)
 	expansionIDs := (modao.Target{ExpandPath: requestedExpandPath, ExpandID: requestedExpandID}).ExpansionIDs()
-	findID := strings.TrimSpace(*findNode)
 
 	// Fast path 0: O(1) node locator across all pages via zero-browser Kiwi doc.
-	if findID != "" {
-		ids := strings.Split(findID, ",")
-		for index := range ids {
-			ids[index] = strings.TrimSpace(ids[index])
-			if ids[index] == "" {
-				return cli.Exit(2, "--find 的节点 ID 不能为空")
-			}
-		}
+	if len(ids) > 0 {
 		started := time.Now()
 		docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
 			Transient: true,
-			Scope:     &modao.KiwiScope{Find: true, Roots: ids},
+			Scope:     boardLookupScope(ids, *children),
 			NoCache:   *noCache,
 			Offline:   *offline,
 		})
 		if zbErr != nil {
 			return zbErr
 		}
-		nodes := make([]*modao.KiwiNodeLocation, len(ids))
-		for index, id := range ids {
-			if err := runCtx.Err(); err != nil {
-				return err
-			}
-			node, err := modao.LocateNodeInKiwiDoc(docRes.Doc, id)
-			if err != nil {
-				return err
-			}
-			nodes[index] = node
+		nodes, err := locateBoards(runCtx, docRes.Doc, ids, *children)
+		if err != nil {
+			return err
 		}
 		rev := docRes.Revision
 		payload := map[string]any{

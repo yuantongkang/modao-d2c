@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -38,6 +39,9 @@ func SessionPolicy(config Config) session.Policy {
 
 func LoadAuth(config Config) (*session.Document, error) {
 	raw, err := securefs.ReadPrivateFile(config.Paths.Session, 4<<20)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("当前配置缺少登录文件，请用 auth path 核对路径，已有登录态请指定对应的 --config 或 MODAO_D2C_CONFIG，首次使用请运行 auth login：%w", err)
+	}
 	if err != nil {
 		return nil, err
 	}

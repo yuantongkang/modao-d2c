@@ -351,11 +351,11 @@ func offlineDocumentSnapshot(config Config, shareURL string) (raw []byte, path s
 	}
 	fileKey := strings.TrimSpace(OpenDocCache(config).LookupFileKey(shareID))
 	if fileKey == "" {
-		return nil, "", DocumentRevision{}, fmt.Errorf("离线快照缺少 shareID %q 对应的 fileKey", shareID)
+		return nil, "", DocumentRevision{}, fmt.Errorf("离线快照缺少分享链接与文档的映射，请核对 --config 和 --url，首次使用请联网运行 boards --url <分享链接>")
 	}
 	raw, path, ok := loadNewestCachedDoc(config, fileKey)
 	if !ok {
-		return nil, "", DocumentRevision{}, fmt.Errorf("离线快照缺少 fileKey %q 对应的本地文档", fileKey)
+		return nil, "", DocumentRevision{}, fmt.Errorf("离线快照缺少本地文档，请核对 --config 下的缓存目录，或联网运行 boards --url <分享链接> 更新快照")
 	}
 	return raw, path, DocumentRevision{
 		ShareID:     shareID,

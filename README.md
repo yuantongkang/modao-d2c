@@ -38,9 +38,13 @@ Windows x64（AMD Radeon 780M D3D11 ANGLE）曾实测验证 `0.2.0` 的 GPU 离�
 
 在已登录墨刀的主机运行 `server`，其他电脑使用 `remote` 查询画板、下载采稿包和切图。服务端限定可访问的分享稿，客户端通过配对文件验证服务端证书和身份。见 [Windows 服务端与 Mac 客户端部署说明](SERVER.md)。
 
-### 批量定位与重复采稿（v0.4.0）
+### 批量定位与直属子项（v0.7.0）
 
-`boards --find '1:2,1:3,1:2'` 只读取一次文档，按输入顺序返回 `nodes`，保留重复项。单个 ID 继续返回 `node`。任一 ID 为空或找不到时整次查询失败。按名称搜索用 `--filter`。
+`boards --find '1:2,1:3,1:2'` 只读取一次文档，每个 ID 定位一次，按输入顺序返回 `nodes`，保留重复项。相同节点集合换序或去重后可复用同一份子集缓存。单个 ID 继续返回 `node`。任一 ID 为空或找不到时整次查询失败。按名称搜索用 `--filter`。
+
+拿到分区或未知类型的节点时，先运行 `modao-d2c boards --url "$share_url" --find '1:2' --children`。单个节点读 `result.node.children`，批量读 `result.nodes[].children`。每组按图层树顺序列出可见的直属子项，包含 ID、名称、类型及取整后的非零宽高。用 `type` 区分画板和独立文字，再将目标 ID 传给 `inspect` 或 `capture`。
+
+`childCount` 统计全部直属子项，`children` 跳过隐藏项和内部项，没有可见子项时返回 `[]`。省略 `--children` 时结果中省略该字段。此选项支持 `--offline`，与页面、过滤、展开及浏览器选项互斥。使用已安装版本时可用 `boards --help` 确认支持情况。
 
 直连模式首次读取快照时提取查询所需的节点、组件和矢量数据。重复读取会校验快照、Kiwi schema 和缓存内容，再按需解码。私有缓存位于工具主目录的 `cache/docs/subsets-v1`，最多 256 个槽位，每个有效载荷上限 2 MiB。缓存损坏或不可写时仍可读取完整文档。在线查询仍检查远端版本，`--offline` 使用本地快照。
 
@@ -62,7 +66,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | --- | :---: | --- |
 | `auth login\|verify\|status\|ensure` | `verify --fast` 是 | 独立登录态管理与极速验活 |
 | `check` | 是 | 检查线上 `object_point` 版本指纹与本地缓存状态 |
-| `boards` | 是 | 枚举页面/画板，支持 `--all-pages --filter "<关键词>"` 和 `--find "1:2,1:3"` 批量精确定位 |
+| `boards` | 是 | 枚举页面/画板，支持 `--all-pages --filter "<关键词>"` 和 `--find "1:2,1:3" --children` 批量定位并查看直属子项 |
 | `inspect` | 是 | 提取精确字号/色值/坐标/圆角/阴影规范（`design-spec.json/.md`），加 `--code --lang react\|vue\|html` 导出代码 |
 | `capture` | 是 | 采集画板 JSX/CSS、1× PNG 与哈希绑定证据包，支持 `--manifest` 与 `--expand-section` |
 | `slice` | 是 | 画板或子图层 1×/2×/3× PNG 或 SVG，支持版本指纹缓存与 `--no-cache` |
@@ -77,7 +81,7 @@ Apple M3 单画板（3772×1086）CLI 中位数：强制重渲染 2164 ms（3 �
 | 方式 | 运行环境 | 说明 |
 | --- | --- | --- |
 | npm registry（推荐） | Node.js 22+（无需装 Go） | [查看 `@yuantongkang/modao-d2c`](https://www.npmjs.com/package/@yuantongkang/modao-d2c)；macOS 内置原生 Metal-GL 渲染组件 |
-| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.6.3` |
+| Go 安装 | Go 1.26+ | `go install github.com/yuantongkang/modao-d2c/cmd/modao-d2c@v0.7.0` |
 | GitHub Actions 安装包 | 同 npm 安装 | 可从 [Actions 构建](https://github.com/yuantongkang/modao-d2c/actions/workflows/npm-publish.yml) 下载 `modao-d2c-npm` tarball 安装 |
 
 ```sh
@@ -155,7 +159,7 @@ modao-d2c capture --manifest boards.yaml --pack-dir ./out/review
 
 ## 数据与故障排查
 
-- 日常可直接传 `--url`，不必写配置文件；复杂场景可通过 `--config` 指定 YAML。
+- 日常可直接传 `--url`。配置按 `--config`、`MODAO_D2C_CONFIG`、`~/.modao-d2c-cli/config.yaml` 的顺序选取。不同入口的登录路径不一致时，先用 `auth path` 核对。离线读取同时依赖 `paths.session` 指向的有效登录文件和 `paths.home` 下的文档缓存，首次联网运行 `boards --url "$share_url"` 可准备快照。
 - 登录文件、本地缓存、独立浏览器资料与默认输出位于 `~/.modao-d2c-cli/`。`modao-d2c auth path` 只返回登录文件路径。请不要提交登录文件、私有分享链接或采集产物。
 - 分享稿打不开时，先用 `auth verify --fast --url` 区分登录失效与稿件权限问题；原生渲染异常时，先用 `modao-d2c doctor --native-only` 确认 GPU 探针通过。
 - 各命令均支持 `--help`。报告问题时请附操作系统、`modao-d2c version`、命令和脱敏后的错误，不要附 Cookie、token 或私有稿件。
