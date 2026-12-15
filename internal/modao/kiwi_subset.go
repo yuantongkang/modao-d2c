@@ -14,9 +14,10 @@ import (
 const maxSubsetBytes = 2 << 20
 
 type KiwiScope struct {
-	Roots []string
-	List  bool
-	Find  bool
+	Roots    []string
+	List     bool
+	Find     bool
+	Children bool `json:",omitempty"`
 }
 
 func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]bool) {
@@ -88,6 +89,11 @@ func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]
 	}
 	for _, id := range scope.Roots {
 		node := doc.ByID[strings.TrimSpace(id)]
+		if scope.Children && node != nil {
+			for _, child := range doc.Children[node.ID()] {
+				nodes[child] = true
+			}
+		}
 		seen := make(map[*KiwiNode]bool)
 		for node != nil && !seen[node] {
 			seen[node], nodes[node] = true, true

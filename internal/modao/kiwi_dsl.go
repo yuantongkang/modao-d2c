@@ -245,6 +245,22 @@ func isSection(doc *KiwiDoc, id string) bool {
 	return node != nil && strings.EqualFold(node.Type, "SECTION")
 }
 
+func (doc *KiwiDoc) VisibleChildren(id string) []SectionChildBoard {
+	children := make([]SectionChildBoard, 0, len(doc.Children[id]))
+	for _, child := range doc.Children[id] {
+		if !child.IsVisible() || child.InternalOnly {
+			continue
+		}
+		item := SectionChildBoard{ID: child.ID(), Name: child.Name, Type: child.Type}
+		if child.Size != nil {
+			item.Width = int(math.Round(child.Size.X))
+			item.Height = int(math.Round(child.Size.Y))
+		}
+		children = append(children, item)
+	}
+	return children
+}
+
 func kiwiToDSLPayload(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, map[string]any, error) {
 	if doc == nil {
 		return nil, nil, fmt.Errorf("Kiwi 文档为空")
@@ -255,24 +271,7 @@ func kiwiToDSLPayload(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, map[strin
 		return nil, nil, fmt.Errorf("Kiwi 文档中找不到目标画板 %s", boardID)
 	}
 	if strings.EqualFold(root.Type, "SECTION") {
-		children := make([]SectionChildBoard, 0, len(doc.Children[boardID]))
-		for _, c := range doc.Children[boardID] {
-			if !c.IsVisible() || c.InternalOnly {
-				continue
-			}
-			w, h := 0, 0
-			if c.Size != nil {
-				w, h = int(math.Round(c.Size.X)), int(math.Round(c.Size.Y))
-			}
-			children = append(children, SectionChildBoard{
-				ID:     c.ID(),
-				Name:   c.Name,
-				Type:   c.Type,
-				Width:  w,
-				Height: h,
-			})
-		}
-		return nil, nil, &SectionNodesError{BoardID: boardID, Children: children}
+		return nil, nil, &SectionNodesError{BoardID: boardID, Children: doc.VisibleChildren(boardID)}
 	}
 
 	page, expandPath := doc.AncestorChain(boardID)

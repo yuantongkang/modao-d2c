@@ -49,8 +49,8 @@ func (e *SectionNodesError) Error() string {
 		parts = append(parts, fmt.Sprintf("%s(%s%s)", child.ID, child.Name, size))
 	}
 	return fmt.Sprintf(
-		"%s 是分区(Section)而非单张画板（pixTreeDslNodes 包含 %d 项），已立即停止等待；请改采子画板或加 --expand-section：%s",
-		e.BoardID, len(e.Children), strings.Join(parts, ", "),
+		"%s 是分区(Section)而非单张画板（pixTreeDslNodes 包含 %d 项），请用 boards --find %s --children 查看完整清单，选择子画板或用 capture --expand-section：%s",
+		e.BoardID, len(e.Children), e.BoardID, strings.Join(parts, ", "),
 	)
 }
 

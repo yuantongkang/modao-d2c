@@ -5,8 +5,51 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestFindVisibleChildrenScope(t *testing.T) {
+	doc := buildSyntheticKiwiDoc()
+	section := doc.ByID["30:1"]
+	for _, child := range []*KiwiNode{
+		{GUID: KiwiGUID{30, 4}, HasParent: true, ParentGUID: section.GUID, HasVisible: true, Visible: false},
+		{GUID: KiwiGUID{30, 5}, HasParent: true, ParentGUID: section.GUID, InternalOnly: true},
+		{GUID: KiwiGUID{30, 6}, HasParent: true, ParentGUID: KiwiGUID{30, 2}, Type: "TEXT"},
+	} {
+		doc.Nodes = append(doc.Nodes, child)
+	}
+	doc = BuildKiwiDoc(doc.SchemaVersion, &KiwiMsg{Nodes: doc.Nodes})
+	scope := KiwiScope{Find: true, Roots: []string{"30:1", "10:2"}}
+	plain, _ := scope.selectNodes(doc)
+	scope.Children = true
+	selected, blobs := scope.selectNodes(doc)
+	if plain[doc.ByID["30:2"]] || selected[doc.ByID["30:6"]] || selected[doc.ByID["10:3"]] || len(blobs) != 0 {
+		t.Fatal("精确定位不应额外加载孙层、同级图层或素材")
+	}
+	var nodes []*KiwiNode
+	for _, node := range doc.Nodes {
+		if selected[node] {
+			nodes = append(nodes, node)
+		}
+	}
+	subset := BuildKiwiDoc(doc.SchemaVersion, &KiwiMsg{Nodes: nodes})
+	want := []SectionChildBoard{
+		{ID: "30:3", Name: "子画板2", Type: "FRAME", Width: 500, Height: 320},
+		{ID: "30:2", Name: "子画板1", Type: "FRAME", Width: 400, Height: 300},
+	}
+	if got := subset.VisibleChildren("30:1"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("分区可见直属子项或顺序有误：%+v", got)
+	}
+	if got := subset.VisibleChildren("10:2"); got == nil || len(got) != 0 {
+		t.Fatalf("叶节点应返回空数组：%+v", got)
+	}
+	_, err := KiwiToDSL(doc, "30:1")
+	sectionErr, ok := err.(*SectionNodesError)
+	if !ok || !reflect.DeepEqual(sectionErr.Children, want) || !strings.Contains(err.Error(), "boards --find 30:1 --children") {
+		t.Fatalf("分区错误与精确定位结果不符：%v", err)
+	}
+}
 
 func TestSubsetDependenciesAndSpec(t *testing.T) {
 	doc := buildSyntheticKiwiDoc()

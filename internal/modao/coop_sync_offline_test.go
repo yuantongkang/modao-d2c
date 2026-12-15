@@ -3,6 +3,7 @@ package modao
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -149,18 +150,26 @@ func TestOfflineDocumentSnapshotSelectsNewestNonHistory(t *testing.T) {
 }
 
 func TestOfflineDocumentSnapshotMissing(t *testing.T) {
+	t.Run("missing session", func(t *testing.T) {
+		cfg := offlineTestConfig(t)
+		_, err := LoadAuth(cfg)
+		if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "auth path") || !strings.Contains(err.Error(), "--config") {
+			t.Fatalf("缺少登录文件时应保留原始错误并提示核对配置：%v", err)
+		}
+	})
+
 	t.Run("share mapping", func(t *testing.T) {
 		cfg := offlineTestConfig(t)
-		if _, _, _, err := offlineDocumentSnapshot(cfg, cfg.Browser.ShareURL); err == nil {
-			t.Fatal("expected missing share mapping to fail")
+		if _, _, _, err := offlineDocumentSnapshot(cfg, cfg.Browser.ShareURL); err == nil || !strings.Contains(err.Error(), "映射") || strings.Contains(err.Error(), "offlineShare123") {
+			t.Fatalf("缺少映射时应提示检查配置并隐去分享标识：%v", err)
 		}
 	})
 
 	t.Run("snapshot file", func(t *testing.T) {
 		cfg := offlineTestConfig(t)
 		offlineTestRecordFileKey(t, cfg, cfg.Browser.ShareURL, offlineTestFileKey)
-		if _, _, _, err := offlineDocumentSnapshot(cfg, cfg.Browser.ShareURL); err == nil {
-			t.Fatal("expected missing snapshot file to fail")
+		if _, _, _, err := offlineDocumentSnapshot(cfg, cfg.Browser.ShareURL); err == nil || !strings.Contains(err.Error(), "本地文档") || strings.Contains(err.Error(), offlineTestFileKey) {
+			t.Fatalf("缺少快照时应提示更新缓存并隐去文档标识：%v", err)
 		}
 	})
 
