@@ -20,14 +20,14 @@ func TestBoardsReuseLookupWithoutReorderingResults(t *testing.T) {
 		{GUID: modao.KiwiGUID{SessionID: 2, LocalID: 1}, Type: "SECTION"},
 		{GUID: modao.KiwiGUID{SessionID: 1, LocalID: 1}, Type: "FRAME", HasParent: true, ParentGUID: modao.KiwiGUID{SessionID: 2, LocalID: 1}},
 	}})
-	nodes, err := locateBoards(t.Context(), doc, ids, true)
+	nodes, err := locateBoards(t.Context(), doc, ids, true, true)
 	if err != nil || len(nodes) != 3 || nodes[0].ID != "2:1" || nodes[1].ID != "1:1" || nodes[2] != nodes[0] {
 		t.Fatalf("未按原顺序复用重复节点：%+v，%v", nodes, err)
 	}
 	if nodes[0].Children == nil || len(*nodes[0].Children) != 1 || (*nodes[0].Children)[0].ID != "1:1" {
 		t.Fatal("父节点缺少直属子项")
 	}
-	if partial, err := locateBoards(t.Context(), doc, []string{"2:1", "9:9"}, true); err == nil || partial != nil {
+	if partial, err := locateBoards(t.Context(), doc, []string{"2:1", "9:9"}, true, false); err == nil || partial != nil {
 		t.Fatal("节点缺失时应整批失败")
 	}
 }
@@ -38,6 +38,7 @@ func TestBoardsRejectsInvalidFindBeforeLoadingConfig(t *testing.T) {
 		{"--find", " "},
 		{"--find", "1:2,,1:3"},
 		{"--children"},
+		{"--find", "1:2", "--text"},
 		{"--find", "1:2", "--children", "--filter", "首页"},
 		{"--find", "1:2", "--children", "--browser"},
 	} {

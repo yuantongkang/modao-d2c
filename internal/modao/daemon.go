@@ -643,6 +643,7 @@ type DaemonSliceResponse struct {
 }
 
 type DaemonHealthResponse struct {
+	KiwiDSLVersion   int                   `json:"kiwiDslVersion,omitempty"`
 	GoRenderer       string                `json:"goRenderer,omitempty"`
 	OK               bool                  `json:"ok"`
 	Service          string                `json:"service"`
@@ -721,6 +722,7 @@ func (d *Daemon) handleHealth(w http.ResponseWriter) {
 		nativeSt = &st
 	}
 	writeServiceJSON(w, http.StatusOK, DaemonHealthResponse{
+		KiwiDSLVersion:   kiwiDSLVersion,
 		GoRenderer:       GoPNGRenderer,
 		OK:               true,
 		Service:          "modao-d2c-daemon",
@@ -1369,10 +1371,11 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 // --- Daemon HTTP Client ---
 
 type DaemonClient struct {
-	GoRenderer string
-	BaseURL    string
-	Token      string
-	Client     *http.Client
+	CurrentKiwiDSL bool
+	GoRenderer     string
+	BaseURL        string
+	Token          string
+	Client         *http.Client
 }
 
 // DiscoverDaemon checks MODAO_DAEMON_URL or ~/.modao-d2c/daemon.json and verifies
@@ -1409,6 +1412,7 @@ func DiscoverDaemon(ctx context.Context, config Config) *DaemonClient {
 		return nil
 	}
 	client.GoRenderer = health.GoRenderer
+	client.CurrentKiwiDSL = health.KiwiDSLVersion == kiwiDSLVersion
 	return client
 }
 

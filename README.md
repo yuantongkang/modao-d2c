@@ -109,6 +109,13 @@ modao-d2c boards --url "$url" --find '1:1' --children
 
 单个节点读取 `result.node.children`。批量查询可传 `--find '1:1,1:2'`，从 `result.nodes[].children` 按输入顺序读取。`childCount` 包含隐藏项和内部项，因此可能大于可见子项数。
 
+走查分区里经常混排批注文案、设计画板和截图。追加 `--text`，一次取得每个直属子项的全局坐标和可见文字。文字按图层树顺序列在 `texts` 中，保留图层 ID、原文换行及组件实例覆盖后的文案。纯位图返回空数组；图中的红框和像素文字仍需查看切图。
+
+```fish
+modao-d2c boards --url "$url" --find '1:1' --children --text \
+  | jq '.result.node.children[] | {id, name, globalLeft, globalTop, texts}'
+```
+
 ### 提取设计规范
 
 `inspect` 直接提取图层位置、字号、颜色、圆角和阴影，省去整板渲染。追加 `--code --lang react` 可同时导出代码，目标语言支持 `react`、`vue` 和 `html`。
@@ -128,6 +135,8 @@ modao-d2c assets --url "$url" --board-id 1:2 --svg --out ./out/assets
 ```
 
 单独导出 SVG 时使用 `--format svg` 和 `.svg` 文件名。复杂效果可能以内嵌 PNG 的方式保留，查看回执中的 `sourcePath` 可确认实际输出形式。
+
+大分区导出 PNG 时，传入已量测的整板 `--size WxH` 或子图层 `--layer-size WxH`。超出 PNG 像素预算时，CLI 在渲染前给出建议倍率。若分区包含纯 Go 引擎无法处理的光栅或组件，可在已安装原生渲染组件的环境用相同倍率追加 `--native-only`。
 
 ### 对比设计版本
 

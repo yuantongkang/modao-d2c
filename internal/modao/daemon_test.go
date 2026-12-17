@@ -38,6 +38,10 @@ func TestDaemonHealthAuthAndShutdown(t *testing.T) {
 	if !health.OK || health.Service != "modao-d2c-daemon" || health.MaxTabs != 3 || health.GoRenderer != GoPNGRenderer {
 		t.Fatalf("unexpected health response: %+v", health)
 	}
+	t.Setenv("MODAO_DAEMON_URL", srv.URL)
+	if discovered := DiscoverDaemon(context.Background(), cfg); discovered == nil || !discovered.CurrentKiwiDSL {
+		t.Fatal("当前守护进程未声明兼容的 Kiwi DSL 版本")
+	}
 
 	// Missing or invalid token on protected endpoint returns 401
 	badClient := &DaemonClient{BaseURL: srv.URL, Token: "wrong-token", Client: srv.Client()}
@@ -59,5 +63,17 @@ func TestDaemonHealthAuthAndShutdown(t *testing.T) {
 	// Authorized shutdown succeeds
 	if err := client.Shutdown(context.Background()); err != nil {
 		t.Fatalf("authorized shutdown failed: %v", err)
+	}
+}
+
+func TestDiscoverLegacyDaemonForManagement(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeServiceJSON(w, http.StatusOK, map[string]any{"ok": true, "goRenderer": GoPNGRenderer})
+	}))
+	defer srv.Close()
+	t.Setenv("MODAO_DAEMON_URL", srv.URL)
+	client := DiscoverDaemon(context.Background(), makeTestConfig(t))
+	if client == nil || client.CurrentKiwiDSL {
+		t.Fatal("旧守护进程应可管理，同时跳过旧版 DSL 采集")
 	}
 }

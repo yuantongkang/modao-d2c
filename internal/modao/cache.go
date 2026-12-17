@@ -498,7 +498,9 @@ func (c *DocCache) RecordInspectTarget(rev DocumentRevision, page string, target
 	key := targetCacheKey(rev.FileKey, page, target.ID)
 	// Preserve existing full-pack screenshot proof if already cached for this exact revision.
 	if existing, ok := idx.Targets[key]; ok && existing.RevisionKey == rev.RevisionKey && existing.PNGSHA256 != "" {
-		return nil
+		if proof, err := readCaptureCodeProof(existing.D2CDir, existing.Target); err == nil && proof.SHA256 == existing.CodeSHA256 {
+			return nil
+		}
 	}
 	idx.Targets[key] = CachedTargetEntry{
 		RevisionKey: rev.RevisionKey,

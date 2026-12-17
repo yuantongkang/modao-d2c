@@ -255,6 +255,54 @@ func TestCapturePackRejectsAllCachedAndEmpty(t *testing.T) {
 	}
 }
 
+func TestInspectReplacesLegacyKiwiCodeCache(t *testing.T) {
+	ctx := context.Background()
+	config := makeTestConfig(t)
+	manifest := captureFixtureManifest()
+	target := manifest.Targets[0]
+	cache := OpenDocCache(config)
+	rev := DocumentRevision{FileKey: "doc", RevisionKey: "rev", ObjectPoint: "1"}
+	packDir := filepath.Join(t.TempDir(), "pack")
+	summary, err := CapturePack(ctx, config, manifest, PackOptions{PackDir: packDir, backend: &fakeCaptureBackend{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.RecordPackTargets(rev, summary); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := cache.LookupTarget(rev, "", target, false)
+	if !ok {
+		t.Fatal("浏览器采集的旧格式应继续命中")
+	}
+	capture, err := (&fakeCaptureBackend{}).CaptureD2C(ctx, target, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture.Package.Binding.TargetID = kiwiDSLTargetID
+	legacy := NewCaptureMeta(target, capture.Package, time.Now().UTC().Format(time.RFC3339Nano))
+	legacy.KiwiDSLVersion = 0
+	encoded, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entry.D2CDir, "meta.json"), encoded, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.LookupTarget(rev, "", target, true); ok {
+		t.Fatal("旧版 Kiwi 代码不应命中")
+	}
+	updatedDir := t.TempDir()
+	if err := SaveCaptureDirectory(updatedDir, target, capture); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.RecordInspectTarget(rev, "", target, updatedDir); err != nil {
+		t.Fatal(err)
+	}
+	if hit, ok := cache.LookupTarget(rev, "", target, true); !ok || hit.D2CDir != updatedDir {
+		t.Fatal("新检查结果应替换同版本文档下旧 Kiwi 代码缓存")
+	}
+}
+
 func TestCapturePackKeepsBothScanResultsButSkipsScreensOnScanFailure(t *testing.T) {
 	manifest := captureFixtureManifest()
 	cause := errors.New("本轮 D2C 绑定失败")

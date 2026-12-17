@@ -18,11 +18,23 @@ import (
 // SectionChildBoard describes one child artboard discovered inside a Modao Section
 // payload when a caller selects a Section instead of an individual artboard.
 type SectionChildBoard struct {
+	*ChildTextDetails
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	Type   string `json:"type,omitempty"`
 	Width  int    `json:"width,omitempty"`
 	Height int    `json:"height,omitempty"`
+}
+
+type ChildTextDetails struct {
+	GlobalLeft float64    `json:"globalLeft"`
+	GlobalTop  float64    `json:"globalTop"`
+	Texts      []NodeText `json:"texts"`
+}
+
+type NodeText struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
 }
 
 // SectionNodesError is returned immediately by watchD2C when Modao emits a

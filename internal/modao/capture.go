@@ -782,6 +782,9 @@ func readCaptureCodeProof(dir string, target Target) (capturePairD2C, error) {
 	if err := json.Unmarshal(metaRaw, &meta); err != nil {
 		return capturePairD2C{}, err
 	}
+	if meta.TargetID == kiwiDSLTargetID && meta.KiwiDSLVersion != kiwiDSLVersion {
+		return capturePairD2C{}, fmt.Errorf("Kiwi DSL 生成版本不匹配，请重新采集")
+	}
 	binding := Binding{TargetID: meta.TargetID, RequestID: meta.RequestID, BoardID: meta.BoardID, CaptureEpoch: meta.CaptureEpoch}
 	if meta.Name != target.Name || meta.ID != target.ID {
 		return capturePairD2C{}, fmt.Errorf("D2C meta 与目标不匹配")

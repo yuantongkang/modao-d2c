@@ -34,7 +34,7 @@ func boardLookupScope(ids []string, children bool) *modao.KiwiScope {
 	return &modao.KiwiScope{Find: true, Roots: slices.Compact(roots), Children: children}
 }
 
-func locateBoards(ctx context.Context, doc *modao.KiwiDoc, ids []string, children bool) ([]locatedBoard, error) {
+func locateBoards(ctx context.Context, doc *modao.KiwiDoc, ids []string, children, withText bool) ([]locatedBoard, error) {
 	nodes := make([]locatedBoard, len(ids))
 	resolved := make(map[string]locatedBoard)
 	for index, id := range ids {
@@ -52,6 +52,14 @@ func locateBoards(ctx context.Context, doc *modao.KiwiDoc, ids []string, childre
 		board := locatedBoard{KiwiNodeLocation: node}
 		if children {
 			items := doc.VisibleChildren(id)
+			if withText {
+				for i := range items {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					items[i].ChildTextDetails = doc.ChildText(items[i].ID)
+				}
+			}
 			board.Children = &items
 		}
 		resolved[id] = board
@@ -126,6 +134,7 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	allPages := set.Bool("all-pages", false, "零浏览器一次性列出文档全部页面的画板")
 	findNode := set.String("find", "", "跨页定位精确节点 ID；多个 ID 用英文逗号分隔，按输入顺序返回 nodes；按名称搜索用 --filter")
 	children := set.Bool("children", false, "配合 --find 列出每个节点的可见直属子项（含类型与取整尺寸）")
+	withText := set.Bool("text", false, "配合 --children 附上各子项的全局坐标和可见文字图层清单")
 	offline := set.Bool("offline", false, "仅读取本地 Kiwi 二进制缓存（零网络请求，<60ms）")
 	browserMode := set.Bool("browser", false, "强制使用 Chrome DOM 模式（跳过零浏览器 Kiwi 协议）")
 	tag := set.String("tag", "boards", "Chrome profile 标签")
@@ -154,6 +163,9 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 			return cli.Exit(2, "--find 的节点 ID 不能为空")
 		}
 	}
+	if *withText && !*children {
+		return cli.Exit(2, "--text 需要配合 --find <节点ID> --children 使用")
+	}
 	if *children && len(ids) == 0 {
 		return cli.Exit(2, "--children 需要配合 --find <节点ID> 使用")
 	}
@@ -178,16 +190,18 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	// Fast path 0: O(1) node locator across all pages via zero-browser Kiwi doc.
 	if len(ids) > 0 {
 		started := time.Now()
+		scope := boardLookupScope(ids, *children)
+		scope.ChildText = *withText
 		docRes, zbErr := modao.FetchDocumentZeroBrowser(runCtx, config, nil, config.Browser.ShareURL, modao.ZeroBrowserDocOptions{
 			Transient: true,
-			Scope:     boardLookupScope(ids, *children),
+			Scope:     scope,
 			NoCache:   *noCache,
 			Offline:   *offline,
 		})
 		if zbErr != nil {
 			return zbErr
 		}
-		nodes, err := locateBoards(runCtx, docRes.Doc, ids, *children)
+		nodes, err := locateBoards(runCtx, docRes.Doc, ids, *children, *withText)
 		if err != nil {
 			return err
 		}
