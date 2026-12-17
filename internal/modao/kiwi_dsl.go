@@ -261,6 +261,29 @@ func (doc *KiwiDoc) VisibleChildren(id string) []SectionChildBoard {
 	return children
 }
 
+// ChildText locates the child and uses the same visible text and instance
+// overrides as inspect. Each child is converted independently to bound memory.
+func (doc *KiwiDoc) ChildText(id string) *ChildTextDetails {
+	x, y := doc.GlobalOrigin(id)
+	details := &ChildTextDetails{GlobalLeft: round6(x), GlobalTop: round6(y), Texts: []NodeText{}}
+	converter := kiwiDSLConverter{doc: doc, rootBoardID: id, visitedSymbols: map[string]bool{}}
+	root := converter.convertNode(doc.ByID[id], nil, nil, x, y, true, nil)
+	var collect func(map[string]any)
+	collect = func(node map[string]any) {
+		if text, ok := node["nodeText"].(string); ok && text != "" {
+			nodeID, _ := node["guid"].(string)
+			details.Texts = append(details.Texts, NodeText{ID: nodeID, Text: text})
+		}
+		children, _ := node["childNode"].([]any)
+		for _, child := range children {
+			item, _ := child.(map[string]any)
+			collect(item)
+		}
+	}
+	collect(root)
+	return details
+}
+
 func kiwiToDSLPayload(doc *KiwiDoc, boardID string) (*KiwiToDSLResult, map[string]any, error) {
 	if doc == nil {
 		return nil, nil, fmt.Errorf("Kiwi 文档为空")
@@ -1209,13 +1232,16 @@ func attachTextDSL(out map[string]any, n *KiwiNode) {
 
 func resolveKiwiFontWeight(n *KiwiNode) int {
 	if n.TextData != nil && n.FontName != nil {
-		for _, fm := range n.TextData.FontMetaData {
+		faces := n.TextData.FontMetaData
+		for _, fm := range faces {
 			if fm.Key.Family == n.FontName.Family && fm.Key.Style == n.FontName.Style && fm.FontWeight > 0 {
 				return int(fm.FontWeight)
 			}
 		}
-		if len(n.TextData.FontMetaData) > 0 && n.TextData.FontMetaData[0].FontWeight > 0 {
-			return int(n.TextData.FontMetaData[0].FontWeight)
+		// A paragraph can list several faces. A missing weight for its named
+		// face must be inferred from that style, not borrowed from another face.
+		if n.FontName.Family == "" && n.FontName.Style == "" && len(faces) > 0 && faces[0].FontWeight > 0 {
+			return int(faces[0].FontWeight)
 		}
 	}
 	if n.FontName == nil {
@@ -1347,7 +1373,7 @@ func CallDSL2CodeZeroBrowser(
 	epoch := fmt.Sprintf("zb-%d", time.Now().UnixNano())
 	reqID := "zb-" + randomHex(6)
 	binding := Binding{
-		TargetID:     "zero-browser",
+		TargetID:     kiwiDSLTargetID,
 		RequestID:    reqID,
 		BoardID:      boardID,
 		CaptureEpoch: epoch,

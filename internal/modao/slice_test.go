@@ -83,6 +83,63 @@ func TestParseSliceLayerSizeRejectsBrokenZeroAndNonFiniteInput(t *testing.T) {
 	}
 }
 
+func TestSlicePixelBudgetRoundingAndInferredBounds(t *testing.T) {
+	// 8192 * 5120 reaches the PNG pixel limit exactly.
+	if err := CheckDeclaredPNGSize("8192x5120.49", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDeclaredPNGSize("8192x5120.5", 1); err == nil {
+		t.Fatal("进位后超出的尺寸应被拒绝")
+	}
+	opts := SliceOptions{Board: Target{ID: "1:1", Size: "6891x11515"}, LayerID: "1:1", Format: "png", Scale: 1}
+	if _, err := resolveSliceDimensionsFromDoc(nil, opts); err == nil {
+		t.Fatal("原生渲染应检查已声明的整板尺寸")
+	}
+	opts.Format = "svg"
+	if _, err := resolveSliceDimensionsFromDoc(nil, opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.LayerID, opts.Format = "1:2", "png"
+	doc := &KiwiDoc{ByID: map[string]*KiwiNode{"1:2": {Size: &KiwiVec2{X: 6891, Y: 11515}}}}
+	if dimensions, err := resolveSliceDimensionsFromDoc(doc, opts); err != nil || dimensions.Known {
+		t.Fatalf("子图层外框只能作参考：%+v，%v", dimensions, err)
+	}
+}
+
+func TestSliceHalfPixelUsesDecimalInputs(t *testing.T) {
+	for _, tc := range []struct {
+		height float64
+		scale  float64
+		want   int
+	}{
+		{11515, 0.7, 8061},
+		{11515, math.Nextafter(0.7, 0), 8060},
+		{11515, math.Nextafter(0.7, 1), 8061},
+		{math.Nextafter(11515, 0), 0.7, 8060},
+		{0.15, 10, 2},
+		{math.Nextafter(0.15, 0), 10, 1},
+	} {
+		dimensions, err := makeSliceDimensions(10, tc.height, SliceSizeSourceLayer, tc.scale)
+		if err != nil || dimensions.ExpectedHeight != tc.want {
+			t.Errorf("%g × %g 期望 %d，实际 %d，%v", tc.height, tc.scale, tc.want, dimensions.ExpectedHeight, err)
+		}
+	}
+	if !matchesSlicePixels(6891, 11515, 0.7, 4824, 8061) || matchesSlicePixels(6891, 11515, 0.7, 4824, 8060) {
+		t.Fatal("原生 PNG 回执应验证到 4824x8061")
+	}
+	// 1,353,001 × 31 fits the budget, but 45 × 0.7 rounds to 32.
+	if err := CheckDeclaredPNGSize("1932859x45", 0.7); err == nil {
+		t.Fatal("预算预检漏算半像素进位")
+	}
+	if err := CheckDeclaredPNGSize("1932859x45", math.Nextafter(0.7, 0)); err != nil {
+		t.Fatalf("低于半像素的值被错误进位：%v", err)
+	}
+	err := CheckDeclaredPNGSize("6891x11515", 1)
+	if err == nil || !strings.Contains(err.Error(), "--scale 0.7（约 4824x8061 像素）") {
+		t.Fatalf("预检倍率建议应使用相同取整规则：%v", err)
+	}
+}
+
 func TestSnapshotDirectoryPropagatesErrors(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	if _, err := snapshotDirectory(missing); err == nil {

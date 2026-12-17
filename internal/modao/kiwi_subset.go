@@ -14,27 +14,16 @@ import (
 const maxSubsetBytes = 2 << 20
 
 type KiwiScope struct {
-	Roots    []string
-	List     bool
-	Find     bool
-	Children bool `json:",omitempty"`
+	Roots     []string
+	List      bool
+	Find      bool
+	Children  bool `json:",omitempty"`
+	ChildText bool `json:",omitempty"`
 }
 
 func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]bool) {
 	nodes := make(map[*KiwiNode]bool)
 	blobs := make(map[int32]bool)
-	if scope.List || scope.Find {
-		for _, page := range doc.Nodes {
-			if page.Type == "CANVAS" && page.Phase != "REMOVED" {
-				nodes[page] = true
-				if scope.List {
-					for _, child := range doc.Children[page.ID()] {
-						nodes[child] = true
-					}
-				}
-			}
-		}
-	}
 	var visit func(*KiwiNode)
 	var visitSymbol func(*KiwiSymbolData)
 	visitSymbol = func(symbol *KiwiSymbolData) {
@@ -83,8 +72,20 @@ func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]
 		}
 	}
 	for _, id := range scope.Roots {
-		if !scope.List && !scope.Find {
+		if scope.ChildText || (!scope.List && !scope.Find) {
 			visit(doc.ByID[strings.TrimSpace(id)])
+		}
+	}
+	if scope.List || scope.Find {
+		for _, page := range doc.Nodes {
+			if page.Type == "CANVAS" && page.Phase != "REMOVED" {
+				nodes[page] = true
+				if scope.List {
+					for _, child := range doc.Children[page.ID()] {
+						nodes[child] = true
+					}
+				}
+			}
 		}
 	}
 	for _, id := range scope.Roots {

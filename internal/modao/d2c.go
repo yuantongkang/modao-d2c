@@ -254,26 +254,32 @@ func fieldString(object map[string]any, names ...string) string {
 	return ""
 }
 
+// kiwiDSLVersion identifies the conversion rules used for zero-browser D2C.
+// Legacy exports did not record a version and could borrow a different face's weight.
+const kiwiDSLVersion = 1
+const kiwiDSLTargetID = "zero-browser"
+
 type CaptureMeta struct {
-	SchemaVersion int    `json:"schemaVersion"`
-	ToolVersion   string `json:"toolVersion"`
-	MetricVersion int    `json:"metricVersion"`
-	Name          string `json:"name"`
-	ID            string `json:"id"`
-	CapturedAt    string `json:"capturedAt"`
-	JSXLines      int    `json:"jsxLines"`
-	CSSLines      int    `json:"cssLines"`
-	ExportSource  string `json:"exportSource"`
-	SHA256        string `json:"sha256"`
-	TargetID      string `json:"targetId"`
-	RequestID     string `json:"requestId"`
-	BoardID       string `json:"boardId"`
-	CaptureEpoch  string `json:"captureEpoch"`
-	TaskID        string `json:"taskId,omitempty"`
+	SchemaVersion  int    `json:"schemaVersion"`
+	KiwiDSLVersion int    `json:"kiwiDslVersion,omitempty"`
+	ToolVersion    string `json:"toolVersion"`
+	MetricVersion  int    `json:"metricVersion"`
+	Name           string `json:"name"`
+	ID             string `json:"id"`
+	CapturedAt     string `json:"capturedAt"`
+	JSXLines       int    `json:"jsxLines"`
+	CSSLines       int    `json:"cssLines"`
+	ExportSource   string `json:"exportSource"`
+	SHA256         string `json:"sha256"`
+	TargetID       string `json:"targetId"`
+	RequestID      string `json:"requestId"`
+	BoardID        string `json:"boardId"`
+	CaptureEpoch   string `json:"captureEpoch"`
+	TaskID         string `json:"taskId,omitempty"`
 }
 
 func NewCaptureMeta(target Target, pkg D2CPackage, capturedAt string) CaptureMeta {
-	return CaptureMeta{
+	meta := CaptureMeta{
 		SchemaVersion: version.SchemaVersion,
 		ToolVersion:   version.Version,
 		MetricVersion: version.MetricVersion,
@@ -290,6 +296,10 @@ func NewCaptureMeta(target Target, pkg D2CPackage, capturedAt string) CaptureMet
 		CaptureEpoch:  pkg.Binding.CaptureEpoch,
 		TaskID:        pkg.TaskID,
 	}
+	if meta.TargetID == kiwiDSLTargetID {
+		meta.KiwiDSLVersion = kiwiDSLVersion
+	}
+	return meta
 }
 
 func countLines(value string) int {

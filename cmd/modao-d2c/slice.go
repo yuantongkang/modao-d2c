@@ -122,6 +122,18 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	if err != nil {
 		return cli.Exit(2, "%w", err)
 	}
+	if *format == "png" {
+		measured := strings.TrimSpace(*layerSize)
+		if resolved.LayerID == resolved.Board.ID && (measured == "" || !*goOnly && !*nativeOnly) {
+			measured = ""
+			if seen["size"] || manifest != nil {
+				measured = resolved.Board.KnownSize()
+			}
+		}
+		if err := modao.CheckDeclaredPNGSize(measured, *scale); err != nil {
+			return cli.Exit(2, "%w", err)
+		}
+	}
 	config, err := loadConfig(*configPath)
 	if err != nil {
 		return err

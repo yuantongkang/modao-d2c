@@ -1265,6 +1265,9 @@ func (r SliceRenderer) ExportSlice(
 	}
 	source, err := r.renderSlice(ctx, auth, docRes, options, offline, tmpFile, log)
 	if err != nil {
+		if options.GoOnly && errors.Is(err, ErrGoRenderUnsupported) && NativeRendererAvailable(r.Config) {
+			return SliceResult{}, fmt.Errorf("%w；可用 --native-only 按原图层和倍率切图", err)
+		}
 		return SliceResult{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -1457,6 +1460,11 @@ func resolveSliceDimensionsFromDoc(doc *KiwiDoc, options SliceOptions) (sliceDim
 	}
 	if strings.TrimSpace(options.LayerID) == strings.TrimSpace(options.Board.ID) && !options.Board.IsAutoSize() {
 		if w, h, err := ParseSize(options.Board.Size); err == nil && w > 0 && h > 0 {
+			if options.Format == "png" {
+				if err := checkSlicePixelBudget(float64(w), float64(h), options.Scale); err != nil {
+					return sliceDimensions{}, err
+				}
+			}
 			return sliceDimensions{Width: float64(w), Height: float64(h), Source: "board-size"}, nil
 		}
 	}

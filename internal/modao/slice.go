@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -316,7 +317,41 @@ func ParseSliceLayerSize(value string) (float64, float64, error) {
 	return width, height, nil
 }
 
+// CheckDeclaredPNGSize checks a measured target before fetching its design.
+// An absent measurement leaves size validation to the renderer and PNG reader.
+func CheckDeclaredPNGSize(size string, scale float64) error {
+	if size == "" {
+		return nil
+	}
+	width, height, err := ParseSliceLayerSize(size)
+	if err != nil {
+		return err
+	}
+	return checkSlicePixelBudget(width, height, scale)
+}
+
+func checkSlicePixelBudget(width, height, scale float64) error {
+	w, h := roundedSlicePixels(width, scale), roundedSlicePixels(height, scale)
+	const limit = float64(imageops.MaxImagePixels)
+	if w <= limit && h <= limit && w*h <= limit {
+		return nil
+	}
+	message := fmt.Sprintf("逻辑尺寸乘倍率后像素数超限：%.0fx%.0f > %d", w, h, imageops.MaxImagePixels)
+	// Leave room for rounding both the displayed scale and the output dimensions.
+	maxScale := min(math.Sqrt(limit/width)/math.Sqrt(height), limit/max(width, height))
+	hint := strconv.FormatFloat(maxScale*0.96, 'g', 2, 64)
+	suggested, _ := strconv.ParseFloat(hint, 64)
+	sw, sh := roundedSlicePixels(width, suggested), roundedSlicePixels(height, suggested)
+	if sw >= 1 && sh >= 1 && sw*sh <= limit {
+		message += fmt.Sprintf("；可尝试 --scale %s（约 %.0fx%.0f 像素）", hint, sw, sh)
+	}
+	return errors.New(message)
+}
+
 func makeSliceDimensions(width, height float64, source string, scale float64) (sliceDimensions, error) {
+	if err := checkSlicePixelBudget(width, height, scale); err != nil {
+		return sliceDimensions{}, err
+	}
 	expectedWidth, err := sliceScaledPixels(width, scale)
 	if err != nil {
 		return sliceDimensions{}, err
@@ -324,12 +359,6 @@ func makeSliceDimensions(width, height float64, source string, scale float64) (s
 	expectedHeight, err := sliceScaledPixels(height, scale)
 	if err != nil {
 		return sliceDimensions{}, err
-	}
-	if int64(expectedWidth) > imageops.MaxImagePixels/int64(expectedHeight) {
-		return sliceDimensions{}, fmt.Errorf(
-			"逻辑尺寸乘倍率后像素数超限：%dx%d > %d",
-			expectedWidth, expectedHeight, imageops.MaxImagePixels,
-		)
 	}
 	return sliceDimensions{
 		Width: width, Height: height, ExpectedWidth: expectedWidth,
@@ -342,11 +371,25 @@ func sliceScaledPixels(value, scale float64) (int, error) {
 	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled <= 0 {
 		return 0, fmt.Errorf("逻辑尺寸乘倍率后无效：%g * %g", value, scale)
 	}
-	rounded := math.Round(scaled)
+	rounded := roundedSlicePixels(value, scale)
 	if rounded < 1 || rounded > float64(imageops.MaxImagePixels) {
 		return 0, fmt.Errorf("逻辑尺寸乘倍率后超出范围：%g * %g", value, scale)
 	}
 	return int(rounded), nil
+}
+
+// Multiply the logical size and scale as their round-trip decimal values.
+// A binary product can land on either side of an exact half pixel.
+func roundedSlicePixels(value, scale float64) float64 {
+	product := value * scale
+	if value == 1 || scale == 1 || math.IsNaN(product) || math.IsInf(product, 0) ||
+		(math.Trunc(value) == value && math.Trunc(scale) == scale) {
+		return math.Round(product)
+	}
+	length, _ := new(big.Rat).SetString(strconv.FormatFloat(value, 'g', -1, 64))
+	factor, _ := new(big.Rat).SetString(strconv.FormatFloat(scale, 'g', -1, 64))
+	rounded, _ := strconv.ParseFloat(length.Mul(length, factor).FloatString(0), 64)
+	return rounded
 }
 
 func (a *Automation) prepareSliceDownloadDir(ctx context.Context) (string, error) {

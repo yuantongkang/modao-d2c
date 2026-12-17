@@ -69,7 +69,7 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 
 	// Fast path 1: Warm daemon (RAM-cached KiwiDoc <5ms offline / ~200ms live!).
 	if !*noDaemon {
-		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil && (*browserMode || daemon.GoRenderer == modao.GoPNGRenderer) {
+		if daemon := modao.DiscoverDaemon(runCtx, config); daemon != nil && daemon.CurrentKiwiDSL && (*browserMode || daemon.GoRenderer == modao.GoPNGRenderer) {
 			resp, dErr := daemon.Inspect(runCtx, modao.DaemonInspectRequest{
 				ShareURL:       config.Browser.ShareURL,
 				Page:           strings.TrimSpace(*page),

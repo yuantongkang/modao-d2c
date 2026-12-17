@@ -79,6 +79,29 @@ func TestSubsetDependenciesAndSpec(t *testing.T) {
 	}
 }
 
+func TestChildTextUsesInstanceOverridesInScopedSnapshot(t *testing.T) {
+	doc := buildSyntheticKiwiDoc()
+	doc.ByID["10:2"].HasVisible = true
+	doc.ByID["10:2"].Visible = false
+	scope := KiwiScope{Find: true, Children: true, ChildText: true, Roots: []string{"0:1"}}
+	selected, _ := scope.selectNodes(doc)
+	var nodes []*KiwiNode
+	for _, node := range doc.Nodes {
+		if selected[node] {
+			nodes = append(nodes, node)
+		}
+	}
+	subset := BuildKiwiDoc(doc.SchemaVersion, &KiwiMsg{Nodes: nodes})
+	details := subset.ChildText("10:1")
+	want := []NodeText{{ID: "20:2", Text: "立即提交"}}
+	if details.GlobalLeft != 100 || details.GlobalTop != 50 || !reflect.DeepEqual(details.Texts, want) {
+		t.Fatalf("子项坐标、隐藏过滤或实例覆盖错误：%+v", details)
+	}
+	if empty := subset.ChildText("10:3").Texts; empty == nil || len(empty) != 0 {
+		t.Fatalf("图标的文字清单应为空数组：%+v", empty)
+	}
+}
+
 func TestScopedDecodeIntegrityAndBypass(t *testing.T) {
 	config := offlineTestConfig(t)
 	schema, err := DefaultKiwiSchema()

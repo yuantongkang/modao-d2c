@@ -182,7 +182,7 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 
 	// Fast path 1: Local warm daemon (3s rev cache + disk cache + RAM KiwiDoc + warm GPU pool).
 	if !*nativeOnly && !*offline && !*noDaemon && !*headed {
-		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil && (!*goOnly || daemon.GoRenderer == modao.GoPNGRenderer) {
+		if daemon := modao.DiscoverDaemon(ctx, config); daemon != nil && daemon.CurrentKiwiDSL && (!*goOnly || daemon.GoRenderer == modao.GoPNGRenderer) {
 			fmt.Fprintf(app.Stderr, "[daemon] 命中常驻守护进程 %s\n", daemon.BaseURL)
 			resp, dErr := daemon.Capture(ctx, modao.DaemonCaptureRequest{
 				Manifest:       manifest,
