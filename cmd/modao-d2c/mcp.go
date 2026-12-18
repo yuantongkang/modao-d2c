@@ -39,11 +39,11 @@ func runMCP(ctx context.Context, app *cli.App, args []string) error {
 	transport := set.String("transport", "stdio", "MCP 传输方式：stdio | http")
 	bind := set.String("bind", "127.0.0.1:8788", "HTTP 监听地址（仅 --transport http 生效）")
 	endpointPath := set.String("path", "/mcp", "HTTP MCP 端点路径（仅 --transport http 生效）")
-	token := set.String("token", "", "HTTP Bearer 鉴权令牌；省略时读取 MODAO_MCP_TOKEN，绑定非本机地址时必填")
+	token := set.String("token", "", "HTTP Bearer 鉴权令牌；绑定非本机地址时必填，支持通过 --token 直接传入")
 	var allowedOrigins expandPathFlag
 	set.Var(&allowedOrigins, "allow-origin", "额外允许的 HTTP Origin，可重复；本机回环地址默认允许")
 	configPath := set.String("config", "", "可选 YAML 配置路径")
-	shareURL := set.String("url", "", "默认墨刀分享链接；省略时使用配置或 MODAO_SHARE_URL，工具调用可覆盖")
+	shareURL := set.String("url", "", "可选默认墨刀分享链接；通常留空，由每次工具调用通过 url 参数传入")
 	outDir := set.String("out", "", "默认产物输出根目录；省略时使用工具主目录下的 out/mcp")
 	offline := set.Bool("offline", false, "默认启用离线模式（仅读取本地已缓存文档与资源）")
 	if err := set.Parse(args); err != nil {
@@ -144,12 +144,22 @@ func (r *mcpRuntime) baseArgs(urlValue string) []string {
 }
 
 func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
+	urlSchema := func(props map[string]any, requireURL bool) map[string]any {
+		schema := map[string]any{
+			"type":       "object",
+			"properties": props,
+		}
+		if requireURL && r.defaultURL == "" {
+			schema["required"] = []string{"url"}
+		}
+		return schema
+	}
 	return &mcp.Server{
 		Info: mcp.ServerInfo{
 			Name:    toolName,
 			Version: version.Version,
 		},
-		Instructions: "modao-d2c 提供零浏览器纯 Go 墨刀采稿能力。推荐流程：先用 modao_status 核对登录态，用 modao_boards 枚举画板或通过 find/children/text 定位分区与批注，再调用 modao_inspect 提取设计规范、modao_capture 生成完整采稿包、modao_slice 导出高清 PNG/SVG、modao_assets/modao_svg 提取素材，以及 modao_history/modao_diff 对比改稿差异。",
+		Instructions: "modao-d2c 提供零浏览器纯 Go 墨刀采稿能力。每次调用工具时直接传入目标墨刀分享链接 url 参数，可在多个设计稿之间自由切换。推荐流程：先用 modao_status 核对登录态，用 modao_boards 枚举画板或通过 find/children/text 定位分区与批注，再调用 modao_inspect 提取设计规范、modao_capture 生成完整采稿包、modao_slice 导出高清 PNG/SVG、modao_assets/modao_svg 提取素材，以及 modao_history/modao_diff 对比改稿差异。",
 		Stdin:        app.Stdin,
 		Stdout:       app.Stdout,
 		Stderr:       app.Stderr,
@@ -174,13 +184,10 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				Title:       "检查设计稿更新与缓存状态",
 				Description: "零浏览器检查墨刀分享稿的线上版本指纹（object_point、更新时间）与本地缓存状态，判断是否需要重新采集。",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(true), IdempotentHint: mcp.BoolPtr(true)},
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"url":            map[string]any{"type": "string", "description": "墨刀分享链接；省略时使用默认配置或环境变量"},
-						"timeoutSeconds": map[string]any{"type": "integer", "description": "HTTP 检查超时秒数，默认 15"},
-					},
-				},
+				InputSchema: urlSchema(map[string]any{
+					"url":            map[string]any{"type": "string", "description": "墨刀分享链接，直接作为参数传入"},
+					"timeoutSeconds": map[string]any{"type": "integer", "description": "HTTP 检查超时秒数，默认 15"},
+				}, true),
 				Handler: r.handleCheck,
 			},
 			{
@@ -188,22 +195,19 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				Title:       "枚举画板、定位节点与提取分区批注",
 				Description: "零浏览器列出墨刀文档页面与画板、按关键词筛选，或通过精确节点 ID（find）批量定位节点、展开分区可见直属子项（children）及提取全局坐标与走查文字清单（text）。",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(true), IdempotentHint: mcp.BoolPtr(true)},
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"url":        map[string]any{"type": "string", "description": "墨刀分享链接"},
-						"allPages":   map[string]any{"type": "boolean", "description": "是否列出全部页面的顶层画板"},
-						"page":       map[string]any{"type": "string", "description": "精确页面名称"},
-						"filter":     map[string]any{"type": "string", "description": "按画板名称或节点 ID 子串筛选"},
-						"find":       map[string]any{"type": "string", "description": "跨页精确定位节点 ID，多个 ID 用英文逗号分隔，例如 1:2,1:3"},
-						"children":   map[string]any{"type": "boolean", "description": "配合 find 返回每个节点的可见直属子项（含类型与取整尺寸）"},
-						"text":       map[string]any{"type": "boolean", "description": "配合 find 与 children 返回各子项的全局坐标与可见文字图层清单"},
-						"expandId":   map[string]any{"type": "string", "description": "展开单个父图层 ID"},
-						"expandPath": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "按顺序展开的多级父图层 ID"},
-						"offline":    map[string]any{"type": "boolean", "description": "仅读取本地离线缓存"},
-						"noCache":    map[string]any{"type": "boolean", "description": "跳过缓存强制重新解码"},
-					},
-				},
+				InputSchema: urlSchema(map[string]any{
+					"url":        map[string]any{"type": "string", "description": "墨刀分享链接，直接作为参数传入"},
+					"allPages":   map[string]any{"type": "boolean", "description": "是否列出全部页面的顶层画板"},
+					"page":       map[string]any{"type": "string", "description": "精确页面名称"},
+					"filter":     map[string]any{"type": "string", "description": "按画板名称或节点 ID 子串筛选"},
+					"find":       map[string]any{"type": "string", "description": "跨页精确定位节点 ID，多个 ID 用英文逗号分隔，例如 1:2,1:3"},
+					"children":   map[string]any{"type": "boolean", "description": "配合 find 返回每个节点的可见直属子项（含类型与取整尺寸）"},
+					"text":       map[string]any{"type": "boolean", "description": "配合 find 与 children 返回各子项的全局坐标与可见文字图层清单"},
+					"expandId":   map[string]any{"type": "string", "description": "展开单个父图层 ID"},
+					"expandPath": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "按顺序展开的多级父图层 ID"},
+					"offline":    map[string]any{"type": "boolean", "description": "仅读取本地离线缓存"},
+					"noCache":    map[string]any{"type": "boolean", "description": "跳过缓存强制重新解码"},
+				}, true),
 				Handler: r.handleBoards,
 			},
 			{
@@ -211,21 +215,18 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				Title:       "提取量化设计规范与可选代码",
 				Description: "零浏览器提取画板的精确布局、尺寸、字号、行高、颜色、圆角、阴影与图片资源，落盘 design-spec.json、design-spec.md 和 dsl.json；开启 code 时同时生成 React/Vue/HTML 与 CSS 代码。",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false), IdempotentHint: mcp.BoolPtr(true)},
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"url":         map[string]any{"type": "string", "description": "墨刀分享链接（含 item-id 时可省略 boardId）"},
-						"boardId":     map[string]any{"type": "string", "description": "画板或组件节点 ID"},
-						"name":        map[string]any{"type": "string", "description": "目标名称"},
-						"page":        map[string]any{"type": "string", "description": "精确页面名称"},
-						"code":        map[string]any{"type": "boolean", "description": "是否同时调用墨刀服务生成 JSX/Vue/HTML + CSS 代码"},
-						"lang":        map[string]any{"type": "string", "enum": []string{"react", "vue", "html"}, "description": "代码目标语言，默认 react"},
-						"outDir":      map[string]any{"type": "string", "description": "输出目录；省略时写入默认目录"},
-						"includeTree": map[string]any{"type": "boolean", "description": "是否在响应中强制包含完整图层树；省略时超过 128 KiB 自动精简并保留磁盘文件路径"},
-						"offline":     map[string]any{"type": "boolean", "description": "仅读取本地离线快照"},
-						"noCache":     map[string]any{"type": "boolean", "description": "跳过缓存强制刷新"},
-					},
-				},
+				InputSchema: urlSchema(map[string]any{
+					"url":         map[string]any{"type": "string", "description": "墨刀分享链接（含 item-id 时可省略 boardId）"},
+					"boardId":     map[string]any{"type": "string", "description": "画板或组件节点 ID"},
+					"name":        map[string]any{"type": "string", "description": "目标名称"},
+					"page":        map[string]any{"type": "string", "description": "精确页面名称"},
+					"code":        map[string]any{"type": "boolean", "description": "是否同时调用墨刀服务生成 JSX/Vue/HTML + CSS 代码"},
+					"lang":        map[string]any{"type": "string", "enum": []string{"react", "vue", "html"}, "description": "代码目标语言，默认 react"},
+					"outDir":      map[string]any{"type": "string", "description": "输出目录；省略时写入默认目录"},
+					"includeTree": map[string]any{"type": "boolean", "description": "是否在响应中强制包含完整图层树；省略时超过 128 KiB 自动精简并保留磁盘文件路径"},
+					"offline":     map[string]any{"type": "boolean", "description": "仅读取本地离线快照"},
+					"noCache":     map[string]any{"type": "boolean", "description": "跳过缓存强制刷新"},
+				}, true),
 				Handler: r.handleInspect,
 			},
 			{
@@ -262,24 +263,21 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				Title:       "高清 PNG 与矢量 SVG 切图",
 				Description: "零浏览器纯 Go 导出画板或任意子图层的 1×/2×/3× PNG 或矢量 SVG（无需预设切图），支持离线缓存、reuseOffline 校验复用与内联 PNG 预览图返回。",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false), IdempotentHint: mcp.BoolPtr(true)},
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"url":          map[string]any{"type": "string", "description": "墨刀分享链接"},
-						"boardId":      map[string]any{"type": "string", "description": "所属画板 ID（url 含 item-id 时可省略）"},
-						"layerId":      map[string]any{"type": "string", "description": "目标子图层 ID；省略时导出整板"},
-						"size":         map[string]any{"type": "string", "description": "整板逻辑尺寸 WxH"},
-						"layerSize":    map[string]any{"type": "string", "description": "子图层逻辑尺寸 WxH"},
-						"format":       map[string]any{"type": "string", "enum": []string{"png", "svg"}, "description": "导出格式，默认 png"},
-						"scale":        map[string]any{"type": "number", "description": "导出倍率，默认 1（图标高清常用 2 或 3）"},
-						"out":          map[string]any{"type": "string", "description": "输出文件路径；省略时写入默认目录"},
-						"offline":      map[string]any{"type": "boolean", "description": "使用本机缓存文档、图片与字体"},
-						"reuseOffline": map[string]any{"type": "boolean", "description": "配合 offline 复用已验证的离线 PNG"},
-						"noCache":      map[string]any{"type": "boolean", "description": "跳过缓存强制重新渲染"},
-						"nativeOnly":   map[string]any{"type": "boolean", "description": "显式使用本机原生 GPU 渲染引擎"},
-						"includeImage": map[string]any{"type": "boolean", "description": "当 format=png 时附带内联 PNG 图片内容（超过 4 MiB 自动跳过）"},
-					},
-				},
+				InputSchema: urlSchema(map[string]any{
+					"url":          map[string]any{"type": "string", "description": "墨刀分享链接，直接作为参数传入"},
+					"boardId":      map[string]any{"type": "string", "description": "所属画板 ID（url 含 item-id 时可省略）"},
+					"layerId":      map[string]any{"type": "string", "description": "目标子图层 ID；省略时导出整板"},
+					"size":         map[string]any{"type": "string", "description": "整板逻辑尺寸 WxH"},
+					"layerSize":    map[string]any{"type": "string", "description": "子图层逻辑尺寸 WxH"},
+					"format":       map[string]any{"type": "string", "enum": []string{"png", "svg"}, "description": "导出格式，默认 png"},
+					"scale":        map[string]any{"type": "number", "description": "导出倍率，默认 1（图标高清常用 2 或 3）"},
+					"out":          map[string]any{"type": "string", "description": "输出文件路径；省略时写入默认目录"},
+					"offline":      map[string]any{"type": "boolean", "description": "使用本机缓存文档、图片与字体"},
+					"reuseOffline": map[string]any{"type": "boolean", "description": "配合 offline 复用已验证的离线 PNG"},
+					"noCache":      map[string]any{"type": "boolean", "description": "跳过缓存强制重新渲染"},
+					"nativeOnly":   map[string]any{"type": "boolean", "description": "显式使用本机原生 GPU 渲染引擎"},
+					"includeImage": map[string]any{"type": "boolean", "description": "当 format=png 时附带内联 PNG 图片内容（超过 4 MiB 自动跳过）"},
+				}, true),
 				Handler: r.handleSlice,
 			},
 			{
@@ -307,17 +305,14 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				Title:       "无损导出矢量 SVG",
 				Description: "零浏览器将单个矢量节点或整张画板内全部图标导出为无损 .svg 文件（无需切图预设）。",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false), IdempotentHint: mcp.BoolPtr(true)},
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"url":     map[string]any{"type": "string", "description": "墨刀分享链接"},
-						"nodeId":  map[string]any{"type": "string", "description": "单个矢量/图标节点 ID"},
-						"boardId": map[string]any{"type": "string", "description": "画板 ID（批量导出整板图标；与 nodeId 二选一）"},
-						"out":     map[string]any{"type": "string", "description": "输出文件路径（单节点）或输出目录（批量）"},
-						"offline": map[string]any{"type": "boolean", "description": "仅读取本地 Kiwi 缓存"},
-						"noCache": map[string]any{"type": "boolean", "description": "跳过本地 Kiwi 缓存"},
-					},
-				},
+				InputSchema: urlSchema(map[string]any{
+					"url":     map[string]any{"type": "string", "description": "墨刀分享链接，直接作为参数传入"},
+					"nodeId":  map[string]any{"type": "string", "description": "单个矢量/图标节点 ID"},
+					"boardId": map[string]any{"type": "string", "description": "画板 ID（批量导出整板图标；与 nodeId 二选一）"},
+					"out":     map[string]any{"type": "string", "description": "输出文件路径（单节点）或输出目录（批量）"},
+					"offline": map[string]any{"type": "boolean", "description": "仅读取本地 Kiwi 缓存"},
+					"noCache": map[string]any{"type": "boolean", "description": "跳过本地 Kiwi 缓存"},
+				}, true),
 				Handler: r.handleSVG,
 			},
 			{
@@ -325,18 +320,15 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				Title:       "查询历史版本或导出历史画板",
 				Description: "零浏览器列出墨刀文档历史版本，或导出指定历史版本（latest/prev/#N/版本 ID/版本名）的画板设计规范与可选代码。",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(true), IdempotentHint: mcp.BoolPtr(true)},
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"url":     map[string]any{"type": "string", "description": "墨刀分享链接"},
-						"boardId": map[string]any{"type": "string", "description": "导出指定历史版本时的画板 ID"},
-						"version": map[string]any{"type": "string", "description": "目标版本（latest | prev | #N | 版本 ID | 版本名）；省略时返回版本列表"},
-						"limit":   map[string]any{"type": "integer", "description": "列表模式最多返回条数，默认 30"},
-						"code":    map[string]any{"type": "boolean", "description": "导出指定版本时是否同时生成代码"},
-						"lang":    map[string]any{"type": "string", "enum": []string{"react", "vue", "html"}, "description": "代码目标语言，默认 react"},
-						"outDir":  map[string]any{"type": "string", "description": "可选输出目录"},
-					},
-				},
+				InputSchema: urlSchema(map[string]any{
+					"url":     map[string]any{"type": "string", "description": "墨刀分享链接，直接作为参数传入"},
+					"boardId": map[string]any{"type": "string", "description": "导出指定历史版本时的画板 ID"},
+					"version": map[string]any{"type": "string", "description": "目标版本（latest | prev | #N | 版本 ID | 版本名）；省略时返回版本列表"},
+					"limit":   map[string]any{"type": "integer", "description": "列表模式最多返回条数，默认 30"},
+					"code":    map[string]any{"type": "boolean", "description": "导出指定版本时是否同时生成代码"},
+					"lang":    map[string]any{"type": "string", "enum": []string{"react", "vue", "html"}, "description": "代码目标语言，默认 react"},
+					"outDir":  map[string]any{"type": "string", "description": "可选输出目录"},
+				}, true),
 				Handler: r.handleHistory,
 			},
 			{
@@ -344,16 +336,13 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				Title:       "对比画板版本量化差异",
 				Description: "零浏览器对比同一画板两个版本之间的结构、样式与文案变化（默认 prev 对比 current），可选输出 diff.json 与 diff.md。",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(true), IdempotentHint: mcp.BoolPtr(true)},
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"url":     map[string]any{"type": "string", "description": "墨刀分享链接"},
-						"boardId": map[string]any{"type": "string", "description": "画板 ID（url 含 item-id 时可省略）"},
-						"from":    map[string]any{"type": "string", "description": "基准版本（prev | latest | current | #N | 版本 ID | 版本名），默认 prev"},
-						"to":      map[string]any{"type": "string", "description": "目标版本（current | latest | prev | #N | 版本 ID | 版本名），默认 current"},
-						"outDir":  map[string]any{"type": "string", "description": "可选输出目录（写入 diff.json 和 diff.md）"},
-					},
-				},
+				InputSchema: urlSchema(map[string]any{
+					"url":     map[string]any{"type": "string", "description": "墨刀分享链接，直接作为参数传入"},
+					"boardId": map[string]any{"type": "string", "description": "画板 ID（url 含 item-id 时可省略）"},
+					"from":    map[string]any{"type": "string", "description": "基准版本（prev | latest | current | #N | 版本 ID | 版本名），默认 prev"},
+					"to":      map[string]any{"type": "string", "description": "目标版本（current | latest | prev | #N | 版本 ID | 版本名），默认 current"},
+					"outDir":  map[string]any{"type": "string", "description": "可选输出目录（写入 diff.json 和 diff.md）"},
+				}, true),
 				Handler: r.handleDiff,
 			},
 		},

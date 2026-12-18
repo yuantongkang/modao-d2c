@@ -75,7 +75,8 @@ func TestMCPStdioToolsListStatusAndCaptureDryRun(t *testing.T) {
 	var listResp struct {
 		Result struct {
 			Tools []struct {
-				Name string `json:"name"`
+				Name        string         `json:"name"`
+				InputSchema map[string]any `json:"inputSchema"`
 			} `json:"tools"`
 		} `json:"result"`
 	}
@@ -94,6 +95,9 @@ func TestMCPStdioToolsListStatusAndCaptureDryRun(t *testing.T) {
 		if listResp.Result.Tools[i].Name != want {
 			t.Fatalf("第 %d 个工具预期 %s，实际 %s", i, want, listResp.Result.Tools[i].Name)
 		}
+	}
+	if req, _ := listResp.Result.Tools[2].InputSchema["required"].([]any); len(req) != 1 || req[0] != "url" {
+		t.Fatalf("未设置默认链接时 modao_boards 应声明 url 为必填参数：%v", listResp.Result.Tools[2].InputSchema)
 	}
 
 	if !strings.Contains(lines[2], `"goRenderer"`) || !strings.Contains(lines[2], `go:kiwi-v7`) {
