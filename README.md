@@ -274,6 +274,7 @@ claude mcp add --transport http modao-d2c http://127.0.0.1:8788/mcp
 | 离线读取与渲染 | 预先缓存文档、图片与字体。`boards`、`inspect` 和 `slice` 支持 `--offline`。代码生成仍需联网。 |
 | 重复导出同一张 PNG | `slice --offline --reuse-offline` 校验快照、参数和文件哈希后复用成品。字体或图片更新后，使用 `--no-cache` 重新渲染。 |
 | 检查设计稿更新 | 运行 `modao-d2c check --url "$url"`，查看线上版本和本地缓存状态。 |
+| 检查与自动升级 CLI | 运行 `modao-d2c update --check` 检查新版本，运行 `modao-d2c update` 自动升级（优先按 `npm`/`pnpm`/`bun` 升级，独立二进制通过 GitHub Release 校验 SHA-256 后自替换）。日常命令每 20 小时后台刷新一次本地版本缓存，发现新版本时在 `stderr` 提示；可通过 `modao-d2c update --dismiss` 跳过当前版本提示或设置 `MODAO_NO_UPDATE_CHECK=1` 关闭自动提示。 |
 
 登录文件和缓存默认保存在 `~/.modao-d2c-cli/`。反馈问题时请附操作系统、`modao-d2c version` 输出和脱敏后的错误信息，移除凭证、私有链接和设计内容。
 

@@ -44,5 +44,6 @@ func runDoctor(ctx context.Context, app *cli.App, args []string) error {
 		"nativeProbe":     nil,
 		"nativeError":     "",
 		"daemonRunning":   daemonRunning,
+		"update":          cachedUpdateSummary(config),
 	})
 }
