@@ -1,12 +1,12 @@
 # modao-d2c
 
-**墨刀设计稿命令行工具 · 纯 Go 渲染 · 设计规范提取 · 多倍率切图**
+**墨刀设计稿 CLI 与 MCP 服务 · 纯 Go 渲染 · 设计规范提取 · 多倍率切图**
 
-`modao-d2c` 通过墨刀分享链接和画板 ID，将整板 PNG、JSX/CSS、图层树与设计规范导出到同一目录。前端开发者可据此核对布局与样式，AI Agent 可直接读取结构化属性、按图层提取素材并追踪设计变更。
+`modao-d2c` 提供命令行与内置 MCP 服务（支持 `stdio` 和 `Streamable HTTP`）。通过墨刀分享链接和画板 ID，可将整板 PNG、JSX/CSS、图层树与设计规范导出到同一目录，供前端开发者核对布局与样式，也让 AI Agent 直接调用工具读取结构化属性、切图并追踪设计变更。
 
 默认渲染路径无需启动浏览器。Apple M3 实测，预热后重绘并导出一张 1440 × 900 的 1× PNG 耗时中位数为 **62.90 ms**。独立进程查询含 18 个直属子项的分区，命中本地子集缓存时耗时中位数为 **7.15 ms**。[查看测试条件与完整对照](#性能基准)
 
-[下载 CLI](https://github.com/yuantongkang/modao-d2c/releases/latest) · [npm](https://www.npmjs.com/package/@yuantongkang/modao-d2c) · [快速开始](#快速开始) · [常用任务](#常用任务) · [批量采稿](#批量采稿) · [反馈问题](https://github.com/yuantongkang/modao-d2c/issues)
+[下载 CLI](https://github.com/yuantongkang/modao-d2c/releases/latest) · [npm](https://www.npmjs.com/package/@yuantongkang/modao-d2c) · [快速开始](#快速开始) · [MCP 服务](#mcp-服务) · [常用任务](#常用任务) · [批量采稿](#批量采稿) · [反馈问题](https://github.com/yuantongkang/modao-d2c/issues)
 
 ## 为什么做这个工具
 
@@ -166,6 +166,113 @@ targets:
 modao-d2c capture --url "$url" --manifest boards.yaml --dry-run
 modao-d2c capture --url "$url" --manifest boards.yaml --pack-dir ./out/review
 ```
+
+## MCP 服务
+
+`modao-d2c mcp` 内置标准 Model Context Protocol 服务，支持 `stdio`（默认）和 `Streamable HTTP` 两种传输方式，可在 Codex、Claude Code、Cursor 等客户端中直接调用墨刀采稿能力。首次使用前先在终端完成一次 `modao-d2c auth login`。
+
+### 工具清单
+
+| 工具名 | 覆盖场景 | 主要参数 |
+| --- | --- | --- |
+| `modao_status` | 检查登录态、渲染环境与守护进程，可选对分享稿快速验活 | `url`、`verify`、`nativeProbe` |
+| `modao_check` | 检查设计稿线上版本指纹与本地缓存状态 | `url`、`timeoutSeconds` |
+| `modao_boards` | 枚举页面与画板、关键词筛选、批量精确定位、分区直属子项与走查文字坐标 | `url`、`allPages`、`filter`、`find`、`children`、`text`、`offline` |
+| `modao_inspect` | 提取量化设计规范（字号、行高、颜色、圆角、阴影），可选生成 React/Vue/HTML 代码 | `url`、`boardId`、`code`、`lang`、`outDir`、`includeTree`、`offline` |
+| `modao_capture` | 单板或内联 `targets` 批量采集整板 PNG、JSX/CSS 与证据包，支持分区展开与续采 | `url`、`boardId`、`targets`、`expandSection`、`packDir`、`includeImage` |
+| `modao_slice` | 任意画板或子图层 1×/2×/3× PNG 与 SVG 切图，支持离线复用与内联 PNG 预览 | `url`、`boardId`、`layerId`、`format`、`scale`、`out`、`includeImage` |
+| `modao_assets` | 批量下载画板内无损位图原图，可选同时导出全部矢量图标 | `url`、`boardId`、`svg`、`outDir`、`offline` |
+| `modao_svg` | 无损导出单个矢量节点或整板全部图标为 SVG | `url`、`nodeId`、`boardId`、`out`、`offline` |
+| `modao_history` | 列出历史版本，或导出指定历史版本的画板规范与代码 | `url`、`boardId`、`version`、`limit`、`code` |
+| `modao_diff` | 对比同一画板两个版本的结构、样式与文案差异 | `url`、`boardId`、`from`、`to`、`outDir` |
+
+在 `modao_slice` 和单板 `modao_capture` 中传入 `includeImage: true`，服务会将不超过 4 MiB 的 PNG 以 MCP 图片内容一并返回，方便多模态 Agent 直接查看渲染结果。
+
+### stdio 配置示例
+
+全局安装 `@yuantongkang/modao-d2c` 后，客户端可直接启动 `modao-d2c mcp`。如需指定默认分享稿，可在启动参数追加 `--url` 或通过环境变量 `MODAO_SHARE_URL` 传入。
+
+**Codex**（命令行或 `~/.codex/config.toml`）
+
+```fish
+codex mcp add modao-d2c -- modao-d2c mcp
+```
+
+```toml
+[mcp_servers.modao-d2c]
+command = "modao-d2c"
+args = ["mcp"]
+
+[mcp_servers.modao-d2c.env]
+MODAO_SHARE_URL = "https://modao.cc/design/share/REPLACE_WITH_SHARE_ID"
+```
+
+**Claude Code**
+
+```fish
+claude mcp add modao-d2c -- modao-d2c mcp
+```
+
+**Cursor / Claude Desktop / 通用 JSON**（`.cursor/mcp.json` 或 `.mcp.json`）
+
+```json
+{
+  "mcpServers": {
+    "modao-d2c": {
+      "command": "modao-d2c",
+      "args": ["mcp"],
+      "env": {
+        "MODAO_SHARE_URL": "https://modao.cc/design/share/REPLACE_WITH_SHARE_ID"
+      }
+    }
+  }
+}
+```
+
+### Streamable HTTP 配置示例
+
+需要多个客户端共享同一个本地服务实例，或通过 HTTP 接入时，使用 `--transport http` 启动服务。服务默认仅绑定 `127.0.0.1:8788`，端点为 `/mcp`，健康检查位于 `/health`，并校验请求 `Origin`。若绑定非本机回环地址，必须通过 `--token` 或 `MODAO_MCP_TOKEN` 启用 Bearer 鉴权。
+
+```fish
+set -gx MODAO_MCP_TOKEN 'REPLACE_WITH_RANDOM_TOKEN'
+modao-d2c mcp --transport http --bind 127.0.0.1:8788
+```
+
+**Codex**（命令行或 `~/.codex/config.toml`）
+
+```fish
+codex mcp add modao-d2c --url http://127.0.0.1:8788/mcp --bearer-token-env-var MODAO_MCP_TOKEN
+```
+
+```toml
+[mcp_servers.modao-d2c]
+url = "http://127.0.0.1:8788/mcp"
+bearer_token_env_var = "MODAO_MCP_TOKEN"
+```
+
+**Claude Code**
+
+```fish
+claude mcp add --transport http modao-d2c http://127.0.0.1:8788/mcp \
+  --header "Authorization: Bearer $MODAO_MCP_TOKEN"
+```
+
+**Cursor / 通用 HTTP MCP 客户端**（`.cursor/mcp.json`）
+
+```json
+{
+  "mcpServers": {
+    "modao-d2c": {
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_RANDOM_TOKEN"
+      }
+    }
+  }
+}
+```
+
+本机回环地址（`127.0.0.1`）下如果不设置 `MODAO_MCP_TOKEN`，客户端配置中可省略鉴权请求头。
 
 ## 使用提示
 

@@ -49,6 +49,7 @@ func newApp() *cli.App {
 		"d2c":     {Summary: "采集单个画板", Run: func(ctx context.Context, args []string) error { return runD2C(ctx, app, args) }},
 		"daemon":  {Summary: "管理常驻零浏览器热渲染守护进程（RAM Kiwi + Metal-GL 池）", Usage: "daemon start|status|stop", Run: func(ctx context.Context, args []string) error { return runDaemon(ctx, app, args) }},
 		"doctor":  {Summary: "检查登录态与零浏览器原生 GPU 渲染环境（支持 --native-only）", Run: func(ctx context.Context, args []string) error { return runDoctor(ctx, app, args) }},
+		"mcp":     {Summary: "启动 MCP 服务（支持 stdio 与 Streamable HTTP）", Usage: "mcp [--transport stdio|http] [--bind 127.0.0.1:8788] [--url <分享链接>]", Run: func(ctx context.Context, args []string) error { return runMCP(ctx, app, args) }},
 	}
 	for name, command := range app.Commands {
 		run := command.Run
