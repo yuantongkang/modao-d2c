@@ -188,9 +188,11 @@ modao-d2c capture --url "$url" --manifest boards.yaml --pack-dir ./out/review
 
 在 `modao_slice` 和单板 `modao_capture` 中传入 `includeImage: true`，服务会将不超过 4 MiB 的 PNG 以 MCP 图片内容一并返回，方便多模态 Agent 直接查看渲染结果。
 
+服务端默认不绑定单个设计稿。配置完成后，在对话中直接给出任意墨刀分享链接，Agent 会在调用工具时将其作为 `url` 参数传入，支持随时切换不同设计稿。
+
 ### stdio 配置示例
 
-全局安装 `@yuantongkang/modao-d2c` 后，客户端可直接启动 `modao-d2c mcp`。如需指定默认分享稿，可在启动参数追加 `--url` 或通过环境变量 `MODAO_SHARE_URL` 传入。
+全局安装 `@yuantongkang/modao-d2c` 后，客户端可直接启动 `modao-d2c mcp`。
 
 **Codex**（命令行或 `~/.codex/config.toml`）
 
@@ -202,9 +204,6 @@ codex mcp add modao-d2c -- modao-d2c mcp
 [mcp_servers.modao-d2c]
 command = "modao-d2c"
 args = ["mcp"]
-
-[mcp_servers.modao-d2c.env]
-MODAO_SHARE_URL = "https://modao.cc/design/share/REPLACE_WITH_SHARE_ID"
 ```
 
 **Claude Code**
@@ -220,41 +219,37 @@ claude mcp add modao-d2c -- modao-d2c mcp
   "mcpServers": {
     "modao-d2c": {
       "command": "modao-d2c",
-      "args": ["mcp"],
-      "env": {
-        "MODAO_SHARE_URL": "https://modao.cc/design/share/REPLACE_WITH_SHARE_ID"
-      }
+      "args": ["mcp"]
     }
   }
 }
 ```
 
+如需将某个实例固定为默认分享稿或默认输出目录，可在 `args` 中直接追加 `--url` 或 `--out` 参数，单次工具调用传入的 `url` 始终优先。
+
 ### Streamable HTTP 配置示例
 
-需要多个客户端共享同一个本地服务实例，或通过 HTTP 接入时，使用 `--transport http` 启动服务。服务默认仅绑定 `127.0.0.1:8788`，端点为 `/mcp`，健康检查位于 `/health`，并校验请求 `Origin`。若绑定非本机回环地址，必须通过 `--token` 或 `MODAO_MCP_TOKEN` 启用 Bearer 鉴权。
+需要多个客户端共享同一个本地服务实例，或通过 HTTP 接入时，使用 `--transport http` 启动服务。服务默认仅绑定 `127.0.0.1:8788`，端点为 `/mcp`，健康检查位于 `/health`，并校验请求 `Origin`。
 
 ```fish
-set -gx MODAO_MCP_TOKEN 'REPLACE_WITH_RANDOM_TOKEN'
 modao-d2c mcp --transport http --bind 127.0.0.1:8788
 ```
 
 **Codex**（命令行或 `~/.codex/config.toml`）
 
 ```fish
-codex mcp add modao-d2c --url http://127.0.0.1:8788/mcp --bearer-token-env-var MODAO_MCP_TOKEN
+codex mcp add modao-d2c --url http://127.0.0.1:8788/mcp
 ```
 
 ```toml
 [mcp_servers.modao-d2c]
 url = "http://127.0.0.1:8788/mcp"
-bearer_token_env_var = "MODAO_MCP_TOKEN"
 ```
 
 **Claude Code**
 
 ```fish
-claude mcp add --transport http modao-d2c http://127.0.0.1:8788/mcp \
-  --header "Authorization: Bearer $MODAO_MCP_TOKEN"
+claude mcp add --transport http modao-d2c http://127.0.0.1:8788/mcp
 ```
 
 **Cursor / 通用 HTTP MCP 客户端**（`.cursor/mcp.json`）
@@ -263,16 +258,13 @@ claude mcp add --transport http modao-d2c http://127.0.0.1:8788/mcp \
 {
   "mcpServers": {
     "modao-d2c": {
-      "url": "http://127.0.0.1:8788/mcp",
-      "headers": {
-        "Authorization": "Bearer REPLACE_WITH_RANDOM_TOKEN"
-      }
+      "url": "http://127.0.0.1:8788/mcp"
     }
   }
 }
 ```
 
-本机回环地址（`127.0.0.1`）下如果不设置 `MODAO_MCP_TOKEN`，客户端配置中可省略鉴权请求头。
+绑定非本机回环地址时，需通过 `--token` 启用 Bearer 鉴权，并在客户端补充 `Authorization: Bearer <token>` 请求头。
 
 ## 使用提示
 
