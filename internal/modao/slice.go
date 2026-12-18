@@ -66,6 +66,15 @@ type SliceResult struct {
 	DownloadDir         string  `json:"downloadDir,omitempty"`
 	DiagnosticsDir      string  `json:"diagnosticsDir,omitempty"`
 	PanelTxt            string  `json:"panelText,omitempty"`
+
+	RenderBounds *SliceRenderBounds `json:"renderBounds,omitempty"`
+}
+
+type SliceRenderBounds struct {
+	OffsetX float64 `json:"offsetX"`
+	OffsetY float64 `json:"offsetY"`
+	Width   float64 `json:"width"`
+	Height  float64 `json:"height"`
 }
 
 // findSliceLayer shares the tree lookup between the ordinary and D2C⁺ views.

@@ -1263,7 +1263,8 @@ func (r SliceRenderer) ExportSlice(
 			pageName = page.Name
 		}
 	}
-	source, err := r.renderSlice(ctx, auth, docRes, options, offline, tmpFile, log)
+	var bounds SliceRenderBounds
+	source, err := r.renderSlice(ctx, auth, docRes, options, offline, tmpFile, &bounds, log)
 	if err != nil {
 		if options.GoOnly && errors.Is(err, ErrGoRenderUnsupported) && NativeRendererAvailable(r.Config) {
 			return SliceResult{}, fmt.Errorf("%w；可用 --native-only 按原图层和倍率切图", err)
@@ -1290,7 +1291,7 @@ func (r SliceRenderer) ExportSlice(
 		published.Status = SliceValidationPNGVerified
 	}
 
-	return SliceResult{
+	result := SliceResult{
 		LayerID:             layerID,
 		BoardID:             options.Board.ID,
 		Page:                pageName,
@@ -1313,10 +1314,14 @@ func (r SliceRenderer) ExportSlice(
 		PanelFormat:         panelFormat,
 		SourcePath:          source,
 		DiagnosticsDir:      options.DiagnosticsDir,
-	}, nil
+	}
+	if source == GoPNGRenderer {
+		result.RenderBounds = &bounds
+	}
+	return result, nil
 }
 
-func (r SliceRenderer) renderSlice(ctx context.Context, auth *session.Document, docRes *ZeroBrowserDocResult, options SliceOptions, offline bool, tmpFile string, log io.Writer) (string, error) {
+func (r SliceRenderer) renderSlice(ctx context.Context, auth *session.Document, docRes *ZeroBrowserDocResult, options SliceOptions, offline bool, tmpFile string, bounds *SliceRenderBounds, log io.Writer) (string, error) {
 	if !options.GPUOnly {
 		scene := kiwiScene{doc: docRes.Doc, config: r.Config, auth: auth, offline: offline, scale: options.Scale}
 		if options.Format == "svg" {
@@ -1343,7 +1348,7 @@ func (r SliceRenderer) renderSlice(ctx context.Context, auth *session.Document, 
 			}
 			return GoSVGRenderer, os.WriteFile(tmpFile, data, 0o600)
 		}
-		if err := scene.renderPNG(ctx, options.LayerID, tmpFile, ""); err != nil {
+		if err := scene.renderPNGWithBounds(ctx, options.LayerID, tmpFile, "", bounds); err != nil {
 			return "", fmt.Errorf("%w：%w", ErrGoSlice, err)
 		}
 		return GoPNGRenderer, nil
