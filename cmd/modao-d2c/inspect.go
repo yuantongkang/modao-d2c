@@ -30,6 +30,7 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 	set.Var(&expandPath, "expand-path", "按顺序展开的父图层 id；可重复")
 	outDir := set.String("out", "", "可选输出目录（落盘 dsl.json / design-spec.json / design-spec.md，开启 --code 时同时落盘 raw.txt / raw.css）")
 	withCode := set.Bool("code", false, "同时零浏览器直调官方 dsl2code 生成 React/Vue/HTML + CSS 代码")
+	summary := set.Bool("summary", false, "终端只返回画板摘要与文件路径，完整图层数据仍落盘")
 	lang := set.String("lang", "react", "D2C 目标语言：react | vue | html（需配合 --code）")
 	offline := set.Bool("offline", false, "仅读取本地 Kiwi 二进制缓存（零网络请求，<60ms）")
 	browserMode := set.Bool("browser", false, "强制使用 Chrome 浏览器采集（跳过零浏览器 Kiwi 协议）")
@@ -44,6 +45,9 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 	}
 	if err := cli.RejectArgs(set); err != nil {
 		return err
+	}
+	writeResult := func(resp modao.DaemonInspectResponse) error {
+		return writeInspectResult(app, resp, *summary)
 	}
 	config, err := loadConfig(*configPath)
 	if err != nil {
@@ -87,10 +91,10 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 			})
 			if dErr == nil {
 				if resp.Error != "" {
-					_ = writeEnvelope(app, "inspect", resp)
+					_ = writeResult(resp)
 					return cli.Exit(1, "inspect 失败：%s", resp.Error)
 				}
-				return writeEnvelope(app, "inspect", resp)
+				return writeResult(resp)
 			}
 		}
 	}
@@ -154,7 +158,7 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 					return sErr
 				}
 			}
-			return writeEnvelope(app, "inspect", modao.DaemonInspectResponse{
+			return writeResult(modao.DaemonInspectResponse{
 				BoardID:     id,
 				Name:        targetName,
 				Page:        dslRes.PageName,
@@ -183,7 +187,7 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 					if spec, sErr := modao.BuildDesignSpec(rawDSL); sErr == nil {
 						jsxRaw, _ := os.ReadFile(filepath.Join(entry.D2CDir, "raw.txt"))
 						cssRaw, _ := os.ReadFile(filepath.Join(entry.D2CDir, "raw.css"))
-						return writeEnvelope(app, "inspect", modao.DaemonInspectResponse{
+						return writeResult(modao.DaemonInspectResponse{
 							BoardID: id, Name: targetName, OutDir: entry.D2CDir, Spec: spec,
 							JSXBytes: len(jsxRaw), CSSBytes: len(cssRaw), CacheHit: true,
 							Revision: revPtr, DurationMS: time.Since(started).Milliseconds(),
@@ -221,9 +225,37 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 	if len(capRes.RawDSL) > 0 {
 		spec, _ = modao.BuildDesignSpec(capRes.RawDSL)
 	}
-	return writeEnvelope(app, "inspect", modao.DaemonInspectResponse{
+	return writeResult(modao.DaemonInspectResponse{
 		BoardID: id, Name: targetName, OutDir: dest, Spec: spec,
 		JSXBytes: capRes.Package.JSXBytes, CSSBytes: capRes.Package.CSSBytes,
 		Revision: revPtr, DurationMS: time.Since(started).Milliseconds(),
 	})
+}
+
+func writeInspectResult(app *cli.App, resp modao.DaemonInspectResponse, summary bool) error {
+	if !summary || resp.Spec == nil {
+		return writeEnvelope(app, "inspect", resp)
+	}
+	spec := resp.Spec
+	resp.Spec = nil
+	var files map[string]string
+	if resp.OutDir != "" {
+		files = map[string]string{
+			"markdown": filepath.Join(resp.OutDir, "design-spec.md"),
+			"json":     filepath.Join(resp.OutDir, "design-spec.json"),
+			"dsl":      filepath.Join(resp.OutDir, "dsl.json"),
+		}
+		if resp.JSXBytes > 0 {
+			files["code"] = filepath.Join(resp.OutDir, "raw.txt")
+		}
+		if resp.CSSBytes > 0 {
+			files["css"] = filepath.Join(resp.OutDir, "raw.css")
+		}
+	}
+	return writeEnvelope(app, "inspect", struct {
+		modao.DaemonInspectResponse
+		Board     modao.SpecBoard   `json:"board"`
+		Summary   modao.SpecSummary `json:"summary"`
+		SpecFiles map[string]string `json:"specFiles,omitempty"`
+	}{resp, spec.Board, spec.Summary, files})
 }

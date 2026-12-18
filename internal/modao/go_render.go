@@ -66,6 +66,10 @@ type kiwiScene struct {
 }
 
 func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize string) error {
+	return scene.renderPNGWithBounds(ctx, id, path, captureSize, nil)
+}
+
+func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captureSize string, bounds *SliceRenderBounds) error {
 	doc, scale := scene.doc, scene.scale
 	if err := validateSliceScale(scale); err != nil {
 		return err
@@ -84,7 +88,7 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 	if scene.offline {
 		scene.imagePaths = EnsureCachedImages(ctx, scene.config, scene.auth, CollectSubtreeImageHashes(doc, id), true)
 	}
-	pixels, _, _, err := scene.renderClipped(ctx, root, 0, nil, window)
+	pixels, left, top, err := scene.renderClipped(ctx, root, 0, nil, window)
 	if err != nil {
 		return err
 	}
@@ -92,10 +96,12 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 		pixels = downsampleText2(pixels)
 	}
 	if matrix := root.Transform; matrix != nil && (matrix.M00 != 1 || matrix.M01 != 0 || matrix.M10 != 0 || matrix.M11 != 1) {
-		pixels, err = rotateRoot(pixels, *matrix)
+		var minX, minY float64
+		pixels, minX, minY, err = rotateRoot(pixels, *matrix)
 		if err != nil {
 			return err
 		}
+		left, top = matrix.M00*left+matrix.M01*top+minX/scale, matrix.M10*left+matrix.M11*top+minY/scale
 	}
 	// 切图使用可见区域，整板截图必须与画板本身同尺寸。
 	if captureSize != "" {
@@ -120,6 +126,9 @@ func (scene *kiwiScene) renderPNG(ctx context.Context, id, path, captureSize str
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
+	}
+	if bounds != nil {
+		*bounds = SliceRenderBounds{OffsetX: left, OffsetY: top, Width: float64(pixels.Rect.Dx()) / scale, Height: float64(pixels.Rect.Dy()) / scale}
 	}
 	if pixels.Rect.Dx()*pixels.Rect.Dy() >= 256<<10 {
 		return errors.Join(encodeScenePNG(ctx, file, pixels), file.Close(), ctx.Err())

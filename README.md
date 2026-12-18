@@ -124,6 +124,12 @@ modao-d2c boards --url "$url" --find '1:1' --children --text \
 modao-d2c inspect --url "$url" --board-id 1:2 --out ./out/spec
 ```
 
+给 Agent 或脚本使用时可加 `--summary`。终端只输出画板、统计与 `specFiles` 路径，完整图层树继续写入 `design-spec.json`，可按批注对应的节点 ID 按需读取。
+
+```fish
+modao-d2c inspect --url "$url" --board-id 1:2 --summary --code --out ./out/spec
+```
+
 ### 导出图标和图片
 
 `slice` 按图层 ID 导出指定倍率的 PNG，无需预设切图规格。`assets --svg` 批量提取画板内的位图原图与矢量图标。示例中 `1:2` 为画板 ID，`1:3` 为图标 ID。
@@ -135,6 +141,8 @@ modao-d2c assets --url "$url" --board-id 1:2 --svg --out ./out/assets
 ```
 
 单独导出 SVG 时使用 `--format svg` 和 `.svg` 文件名。复杂效果可能以内嵌 PNG 的方式保留，查看回执中的 `sourcePath` 可确认实际输出形式。
+
+纯 Go PNG 回执的 `renderBounds` 使用设计逻辑像素。`offsetX` 和 `offsetY` 相对于图层在直接父容器中的变换锚点，`width` 和 `height` 是含效果外扩的画布尺寸。例如图层锚点为 `(100, 60)`，回执偏移为 `(-4, -6)`，切图左上角应放在 `(96, 54)`。图层原尺寸仍可从 `logicalWidth`、`logicalHeight` 读取。带阴影或模糊的装饰通常不传 `--layer-size`，以保留效果外缘。该参数用于要求输出严格匹配指定尺寸。旧缓存中缺少 `renderBounds` 时，可加 `--no-cache` 重新导出。
 
 大分区导出 PNG 时，传入已量测的整板 `--size WxH` 或子图层 `--layer-size WxH`。超出 PNG 像素预算时，CLI 在渲染前给出建议倍率。若分区包含纯 Go 引擎无法处理的光栅或组件，可在已安装原生渲染组件的环境用相同倍率追加 `--native-only`。
 

@@ -43,6 +43,9 @@ func TestGoSliceWithoutGPUOrDocumentFile(t *testing.T) {
 		if result.SourcePath != GoPNGRenderer || result.SHA256 != SHA256Bytes(data) || !result.PNGValidated || !result.DimensionsValidated || result.Width != 16 || result.Height != 12 {
 			t.Fatalf("纯 Go 导出回执错误 %+v", result)
 		}
+		if result.RenderBounds == nil || *result.RenderBounds != (SliceRenderBounds{Width: 8, Height: 6}) {
+			t.Fatalf("整板坐标错误：%+v", result.RenderBounds)
+		}
 		pixels, err := png.Decode(bytes.NewReader(data))
 		if err != nil {
 			t.Fatal(err)
@@ -53,6 +56,33 @@ func TestGoSliceWithoutGPUOrDocumentFile(t *testing.T) {
 		if len(doc.Doc.ByID["1:3"].FillPaints) != 0 {
 			t.Fatal("渲染改写了共享文档")
 		}
+	}
+}
+
+func TestGoSliceReportsEffectAndRotationOffsets(t *testing.T) {
+	shape := &KiwiNode{
+		GUID: KiwiGUID{1, 1}, Type: "RECTANGLE", Size: &KiwiVec2{X: 8, Y: 6},
+		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, A: 1}}},
+	}
+	doc := &ZeroBrowserDocResult{Doc: BuildKiwiDoc("test", &KiwiMsg{Nodes: []*KiwiNode{shape}})}
+	options := SliceOptions{Board: Target{ID: "1:1"}, Format: "png", Scale: 2, Out: filepath.Join(t.TempDir(), "out.png")}
+	shape.Effects = []KiwiEffect{{Type: effectForegroundBlur, Radius: 4}}
+	result, err := (SliceRenderer{}).ExportSlice(t.Context(), nil, doc, options, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := SliceRenderBounds{OffsetX: -4, OffsetY: -4, Width: 16, Height: 14}
+	if result.RenderBounds == nil || *result.RenderBounds != want || !result.PNGValidated || result.DimensionsValidated {
+		t.Fatalf("模糊画布坐标或校验状态错误：%+v，坐标 %+v", result, result.RenderBounds)
+	}
+	shape.Transform = &KiwiMatrix{M01: -1, M10: 1, M02: 20, M12: 30}
+	result, err = (SliceRenderer{}).ExportSlice(t.Context(), nil, doc, options, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = SliceRenderBounds{OffsetX: -10, OffsetY: -4, Width: 14, Height: 16}
+	if result.RenderBounds == nil || *result.RenderBounds != want {
+		t.Fatalf("旋转后的画布相对图层锚点错误：%+v，期望 %+v", result.RenderBounds, want)
 	}
 }
 

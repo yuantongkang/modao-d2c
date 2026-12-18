@@ -32,20 +32,20 @@ func multiplyAlpha(img *image.NRGBA, mask *image.Alpha, opacity float64) {
 	}
 }
 
-func rotateRoot(src *image.NRGBA, m KiwiMatrix) (*image.NRGBA, error) {
+func rotateRoot(src *image.NRGBA, m KiwiMatrix) (*image.NRGBA, float64, float64, error) {
 	if !paintMatrixFinite(m) || math.Abs(m.M00*m.M11-m.M01*m.M10) < 1e-12 {
-		return nil, errors.New("无效的图层变换矩阵")
+		return nil, 0, 0, errors.New("无效的图层变换矩阵")
 	}
 	width, height := float64(src.Rect.Dx()), float64(src.Rect.Dy())
 	minX, minY := min(0.0, m.M00*width)+min(0.0, m.M01*height), min(0.0, m.M10*width)+min(0.0, m.M11*height)
 	w := math.Ceil(math.Abs(m.M00)*width + math.Abs(m.M01)*height)
 	h := math.Ceil(math.Abs(m.M10)*width + math.Abs(m.M11)*height)
 	if !(w*h <= maxRasterPixels && w >= 1 && h >= 1) {
-		return nil, fmt.Errorf("%w：旋转后画布过大", ErrGoRenderUnsupported)
+		return nil, 0, 0, fmt.Errorf("%w：旋转后画布过大", ErrGoRenderUnsupported)
 	}
 	out := image.NewNRGBA(image.Rect(0, 0, int(w), int(h)))
 	draw.ApproxBiLinear.Transform(out, f64.Aff3{m.M00, m.M01, -minX, m.M10, m.M11, -minY}, src, src.Rect, draw.Src, nil)
-	return out, nil
+	return out, minX, minY, nil
 }
 
 // 逐级消费实例覆盖路径，同一母版的兄弟实例可以拥有不同的文案和样式。
