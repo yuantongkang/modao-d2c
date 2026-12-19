@@ -8,6 +8,52 @@ import (
 	"testing"
 )
 
+func BenchmarkGroupOpacity1440x900(b *testing.B) {
+	pixels := image.NewNRGBA(image.Rect(0, 0, 1440, 900))
+	for b.Loop() {
+		multiplyAlpha(pixels, nil, 0.65)
+	}
+}
+
+func TestLayerMaskSubImage(t *testing.T) {
+	parent := image.NewNRGBA(image.Rect(0, 0, 9, 5))
+	part := parent.SubImage(image.Rect(2, 1, 6, 4)).(*image.NRGBA)
+	part.SetNRGBA(3, 3, color.NRGBA{R: 255, A: 255})
+	for kind, want := range map[string]byte{"ALPHA": 255, "LUMINANCE": 54} {
+		if got := layerMask(part, kind).AlphaAt(3, 3).A; got != want {
+			t.Errorf("%s 子图蒙版：得到 %d，期望 %d", kind, got, want)
+		}
+	}
+}
+
+func TestLayerAlphaMatchesReference(t *testing.T) {
+	for _, opacity := range []float64{0, 0.1, 0.5, 0.65, 1} {
+		for _, mask := range []*image.Alpha{nil, image.NewAlpha(image.Rect(0, 0, 256, 256)), image.NewAlpha(image.Rect(1, 2, 251, 252))} {
+			img := image.NewNRGBA(image.Rect(0, 0, 259, 256)).SubImage(image.Rect(0, 0, 256, 256)).(*image.NRGBA)
+			for y := range 256 {
+				for x := range 256 {
+					img.Pix[y*img.Stride+4*x+3] = byte(x)
+					if mask != nil {
+						mask.SetAlpha(x, y, color.Alpha{A: byte(y)})
+					}
+				}
+			}
+			multiplyAlpha(img, mask, opacity)
+			for y := range 256 {
+				for x := range 256 {
+					v := float64(x) * opacity
+					if mask != nil {
+						v *= float64(mask.AlphaAt(x, y).A) / 255
+					}
+					if img.NRGBAAt(x, y).A != paintClampByte(v) {
+						t.Fatalf("透明度 %g，坐标 (%d,%d) 的透明通道不一致", opacity, x, y)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestGoCompositeRotatedMask(t *testing.T) {
 	doc := goSceneFixture()
 	mask, fill := doc.ByID["1:2"], doc.ByID["1:3"]

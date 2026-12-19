@@ -161,6 +161,13 @@ func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) er
 		grid = 65536 * 4
 	}
 	rows := make([][]crossing, mask.Rect.Dy()*ySamples)
+	// 常规字形每条扫描线只需少量交点。共享连续存储，每行独立限容。
+	if len(rows) <= 4096 {
+		storage := make([]crossing, 4*len(rows))
+		for i := range rows {
+			rows[i] = storage[i*4 : i*4 : (i+1)*4]
+		}
+	}
 	budget := 4 << 20
 	for _, e := range edges {
 		// 在设备坐标中对齐顶点，再与采样行求交。

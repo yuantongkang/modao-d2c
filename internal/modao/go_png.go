@@ -41,13 +41,30 @@ type pngBand struct {
 	length   int
 }
 
+const pngBandBytes = 512 << 10
+
+// 每个并行任务独占一块行缓冲区。超宽画布的单行可能超过上限，不放入池中。
+var pngRows = sync.Pool{New: func() any { return new([pngBandBytes]byte) }}
+
 func encodeScenePNG(ctx context.Context, output io.Writer, pixels *image.NRGBA) error {
 	width, height := pixels.Rect.Dx(), pixels.Rect.Dy()
 	stride := 1 + width*4
-	rows := max(1, (512<<10)/stride)
+	rows := max(1, pngBandBytes/stride)
 	bands := make([]pngBand, (height+rows-1)/rows)
 	err := parallelRanges(len(bands), func(start, end int) error {
-		buffer := make([]byte, stride*min(rows, height))
+		size := stride * min(rows, height)
+		var buffer []byte
+		if size <= pngBandBytes {
+			scratch := pngRows.Get().(*[pngBandBytes]byte)
+			defer pngRows.Put(scratch)
+			buffer = scratch[:size]
+		} else {
+			buffer = make([]byte, size)
+		}
+		// 上一次编码的行宽可能不同，重新写入每行的 PNG 过滤器字节。
+		for i := 0; i < size; i += stride {
+			buffer[i] = 0
+		}
 		for index := start; index < end; index++ {
 			if err := ctx.Err(); err != nil {
 				return err

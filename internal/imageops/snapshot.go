@@ -20,6 +20,15 @@ type PNGSnapshot struct {
 }
 
 func ReadPNGSnapshot(path string) (PNGSnapshot, error) {
+	return readPNGSnapshot(path, true)
+}
+
+// ReadValidatedPNG 保留已校验的原始字节和哈希，发布切图时无需保留解码像素。
+func ReadValidatedPNG(path string) (PNGSnapshot, error) {
+	return readPNGSnapshot(path, false)
+}
+
+func readPNGSnapshot(path string, decode bool) (PNGSnapshot, error) {
 	stat, err := os.Lstat(path)
 	if err != nil {
 		return PNGSnapshot{}, err
@@ -31,7 +40,7 @@ func ReadPNGSnapshot(path string) (PNGSnapshot, error) {
 	if err != nil {
 		return PNGSnapshot{}, err
 	}
-	info, img, err := validatePNGAndDecode(raw, 0, 0)
+	info, img, err := inspectPNG(raw, 0, 0, decode)
 	if err != nil {
 		return PNGSnapshot{}, err
 	}

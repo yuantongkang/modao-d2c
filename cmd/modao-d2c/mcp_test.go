@@ -41,6 +41,14 @@ func TestMCPFlagValidation(t *testing.T) {
 	}
 }
 
+func TestMCPCaptureRejectsConflictingTargets(t *testing.T) {
+	r := &mcpRuntime{defaultOutDir: t.TempDir()}
+	_, err := r.handleCapture(t.Context(), map[string]any{"boardId": "1:2", "manifest": "unused.yaml", "dryRun": true})
+	if err == nil || !strings.Contains(err.Error(), "互斥") {
+		t.Fatalf("不应静默忽略 boardId：%v", err)
+	}
+}
+
 func TestMCPStdioToolsListStatusAndCaptureDryRun(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

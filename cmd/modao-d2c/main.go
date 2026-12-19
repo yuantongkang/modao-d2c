@@ -32,7 +32,7 @@ func main() {
 
 func newApp() *cli.App {
 	app := &cli.App{
-		Name: "modao-d2c", Summary: "零浏览器墨刀采稿 CLI：画板 JSX/CSS、原生 GPU PNG/SVG、量化规范与历史差异", Version: version.Version,
+		Name: "modao-d2c", Summary: "精确还原墨刀设计稿：查询画板、读取设计参数、导出参考代码和切图", Version: version.Version,
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 	}
 	app.Commands = map[string]cli.Command{
@@ -49,7 +49,7 @@ func newApp() *cli.App {
 		"history": {Summary: "历史版本列表、预览与证据化代码导出", Run: func(ctx context.Context, args []string) error { return runHistory(ctx, app, args) }},
 		"diff":    {Summary: "零浏览器双版本画板结构/样式/文案量化差异", Run: func(ctx context.Context, args []string) error { return runDiff(ctx, app, args) }},
 		"d2c":     {Summary: "采集单个画板", Run: func(ctx context.Context, args []string) error { return runD2C(ctx, app, args) }},
-		"daemon":  {Summary: "管理常驻零浏览器热渲染守护进程（RAM Kiwi + Metal-GL 池）", Usage: "daemon start|status|stop", Run: func(ctx context.Context, args []string) error { return runDaemon(ctx, app, args) }},
+		"daemon":  {Summary: "管理常驻进程，复用设计文档和渲染资源", Usage: "daemon start|status|stop", Run: func(ctx context.Context, args []string) error { return runDaemon(ctx, app, args) }},
 		"doctor":  {Summary: "检查登录态与零浏览器原生 GPU 渲染环境（支持 --native-only）", Run: func(ctx context.Context, args []string) error { return runDoctor(ctx, app, args) }},
 		"mcp":     {Summary: "启动 MCP 服务（支持 stdio 与 Streamable HTTP）", Usage: "mcp [--transport stdio|http] [--bind 127.0.0.1:8788] [--url <分享链接>]", Run: func(ctx context.Context, args []string) error { return runMCP(ctx, app, args) }},
 		"update":  {Summary: "检查或自动升级到最新版本（优先 npm/pnpm/bun，支持 Go 与 GitHub 校验替换）", Usage: "update [--check] [--method auto|npm|pnpm|bun|go|github] [--dismiss]", Run: func(ctx context.Context, args []string) error { return runUpdate(ctx, app, args) }},

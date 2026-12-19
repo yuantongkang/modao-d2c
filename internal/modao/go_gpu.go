@@ -188,13 +188,13 @@ func makeGoGPUGaussianParams(width, height int, sigma float64, mode gaussianMode
 }
 
 func gpuBlurPremultiplied(img *image.NRGBA, radius int) (*image.NRGBA, bool) {
-	backend := activeGoGPU()
-	if backend == nil || radius <= 0 {
-		return nil, false
-	}
 	bounds := img.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
-	if width*height < gpuMinBoxBlurPixels {
+	if radius <= 0 || width*height < gpuMinBoxBlurPixels {
+		return nil, false
+	}
+	backend := activeGoGPU()
+	if backend == nil {
 		return nil, false
 	}
 	result := image.NewNRGBA(bounds)
@@ -206,12 +206,12 @@ func gpuBlurPremultiplied(img *image.NRGBA, radius int) (*image.NRGBA, bool) {
 }
 
 func gpuBackdropBlurComposite(dst *image.NRGBA, mask *image.Alpha, radius int) bool {
-	backend := activeGoGPU()
-	if backend == nil || radius <= 0 {
+	width, height := dst.Rect.Dx(), dst.Rect.Dy()
+	if radius <= 0 || width*height < gpuMinBoxBlurPixels {
 		return false
 	}
-	width, height := dst.Rect.Dx(), dst.Rect.Dy()
-	if width*height < gpuMinBoxBlurPixels {
+	backend := activeGoGPU()
+	if backend == nil {
 		return false
 	}
 	dstStart := dst.PixOffset(dst.Rect.Min.X, dst.Rect.Min.Y)
@@ -220,12 +220,12 @@ func gpuBackdropBlurComposite(dst *image.NRGBA, mask *image.Alpha, radius int) b
 }
 
 func gpuFilterGaussian(input *image.RGBA, sigma float64, mode gaussianMode) (*image.RGBA, bool) {
-	backend := activeGoGPU()
-	if backend == nil {
-		return nil, false
-	}
 	width, height := input.Rect.Dx(), input.Rect.Dy()
 	if width*height < gpuMinGaussianPixels {
+		return nil, false
+	}
+	backend := activeGoGPU()
+	if backend == nil {
 		return nil, false
 	}
 	params := makeGoGPUGaussianParams(width, height, sigma, mode)
@@ -241,12 +241,12 @@ func gpuFilterGaussian(input *image.RGBA, sigma float64, mode gaussianMode) (*im
 }
 
 func gpuGaussianOutput(input *image.RGBA, result *image.NRGBA, bounds, output image.Rectangle, sigma float64, mode gaussianMode) bool {
-	backend := activeGoGPU()
-	if backend == nil || output.Empty() {
+	width, height := input.Rect.Dx(), input.Rect.Dy()
+	if output.Empty() || width*height < gpuMinGaussianPixels && output.Dx()*output.Dy() < gpuMinGaussianPixels {
 		return false
 	}
-	width, height := input.Rect.Dx(), input.Rect.Dy()
-	if width*height < gpuMinGaussianPixels && output.Dx()*output.Dy() < gpuMinGaussianPixels {
+	backend := activeGoGPU()
+	if backend == nil {
 		return false
 	}
 	params := makeGoGPUGaussianParams(width, height, sigma, mode)
@@ -267,11 +267,11 @@ func gpuGaussianOutput(input *image.RGBA, result *image.NRGBA, bounds, output im
 }
 
 func gpuCompositePixels(dst, src *image.NRGBA, rect, area image.Rectangle) bool {
-	backend := activeGoGPU()
-	if backend == nil {
+	if area.Dx()*area.Dy() < gpuMinCompositePixels {
 		return false
 	}
-	if area.Dx()*area.Dy() < gpuMinCompositePixels {
+	backend := activeGoGPU()
+	if backend == nil {
 		return false
 	}
 	srcX := src.Rect.Min.X + area.Min.X - rect.Min.X
@@ -282,12 +282,12 @@ func gpuCompositePixels(dst, src *image.NRGBA, rect, area image.Rectangle) bool 
 }
 
 func gpuCompositeBackdrop(dst, blurred *image.NRGBA, mask *image.Alpha) bool {
-	backend := activeGoGPU()
-	if backend == nil {
-		return false
-	}
 	width, height := dst.Rect.Dx(), dst.Rect.Dy()
 	if width*height < gpuMinBackdropPixels {
+		return false
+	}
+	backend := activeGoGPU()
+	if backend == nil {
 		return false
 	}
 	dstStart := dst.PixOffset(dst.Rect.Min.X, dst.Rect.Min.Y)

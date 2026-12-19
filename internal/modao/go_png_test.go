@@ -4,10 +4,40 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"io"
 	"testing"
 
 	"github.com/yuantongkang/modao-d2c/internal/imageops"
 )
+
+func BenchmarkScenePNG1440x900(b *testing.B) {
+	pixels := image.NewNRGBA(image.Rect(0, 0, 1440, 900))
+	for i := range pixels.Pix {
+		pixels.Pix[i] = byte(i*37 + i/1031)
+	}
+	for b.Loop() {
+		if err := encodeScenePNG(b.Context(), io.Discard, pixels); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestScenePNGChangingStride(t *testing.T) {
+	for _, width := range []int{1024, 513, 131072, 319} {
+		pixels := image.NewNRGBA(image.Rect(0, 0, width, 3))
+		for i := range pixels.Pix {
+			pixels.Pix[i] = byte(i%251 + 1)
+		}
+		var buf bytes.Buffer
+		if err := encodeScenePNG(t.Context(), &buf, pixels); err != nil {
+			t.Fatal(err)
+		}
+		got, err := png.Decode(&buf)
+		if err != nil || !bytes.Equal(got.(*image.NRGBA).Pix, pixels.Pix) {
+			t.Fatalf("宽度 %d 的 PNG 像素回读失败：%v", width, err)
+		}
+	}
+}
 
 func TestScenePNGParallelRoundTrip(t *testing.T) {
 	source := image.NewNRGBA(image.Rect(0, 0, 1040, 767))

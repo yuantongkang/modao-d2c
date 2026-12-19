@@ -172,6 +172,15 @@ func sliceCacheKey(fileKey, layerID, format string, scale float64) string {
 
 // LookupSlice verifies both revisionKey match and on-disk SHA-256 integrity of a cached slice.
 func (c *DocCache) LookupSlice(rev DocumentRevision, layerID, format string, scale float64) (CachedSliceEntry, bool) {
+	entry, ok := c.sliceCandidate(rev, layerID, format, scale)
+	if !ok || verifyCachedSliceSource(entry.Result.Out, entry.Result.SHA256) != nil {
+		return CachedSliceEntry{}, false
+	}
+	return entry, true
+}
+
+// 仅筛选索引；返回给调用方之前必须验证实际文件。
+func (c *DocCache) sliceCandidate(rev DocumentRevision, layerID, format string, scale float64) (CachedSliceEntry, bool) {
 	if !rev.Cacheable() || strings.TrimSpace(layerID) == "" {
 		return CachedSliceEntry{}, false
 	}
@@ -184,10 +193,6 @@ func (c *DocCache) LookupSlice(rev DocumentRevision, layerID, format string, sca
 	entry, ok := idx.Slices[key]
 	docCacheMu.Unlock()
 	if !ok || entry.RevisionKey != rev.RevisionKey || entry.Scale != scale || entry.Result.Out == "" || entry.Result.SHA256 == "" {
-		return CachedSliceEntry{}, false
-	}
-	digest, err := FileSHA256(entry.Result.Out)
-	if err != nil || digest != entry.Result.SHA256 {
 		return CachedSliceEntry{}, false
 	}
 	return entry, true
@@ -207,11 +212,29 @@ func (options SliceOptions) acceptsRenderer(source string) bool {
 }
 
 func (c *DocCache) LookupSliceForOptions(rev DocumentRevision, options SliceOptions) (CachedSliceEntry, bool) {
+	entry, ok := c.sliceCandidateForOptions(rev, options)
+	if !ok || verifyCachedSliceSource(entry.Result.Out, entry.Result.SHA256) != nil {
+		return CachedSliceEntry{}, false
+	}
+	return entry, true
+}
+
+// RestoreSlice 将校验与发布合并，让文件只读一次。独立查询仍需自行验证。
+func (c *DocCache) RestoreSlice(rev DocumentRevision, options SliceOptions) (SliceResult, bool) {
+	entry, ok := c.sliceCandidateForOptions(rev, options)
+	if !ok {
+		return SliceResult{}, false
+	}
+	result, err := MaterializeCachedSlice(entry, options.Out)
+	return result, err == nil
+}
+
+func (c *DocCache) sliceCandidateForOptions(rev DocumentRevision, options SliceOptions) (CachedSliceEntry, bool) {
 	layerID := strings.TrimSpace(options.LayerID)
 	if layerID == "" {
 		layerID = strings.TrimSpace(options.Board.ID)
 	}
-	entry, ok := c.LookupSlice(rev, layerID, options.Format, options.Scale)
+	entry, ok := c.sliceCandidate(rev, layerID, options.Format, options.Scale)
 	if ok && !options.acceptsRenderer(entry.Result.SourcePath) {
 		return CachedSliceEntry{}, false
 	}
@@ -275,7 +298,9 @@ func MaterializeCachedSlice(entry CachedSliceEntry, outPath string) (SliceResult
 	}
 	absSrc, errSrc := filepath.Abs(res.Out)
 	absDst, errDst := filepath.Abs(dst)
-	if errSrc == nil && errDst == nil && absSrc == absDst {
+	// 两端均与回执匹配时，避免重复创建临时文件和原子替换。
+	samePath := errSrc == nil && errDst == nil && absSrc == absDst
+	if samePath || verifyCachedSliceSource(dst, wantSHA) == nil {
 		if err := verifyCachedSliceSource(res.Out, wantSHA); err != nil {
 			return SliceResult{}, err
 		}

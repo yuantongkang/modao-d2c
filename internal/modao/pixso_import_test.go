@@ -20,6 +20,28 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// 指定本地快照和画板后，测量读取、解码、绘制、校验、写入的完整路径。
+func BenchmarkSnapshotExport(b *testing.B) {
+	path, board := os.Getenv("MODAO_BENCH_PIXKW"), os.Getenv("MODAO_BENCH_BOARD")
+	if path == "" || board == "" {
+		b.Skip("请设置 MODAO_BENCH_PIXKW 和 MODAO_BENCH_BOARD")
+	}
+	config, err := LoadConfig("")
+	if err != nil {
+		b.Fatal(err)
+	}
+	opts := SliceOptions{Board: Target{ID: board}, LayerID: os.Getenv("MODAO_BENCH_LAYER"), GoOnly: true, Format: "png", Scale: 3, Out: filepath.Join(b.TempDir(), "bench.png")}
+	for b.Loop() {
+		doc, err := LoadPixsoScope(b.Context(), config, path, "", sliceScope(opts))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := (SliceRenderer{Config: config}).ExportSlice(b.Context(), nil, &ZeroBrowserDocResult{Doc: doc}, opts, true, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestLoadPixsoArchiveEndToEnd(t *testing.T) {
 	schema, err := DefaultKiwiSchema()
 	if err != nil {
@@ -347,6 +369,10 @@ func newTestHTTPServer(t *testing.T, body []byte, status int) string {
 }
 
 func encodeTestPixsoDocument(t *testing.T, schema *KiwiSchema) []byte {
+	return encodePixsoFixture(t, schema, false)
+}
+
+func encodePixsoFixture(t *testing.T, schema *KiwiSchema, frameOnly bool) []byte {
 	t.Helper()
 	messageFields := func(defName string) map[string]*kiwiFieldDef {
 		def := schema.ByName[defName]
@@ -401,7 +427,11 @@ func encodeTestPixsoDocument(t *testing.T, schema *KiwiSchema) []byte {
 	buf.WriteVarUint(msg["sessionID"].Value)
 	buf.WriteVarUint(2)
 	buf.WriteVarUint(msg["pixsoNodes"].Value)
-	buf.WriteVarUint(5)
+	if frameOnly {
+		buf.WriteVarUint(2)
+	} else {
+		buf.WriteVarUint(5)
+	}
 
 	writeNodeWithGUID := func(localID uint32, writeBody func()) {
 		buf.WriteVarUint(nodeDef["guid"].Value)
@@ -447,6 +477,10 @@ func encodeTestPixsoDocument(t *testing.T, schema *KiwiSchema) []byte {
 		buf.WriteVarUint(0)
 	})
 
+	if frameOnly {
+		buf.WriteVarUint(0)
+		return buf.Bytes()
+	}
 	writeNodeWithGUID(3, func() {
 		buf.WriteVarUint(nodeDef["parentIndex"].Value)
 		parentFields := messageFields("ParentIndex")

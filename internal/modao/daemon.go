@@ -1271,17 +1271,13 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 		if rev, revErr := d.checkRevisionCached(r.Context(), d.config, shareURL, req.NoCache); revErr == nil && rev.Cacheable() {
 			revPtr = &rev
 			if !req.NoCache {
-				if entry, ok := cache.LookupSliceForOptions(rev, cacheOptions); ok {
-					if matRes, matErr := MaterializeCachedSlice(entry, req.Options.Out); matErr == nil {
-						d.cacheHits.Add(1)
-						writeServiceJSON(w, http.StatusOK, DaemonSliceResponse{
-							Result:      matRes,
-							CacheHit:    true,
-							ZeroBrowser: true,
-							DurationMS:  time.Since(started).Milliseconds(),
-						})
-						return
-					}
+				if result, ok := cache.RestoreSlice(rev, cacheOptions); ok {
+					d.cacheHits.Add(1)
+					writeServiceJSON(w, http.StatusOK, DaemonSliceResponse{
+						Result: result, CacheHit: true, ZeroBrowser: true,
+						DurationMS: time.Since(started).Milliseconds(),
+					})
+					return
 				}
 			}
 		}

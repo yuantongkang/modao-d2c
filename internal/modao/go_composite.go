@@ -14,6 +14,25 @@ import (
 )
 
 func multiplyAlpha(img *image.NRGBA, mask *image.Alpha, opacity float64) {
+	if mask == nil {
+		if opacity == 1 {
+			return
+		}
+		// 大图层的透明度保持不变，只需对 256 种输入各舍入一次。
+		if img.Rect.Dx()*img.Rect.Dy() >= 1024 {
+			var alpha [256]byte
+			for i := range alpha {
+				alpha[i] = paintClampByte(float64(i) * opacity)
+			}
+			for y := range img.Rect.Dy() {
+				row := img.Pix[y*img.Stride:][:4*img.Rect.Dx()]
+				for i := 3; i < len(row); i += 4 {
+					row[i] = alpha[row[i]]
+				}
+			}
+			return
+		}
+	}
 	for y := 0; y < img.Rect.Dy(); y++ {
 		if opacity == 1 && mask != nil && mask.Rect.Min == (image.Point{}) && img.Rect.Dx() == mask.Rect.Dx() && y < mask.Rect.Dy() {
 			row := mask.Pix[y*mask.Stride:][:mask.Rect.Dx()]
@@ -193,13 +212,19 @@ func opaqueRow(row []byte) bool {
 
 func layerMask(part *image.NRGBA, kind string) *image.Alpha {
 	mask := image.NewAlpha(part.Rect)
-	for i := range mask.Pix {
-		pixel := part.Pix[i*4 : i*4+4]
-		alpha := pixel[3]
-		if kind == "LUMINANCE" {
-			alpha = paintClampByte((0.2126*float64(pixel[0]) + 0.7152*float64(pixel[1]) + 0.0722*float64(pixel[2])) * float64(alpha) / 255)
+	for y := range part.Rect.Dy() {
+		src := part.Pix[y*part.Stride:][:4*part.Rect.Dx()]
+		dst := mask.Pix[y*mask.Stride:][:part.Rect.Dx()]
+		if kind != "LUMINANCE" {
+			for x := range dst {
+				dst[x] = src[4*x+3]
+			}
+			continue
 		}
-		mask.Pix[i] = alpha
+		for x := range dst {
+			pixel := src[4*x : 4*x+4]
+			dst[x] = paintClampByte((0.2126*float64(pixel[0]) + 0.7152*float64(pixel[1]) + 0.0722*float64(pixel[2])) * float64(pixel[3]) / 255)
+		}
 	}
 	return mask
 }
