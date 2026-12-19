@@ -16,6 +16,10 @@ for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
   fi
   mkdir -p "dist/$target"
   if [[ "${SKIP_EXISTING_BINS:-0}" == "1" && -s "dist/$target/$name" ]]; then
+    # actions/upload-artifact 下载后会丢失可执行位，跳过编译时也必须显式恢复。
+    if [[ "$os" != "win32" ]]; then
+      chmod +x "dist/$target/$name"
+    fi
     continue
   fi
   cgo=0
