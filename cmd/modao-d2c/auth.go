@@ -12,16 +12,20 @@ import (
 
 func runAuth(ctx context.Context, app *cli.App, args []string) error {
 	if len(args) == 0 {
-		return cli.Exit(2, "用法：modao-d2c auth status|path|login|verify|ensure")
+		return cli.Exit(2, "用法：modao-d2c auth status|path|login|import-chrome|verify|ensure")
 	}
 	action := args[0]
 	if action == "-h" || action == "--help" || action == "help" {
-		_, _ = app.Stderr.Write([]byte("用法：modao-d2c auth status|path|login|verify|ensure\n  status  检查本地墨刀登录态文件\n  path    输出登录态文件路径\n  login   打开独立浏览器完成人工登录\n  verify  验证登录态对目标分享稿是否有效\n  ensure  校验并在失效时自动引导登录\n"))
+		_, _ = app.Stderr.Write([]byte("用法：modao-d2c auth status|path|login|import-chrome|verify|ensure\n  status  检查本地墨刀登录态文件\n  path    输出登录态文件路径\n  login   打开独立浏览器完成人工登录\n  import-chrome  通过独立 Chrome 登录，可用 --url 验活\n  verify  验证登录态对目标分享稿是否有效\n  ensure  校验并在失效时自动引导登录\n"))
 		return nil
 	}
 	set := cli.NewFlagSet("modao-d2c auth "+action, app.Stderr)
 	configPath := set.String("config", "", "YAML 配置路径")
-	if action == "login" {
+	if action == "login" || action == "import-chrome" {
+		var target string
+		if action == "import-chrome" {
+			set.StringVar(&target, "url", "", "独立 Chrome 登录后验证的墨刀分享链接")
+		}
 		timeout := set.Duration("timeout", 5*time.Minute, "登录等待时长")
 		if err := set.Parse(args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -36,6 +40,14 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 		if err != nil {
 			return err
 		}
+		if *timeout <= 0 {
+			return cli.Exit(2, "--timeout 必须大于 0")
+		}
+		if target != "" {
+			if err := applyShareURLOverride(&config, target); err != nil {
+				return err
+			}
+		}
 		status, err := modao.Login(ctx, modao.LoginOptions{
 			Config: config, Timeout: *timeout, Stdin: app.Stdin, Stderr: app.Stderr,
 		})
@@ -44,6 +56,20 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 		}
 		if !status.OK {
 			return cli.Exit(1, "登录态写入后校验失败")
+		}
+		if action == "import-chrome" {
+			if target != "" {
+				verifyCtx, cancel := context.WithTimeout(ctx, modao.DefaultAuthVerifyTimeout)
+				defer cancel()
+				if _, err := modao.CheckDocumentRevision(verifyCtx, config, nil, config.Browser.ShareURL); err != nil {
+					return cli.Exit(3, "已保存登录态，分享稿验证失败：%w", err)
+				}
+			}
+			return writeEnvelope(app, "auth", struct {
+				modao.AuthStatus
+				AuthMethod string `json:"authMethod"`
+				Verified   bool   `json:"verified"`
+			}{status, "interactive-chrome", target != ""})
 		}
 		return writeEnvelope(app, "auth", status)
 	}

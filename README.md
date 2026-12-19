@@ -74,6 +74,8 @@ Apple M3 实测 `BenchmarkApplyGoBackdrop1440x900Radius144`（1440 × 900、半�
 
 ### 1. 定位目标画板
 
+`modao-d2c auth import-chrome --url "$url"` 会打开独立 Chrome 窗口，用户登录后保存本次会话并验证分享稿。省略 `--url` 只登录。此入口不读取日常 Chrome 配置，旧版的配置目录和存储提取选项已停用。
+
 以下示例使用 fish。将 `url` 设为已获访问权限的墨刀分享链接。Bash 和 Zsh 使用 `url='…'` 赋值。
 
 ```fish
