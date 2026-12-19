@@ -125,3 +125,36 @@ jobs:
             exit 1
           fi
           npm publish "${tarballs[0]}" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+      - name: 触发 npmmirror 镜像同步
+        continue-on-error: true
+        run: |
+          pkg='@yuantongkang/modao-d2c'
+          tarballs=("$RUNNER_TEMP"/npm-package/*.tgz)
+          target_version=$(tar -xOzf "${tarballs[0]}" package/package.json | node -e 'const fs=require("node:fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).version)')
+          echo "Waiting for registry.npmjs.org to expose ${pkg}@${target_version} ..."
+          npm_ready=0
+          for i in $(seq 1 30); do
+            npm_ver=$(curl -fsS --max-time 15 -H 'Cache-Control: no-cache' "https://registry.npmjs.org/${pkg}/latest?t=$(date +%s)" | node -e 'const fs=require("node:fs"); try { console.log(JSON.parse(fs.readFileSync(0,"utf8")).version || ""); } catch {}' || true)
+            if [[ "$npm_ver" == "$target_version" ]]; then
+              echo "registry.npmjs.org ready: ${pkg}@${npm_ver}"
+              npm_ready=1
+              break
+            fi
+            sleep 10
+          done
+          if [[ "$npm_ready" != "1" ]]; then
+            echo "::warning::registry.npmjs.org 在 300s 内尚未暴露 ${target_version}，仍尝试触发 npmmirror 同步"
+          fi
+          sync_url="https://registry-direct.npmmirror.com/${pkg}/sync?sync_upstream=true"
+          echo "Triggering npmmirror sync for ${pkg}@${target_version} ..."
+          resp=$(curl -fsS -X PUT "$sync_url" --max-time 20 || true)
+          echo "npmmirror sync response: ${resp}"
+          for i in $(seq 1 20); do
+            sleep 3
+            mirror_ver=$(curl -fsS --max-time 10 -H 'Cache-Control: no-cache' "https://registry.npmmirror.com/${pkg}/latest?t=$(date +%s)" | node -e 'const fs=require("node:fs"); try { console.log(JSON.parse(fs.readFileSync(0,"utf8")).version || ""); } catch {}' || true)
+            if [[ "$mirror_ver" == "$target_version" ]]; then
+              echo "npmmirror synced: ${pkg}@${mirror_ver}"
+              exit 0
+            fi
+          done
+          echo "::warning::npmmirror 同步已触发但尚未在 60s 内看到 ${target_version}，请稍后复查"
