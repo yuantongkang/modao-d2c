@@ -306,6 +306,12 @@ func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, pai
 }
 
 func gaussianOutput(ctx context.Context, input *image.RGBA, result *image.NRGBA, bounds, output image.Rectangle, sigma float64, mode gaussianMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if gpuGaussianOutput(input, result, bounds, output, sigma, mode) {
+		return nil
+	}
 	filtered, err := filterGaussian(ctx, input, sigma, mode)
 	if err != nil {
 		return err
@@ -341,6 +347,16 @@ func storePremultiplied(result *image.NRGBA, x, y int, pixel [4]byte) {
 }
 
 func filterGaussian(ctx context.Context, input *image.RGBA, sigma float64, mode gaussianMode) (*image.RGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if out, ok := gpuFilterGaussian(input, sigma, mode); ok {
+		return out, nil
+	}
+	return filterGaussianCPU(ctx, input, sigma, mode)
+}
+
+func filterGaussianCPU(ctx context.Context, input *image.RGBA, sigma float64, mode gaussianMode) (*image.RGBA, error) {
 	bounds := input.Rect
 	width, height := bounds.Dx(), bounds.Dy()
 	shrink := min(1.0, gaussianMaxSigma/sigma)

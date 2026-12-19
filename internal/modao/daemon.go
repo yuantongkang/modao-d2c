@@ -645,6 +645,7 @@ type DaemonSliceResponse struct {
 type DaemonHealthResponse struct {
 	KiwiDSLVersion   int                   `json:"kiwiDslVersion,omitempty"`
 	GoRenderer       string                `json:"goRenderer,omitempty"`
+	GoGPU            *GoGPUInfo            `json:"goGPU,omitempty"`
 	OK               bool                  `json:"ok"`
 	Service          string                `json:"service"`
 	PID              int                   `json:"pid"`
@@ -724,6 +725,7 @@ func (d *Daemon) handleHealth(w http.ResponseWriter) {
 	writeServiceJSON(w, http.StatusOK, DaemonHealthResponse{
 		KiwiDSLVersion:   kiwiDSLVersion,
 		GoRenderer:       GoPNGRenderer,
+		GoGPU:            func() *GoGPUInfo { g := InspectGoGPU(); return &g }(),
 		OK:               true,
 		Service:          "modao-d2c-daemon",
 		PID:              os.Getpid(),

@@ -21,9 +21,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
+      - name: Build macOS Go binaries with native Metal GPU (arm64 + x64)
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          for pair in "darwin-arm64:arm64" "darwin-x64:amd64"; do
+            target=${pair%%:*}
+            arch=${pair##*:}
+            mkdir -p "dist/$target"
+            CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X github.com/yuantongkang/modao-d2c/internal/version.Version=$version" \
+              -o "dist/$target/modao-d2c" ./cmd/modao-d2c
+          done
+          ./dist/darwin-arm64/modao-d2c doctor --gpu || true
       - name: Build macOS native-gl addons (arm64 + x64)
         run: |
           node_inc=$(node -p 'const path=require("node:path"); path.join(path.dirname(process.execPath), "..", "include", "node")')
@@ -63,11 +78,11 @@ jobs:
           node-version: '24'
       - run: go vet ./...
       - run: go test -race ./...
-      - run: bash scripts/build-npm.sh
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: native-gl-darwin
           path: dist
+      - run: SKIP_EXISTING_BINS=1 bash scripts/build-npm.sh
       - name: Verify npm tarball installation
         run: |
           test -s dist/darwin-arm64/native-gl/modao_gl.node

@@ -119,6 +119,7 @@ func (server *designServer) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 			"ok": true, "version": version.Version, "busy": len(server.busy) != 0,
 			"sessionReady": modao.InspectAuth(server.config).OK, "nativeAvailable": modao.NativeRendererAvailable(server.config),
 			"goRenderer": modao.GoPNGRenderer,
+			"goGPU":      modao.InspectGoGPU(),
 			"shareCount": len(server.shares),
 		})
 		return

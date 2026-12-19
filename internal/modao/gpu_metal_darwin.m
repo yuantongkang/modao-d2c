@@ -1,0 +1,1049 @@
+//go:build darwin && cgo
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <pthread.h>
+#include <string.h>
+#include <stdio.h>
+#include "gpu_metal_darwin.h"
+
+static const char* kModaoMetalSource =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"struct BoxParams {\n"
+"    int32_t width;\n"
+"    int32_t height;\n"
+"    int32_t radius;\n"
+"    int32_t _pad;\n"
+"};\n"
+"\n"
+"struct ResizeParams {\n"
+"    int32_t srcW;\n"
+"    int32_t srcH;\n"
+"    int32_t borderW;\n"
+"    int32_t borderH;\n"
+"    int32_t dstW;\n"
+"    int32_t dstH;\n"
+"    int32_t pad;\n"
+"    int32_t _pad;\n"
+"};\n"
+"\n"
+"struct GaussTap {\n"
+"    int32_t offset;\n"
+"    int32_t frac256;\n"
+"    float weight;\n"
+"    float _pad;\n"
+"};\n"
+"\n"
+"struct GaussAxisParams {\n"
+"    int32_t width;\n"
+"    int32_t height;\n"
+"    int32_t tapCount;\n"
+"    int32_t horizontal;\n"
+"    int32_t mode;\n"
+"    int32_t firstChannel;\n"
+"    int32_t _p0;\n"
+"    int32_t _p1;\n"
+"};\n"
+"\n"
+"struct GaussOutputParams {\n"
+"    int32_t filtW;\n"
+"    int32_t filtH;\n"
+"    int32_t boundsW;\n"
+"    int32_t boundsH;\n"
+"    int32_t outOffsetX;\n"
+"    int32_t outOffsetY;\n"
+"    int32_t outW;\n"
+"    int32_t outH;\n"
+"};\n"
+"\n"
+"struct SizeParams {\n"
+"    int32_t width;\n"
+"    int32_t height;\n"
+"};\n"
+"\n"
+"static inline uchar4 sample_texture_exact(device const uchar4* tex, int32_t tw, int32_t th, float fx, float fy) {\n"
+"    fx = clamp(fx, 0.0f, float(tw - 1));\n"
+"    fy = clamp(fy, 0.0f, float(th - 1));\n"
+"    int32_t x0 = int32_t(fx);\n"
+"    int32_t y0 = int32_t(fy);\n"
+"    int32_t x1 = min(x0 + 1, tw - 1);\n"
+"    int32_t y1 = min(y0 + 1, th - 1);\n"
+"    int32_t u = int32_t((fx - float(x0)) * 256.0f + 0.5f);\n"
+"    int32_t v = int32_t((fy - float(y0)) * 256.0f + 0.5f);\n"
+"    int4 p00 = int4(tex[y0 * tw + x0]);\n"
+"    int4 p10 = int4(tex[y0 * tw + x1]);\n"
+"    int4 p01 = int4(tex[y1 * tw + x0]);\n"
+"    int4 p11 = int4(tex[y1 * tw + x1]);\n"
+"    int4 top = p00 * (256 - u) + p10 * u;\n"
+"    int4 bot = p01 * (256 - u) + p11 * u;\n"
+"    int4 val = (top * (256 - v) + bot * v + 2048) >> 12;\n"
+"    val = select(val, val - 1, val > 2040);\n"
+"    return uchar4((val + 8) >> 4);\n"
+"}\n"
+"\n"
+"kernel void box_premul(device const uchar4* src [[buffer(0)]],\n"
+"                       device uchar4* dst [[buffer(1)]],\n"
+"                       constant SizeParams& p [[buffer(2)]],\n"
+"                       uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (int32_t(gid.x) >= p.width || int32_t(gid.y) >= p.height) return;\n"
+"    uint idx = gid.y * uint(p.width) + gid.x;\n"
+"    uint4 c = uint4(src[idx]);\n"
+"    uint a = c.w;\n"
+"    uint3 rgb = (c.xyz * a + 127u) / 255u;\n"
+"    dst[idx] = uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), uchar(a));\n"
+"}\n"
+"\n"
+"kernel void box_blur_h(device const uchar4* src [[buffer(0)]],\n"
+"                       device uchar4* dst [[buffer(1)]],\n"
+"                       constant BoxParams& p [[buffer(2)]],\n"
+"                       uint2 gid [[thread_position_in_grid]]) {\n"
+"    int32_t y = int32_t(gid.y);\n"
+"    int32_t x0 = int32_t(gid.x) * 64;\n"
+"    if (y >= p.height || x0 >= p.width) return;\n"
+"    int32_t w = p.width;\n"
+"    int32_t x1 = min(x0 + 64, w);\n"
+"    int32_t r = p.radius;\n"
+"    uint span = uint(r * 2 + 1);\n"
+"    uint halfSpan = span >> 1;\n"
+"    int32_t base = y * w;\n"
+"    uint4 sums = uint4(0u);\n"
+"    for (int32_t i = x0 - r; i <= x0 + r; ++i) {\n"
+"        sums += uint4(src[base + clamp(i, 0, w - 1)]);\n"
+"    }\n"
+"    for (int32_t x = x0; x < x1; ++x) {\n"
+"        dst[base + x] = uchar4((sums + halfSpan) / span);\n"
+"        sums = sums - uint4(src[base + clamp(x - r, 0, w - 1)]) + uint4(src[base + clamp(x + r + 1, 0, w - 1)]);\n"
+"    }\n"
+"}\n"
+"\n"
+"kernel void box_blur_v(device const uchar4* src [[buffer(0)]],\n"
+"                       device uchar4* dst [[buffer(1)]],\n"
+"                       constant BoxParams& p [[buffer(2)]],\n"
+"                       uint2 gid [[thread_position_in_grid]]) {\n"
+"    int32_t x = int32_t(gid.x);\n"
+"    int32_t y0 = int32_t(gid.y) * 64;\n"
+"    if (x >= p.width || y0 >= p.height) return;\n"
+"    int32_t w = p.width;\n"
+"    int32_t h = p.height;\n"
+"    int32_t y1 = min(y0 + 64, h);\n"
+"    int32_t r = p.radius;\n"
+"    uint span = uint(r * 2 + 1);\n"
+"    uint halfSpan = span >> 1;\n"
+"    uint4 sums = uint4(0u);\n"
+"    for (int32_t i = y0 - r; i <= y0 + r; ++i) {\n"
+"        sums += uint4(src[clamp(i, 0, h - 1) * w + x]);\n"
+"    }\n"
+"    for (int32_t y = y0; y < y1; ++y) {\n"
+"        dst[y * w + x] = uchar4((sums + halfSpan) / span);\n"
+"        sums = sums - uint4(src[clamp(y - r, 0, h - 1) * w + x]) + uint4(src[clamp(y + r + 1, 0, h - 1) * w + x]);\n"
+"    }\n"
+"}\n"
+"\n"
+"kernel void box_unpremul(device const uchar4* src [[buffer(0)]],\n"
+"                         device uchar4* dst [[buffer(1)]],\n"
+"                         constant SizeParams& p [[buffer(2)]],\n"
+"                         uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (int32_t(gid.x) >= p.width || int32_t(gid.y) >= p.height) return;\n"
+"    uint idx = gid.y * uint(p.width) + gid.x;\n"
+"    uchar4 px = src[idx];\n"
+"    uint a = uint(px.w);\n"
+"    if (a == 255u) {\n"
+"        dst[idx] = px;\n"
+"        return;\n"
+"    }\n"
+"    if (a == 0u) {\n"
+"        dst[idx] = uchar4(0);\n"
+"        return;\n"
+"    }\n"
+"    uint3 rgb = min(uint3(255u), (uint3(px.xyz) * 255u + (a >> 1)) / a);\n"
+"    dst[idx] = uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), uchar(a));\n"
+"}\n"
+"\n"
+"kernel void gauss_downsample2(device const uchar4* src [[buffer(0)]],\n"
+"                              device uchar4* dst [[buffer(1)]],\n"
+"                              constant ResizeParams& p [[buffer(2)]],\n"
+"                              uint2 gid [[thread_position_in_grid]]) {\n"
+"    int32_t x = int32_t(gid.x);\n"
+"    int32_t y = int32_t(gid.y);\n"
+"    if (x >= p.dstW || y >= p.dstH) return;\n"
+"    int32_t sw = p.srcW;\n"
+"    int32_t r0 = (2 * y) * sw + 2 * x;\n"
+"    int32_t r1 = (2 * y + 1) * sw + 2 * x;\n"
+"    int4 sum = int4(src[r0]) + int4(src[r0 + 1]) + int4(src[r1]) + int4(src[r1 + 1]);\n"
+"    int4 out = select((sum + 2) / 4, (sum + 1) / 4, sum > 510);\n"
+"    dst[y * p.dstW + x] = uchar4(out);\n"
+"}\n"
+"\n"
+"kernel void gauss_resize_pad(device const uchar4* src [[buffer(0)]],\n"
+"                             device const uchar4* border [[buffer(1)]],\n"
+"                             device uchar4* dst [[buffer(2)]],\n"
+"                             constant ResizeParams& p [[buffer(3)]],\n"
+"                             uint2 gid [[thread_position_in_grid]]) {\n"
+"    int32_t outW = p.dstW + 2 * p.pad;\n"
+"    int32_t outH = p.dstH + 2 * p.pad;\n"
+"    int32_t gx = int32_t(gid.x);\n"
+"    int32_t gy = int32_t(gid.y);\n"
+"    if (gx >= outW || gy >= outH) return;\n"
+"    int32_t x = gx - p.pad;\n"
+"    int32_t y = gy - p.pad;\n"
+"    bool useBorder = (p.pad > 0) && (x < 0 || x >= p.dstW || y < 0 || y >= p.dstH);\n"
+"    device const uchar4* tex = useBorder ? border : src;\n"
+"    int32_t tw = useBorder ? p.borderW : p.srcW;\n"
+"    int32_t th = useBorder ? p.borderH : p.srcH;\n"
+"    float u = (float(x) + 0.5f) * float(tw) / float(p.dstW) - 0.5f;\n"
+"    float v = (float(y) + 0.5f) * float(th) / float(p.dstH) - 0.5f;\n"
+"    dst[gy * outW + gx] = sample_texture_exact(tex, tw, th, u, v);\n"
+"}\n"
+"\n"
+"static inline int32_t gauss_axis_index(int32_t idx, int32_t length, int32_t mode) {\n"
+"    if (mode == 1) {\n"
+"        int32_t span = length - 2;\n"
+"        int32_t modSpan = span * 2;\n"
+"        int32_t p = (idx - 1) % modSpan;\n"
+"        if (p < 0) p += modSpan;\n"
+"        idx = 1 + min(p, modSpan - 1 - p);\n"
+"    }\n"
+"    return clamp(idx, 0, length - 1);\n"
+"}\n"
+"\n"
+"kernel void gauss_axis(device const uchar4* src [[buffer(0)]],\n"
+"                       device uchar4* dst [[buffer(1)]],\n"
+"                       constant GaussAxisParams& p [[buffer(2)]],\n"
+"                       constant GaussTap* taps [[buffer(3)]],\n"
+"                       uint2 gid [[thread_position_in_grid]]) {\n"
+"    int32_t x = int32_t(gid.x);\n"
+"    int32_t y = int32_t(gid.y);\n"
+"    if (x >= p.width || y >= p.height) return;\n"
+"    int32_t length = p.horizontal ? p.width : p.height;\n"
+"    int32_t pos = p.horizontal ? x : y;\n"
+"    float4 acc = float4(0.0f);\n"
+"    for (int32_t k = 0; k < p.tapCount; ++k) {\n"
+"        GaussTap t = taps[k];\n"
+"        int32_t idx0 = gauss_axis_index(pos + t.offset, length, p.mode);\n"
+"        int32_t idx1 = gauss_axis_index(pos + t.offset + 1, length, p.mode);\n"
+"        int32_t p0 = p.horizontal ? (y * p.width + idx0) : (idx0 * p.width + x);\n"
+"        int32_t p1 = p.horizontal ? (y * p.width + idx1) : (idx1 * p.width + x);\n"
+"        int4 a = int4(src[p0]);\n"
+"        int4 b = int4(src[p1]);\n"
+"        int4 q = (a * (256 - t.frac256) + b * t.frac256 + 8) >> 4;\n"
+"        acc += float4(q) * (t.weight * (1.0f / 16.0f));\n"
+"    }\n"
+"    uchar4 out = uchar4(0);\n"
+"    if (p.firstChannel == 0) {\n"
+"        out.x = uchar(clamp(floor(acc.x + 0.5f), 0.0f, 255.0f));\n"
+"        out.y = uchar(clamp(floor(acc.y + 0.5f), 0.0f, 255.0f));\n"
+"        out.z = uchar(clamp(floor(acc.z + 0.5f), 0.0f, 255.0f));\n"
+"    }\n"
+"    out.w = uchar(clamp(floor(acc.w + 0.5f), 0.0f, 255.0f));\n"
+"    dst[y * p.width + x] = out;\n"
+"}\n"
+"\n"
+"kernel void gauss_output_nrgba(device const uchar4* filtered [[buffer(0)]],\n"
+"                               device uchar4* dst [[buffer(1)]],\n"
+"                               constant GaussOutputParams& p [[buffer(2)]],\n"
+"                               uint2 gid [[thread_position_in_grid]]) {\n"
+"    int32_t ox = int32_t(gid.x);\n"
+"    int32_t oy = int32_t(gid.y);\n"
+"    if (ox >= p.outW || oy >= p.outH) return;\n"
+"    float xScale = float(p.filtW - 2) / float(p.boundsW);\n"
+"    float yScale = float(p.filtH - 2) / float(p.boundsH);\n"
+"    float u = (float(ox + p.outOffsetX) + 0.5f) * xScale + 0.5f;\n"
+"    float v = (float(oy + p.outOffsetY) + 0.5f) * yScale + 0.5f;\n"
+"    uchar4 px = sample_texture_exact(filtered, p.filtW, p.filtH, u, v);\n"
+"    uint a = uint(px.w);\n"
+"    uint idx = uint(oy) * uint(p.outW) + uint(ox);\n"
+"    if (a == 255u) {\n"
+"        dst[idx] = px;\n"
+"        return;\n"
+"    }\n"
+"    if (a == 0u) {\n"
+"        dst[idx] = uchar4(0);\n"
+"        return;\n"
+"    }\n"
+"    uint3 rgb = min(uint3(255u), (uint3(px.xyz) * 255u + (a >> 1)) / a);\n"
+"    dst[idx] = uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), uchar(a));\n"
+"}\n"
+"\n"
+"kernel void composite_over_nrgba(device uchar4* dst [[buffer(0)]],\n"
+"                                 device const uchar4* src [[buffer(1)]],\n"
+"                                 constant SizeParams& p [[buffer(2)]],\n"
+"                                 uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (int32_t(gid.x) >= p.width || int32_t(gid.y) >= p.height) return;\n"
+"    uint idx = gid.y * uint(p.width) + gid.x;\n"
+"    uchar4 s = src[idx];\n"
+"    uint a = uint(s.w);\n"
+"    if (a == 0u) return;\n"
+"    uchar4 d = dst[idx];\n"
+"    if (a == 255u || d.w == 0) {\n"
+"        dst[idx] = s;\n"
+"        return;\n"
+"    }\n"
+"    if (d.w == 255) {\n"
+"        uint inv = 255u - a;\n"
+"        uint3 rgb = (uint3(s.xyz) * a + 127u) / 255u + (uint3(d.xyz) * inv + 127u) / 255u;\n"
+"        dst[idx] = uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), 255);\n"
+"        return;\n"
+"    }\n"
+"    uint back = uint(d.w) * (255u - a);\n"
+"    uint alpha = a * 255u + back;\n"
+"    uint halfA = alpha >> 1;\n"
+"    uint3 rgb = (uint3(s.xyz) * a * 255u + uint3(d.xyz) * back + halfA) / alpha;\n"
+"    uint outA = (alpha + 127u) / 255u;\n"
+"    dst[idx] = uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), uchar(outA));\n"
+"}\n"
+"\n"
+"kernel void composite_backdrop_nrgba(device uchar4* dst [[buffer(0)]],\n"
+"                                     device const uchar4* blur [[buffer(1)]],\n"
+"                                     device const uchar* mask [[buffer(2)]],\n"
+"                                     constant SizeParams& p [[buffer(3)]],\n"
+"                                     uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (int32_t(gid.x) >= p.width || int32_t(gid.y) >= p.height) return;\n"
+"    uint idx = gid.y * uint(p.width) + gid.x;\n"
+"    uint cov = uint(mask[idx]);\n"
+"    if (cov == 0u) return;\n"
+"    uchar4 b = blur[idx];\n"
+"    if (cov == 255u && b.w != 0) {\n"
+"        dst[idx] = b;\n"
+"        return;\n"
+"    }\n"
+"    uchar4 d = dst[idx];\n"
+"    uint wDst = uint(d.w) * (255u - cov);\n"
+"    uint wSrc = uint(b.w) * cov;\n"
+"    uint wTot = wDst + wSrc;\n"
+"    if (wTot == 0u) {\n"
+"        dst[idx] = uchar4(0);\n"
+"        return;\n"
+"    }\n"
+"    float invTot = 1.0f / float(wTot);\n"
+"    float3 rgb = (float3(d.xyz) * float(wDst) + float3(b.xyz) * float(wSrc)) * invTot;\n"
+"    uchar3 outRGB = uchar3(clamp(floor(rgb + 0.5f), 0.0f, 255.0f));\n"
+"    uchar outA = uchar(clamp(floor(float(wTot) / 255.0f + 0.5f), 0.0f, 255.0f));\n"
+"    dst[idx] = uchar4(outRGB.x, outRGB.y, outRGB.z, outA);\n"
+"}\n";
+
+typedef struct {
+    int32_t width;
+    int32_t height;
+    int32_t radius;
+    int32_t _pad;
+} BoxParams;
+
+typedef struct {
+    int32_t srcW;
+    int32_t srcH;
+    int32_t borderW;
+    int32_t borderH;
+    int32_t dstW;
+    int32_t dstH;
+    int32_t pad;
+    int32_t _pad;
+} ResizeParams;
+
+typedef struct {
+    int32_t width;
+    int32_t height;
+    int32_t tapCount;
+    int32_t horizontal;
+    int32_t mode;
+    int32_t firstChannel;
+    int32_t _p0;
+    int32_t _p1;
+} GaussAxisParams;
+
+typedef struct {
+    int32_t filtW;
+    int32_t filtH;
+    int32_t boundsW;
+    int32_t boundsH;
+    int32_t outOffsetX;
+    int32_t outOffsetY;
+    int32_t outW;
+    int32_t outH;
+} GaussOutputParams;
+
+typedef struct {
+    int32_t width;
+    int32_t height;
+} SizeParams;
+
+#define MODAO_METAL_POOL_CAP 16
+
+struct ModaoMetalCtx {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLComputePipelineState> pBoxPremul;
+    id<MTLComputePipelineState> pBoxBlurH;
+    id<MTLComputePipelineState> pBoxBlurV;
+    id<MTLComputePipelineState> pBoxUnpremul;
+    id<MTLComputePipelineState> pGaussDown2;
+    id<MTLComputePipelineState> pGaussResizePad;
+    id<MTLComputePipelineState> pGaussAxis;
+    id<MTLComputePipelineState> pGaussOutput;
+    id<MTLComputePipelineState> pCompositeOver;
+    id<MTLComputePipelineState> pCompositeBackdrop;
+    pthread_mutex_t poolLock;
+    id<MTLBuffer> pool[MODAO_METAL_POOL_CAP];
+    int poolCount;
+};
+
+static void write_err(char* buf, size_t len, const char* msg) {
+    if (!buf || len == 0) return;
+    snprintf(buf, len, "%s", msg ? msg : "");
+}
+
+static id<MTLBuffer> acquire_buf(ModaoMetalCtx* ctx, NSUInteger minBytes) {
+    if (minBytes < 256) minBytes = 256;
+    id<MTLBuffer> chosen = nil;
+    pthread_mutex_lock(&ctx->poolLock);
+    int bestIdx = -1;
+    NSUInteger bestLen = NSUIntegerMax;
+    for (int i = 0; i < ctx->poolCount; ++i) {
+        NSUInteger blen = ctx->pool[i].length;
+        if (blen >= minBytes && blen < bestLen) {
+            bestLen = blen;
+            bestIdx = i;
+        }
+    }
+    if (bestIdx >= 0) {
+        chosen = ctx->pool[bestIdx];
+        ctx->pool[bestIdx] = ctx->pool[ctx->poolCount - 1];
+        ctx->pool[ctx->poolCount - 1] = nil;
+        ctx->poolCount--;
+    }
+    pthread_mutex_unlock(&ctx->poolLock);
+    if (chosen) return chosen;
+    // Round up to 4KB page multiple for reuse efficiency.
+    NSUInteger allocBytes = (minBytes + 4095) & ~(NSUInteger)4095;
+    return [ctx->device newBufferWithLength:allocBytes options:MTLResourceStorageModeShared];
+}
+
+static void release_buf(ModaoMetalCtx* ctx, id<MTLBuffer> buf) {
+    if (!buf) return;
+    // Do not keep huge (>64MB) buffers pinned forever in the pool.
+    if (buf.length > (64u << 20)) {
+        [buf release];
+        return;
+    }
+    pthread_mutex_lock(&ctx->poolLock);
+    if (ctx->poolCount < MODAO_METAL_POOL_CAP) {
+        ctx->pool[ctx->poolCount++] = buf;
+        buf = nil;
+    }
+    pthread_mutex_unlock(&ctx->poolLock);
+    if (buf) {
+        [buf release];
+    }
+}
+
+static void copy_rows_in(uint8_t* dstPacked, const uint8_t* src, int32_t srcStride, int32_t rowBytes, int32_t height) {
+    if (srcStride == rowBytes) {
+        memcpy(dstPacked, src, (size_t)rowBytes * (size_t)height);
+        return;
+    }
+    for (int32_t y = 0; y < height; ++y) {
+        memcpy(dstPacked + (size_t)y * (size_t)rowBytes, src + (size_t)y * (size_t)srcStride, (size_t)rowBytes);
+    }
+}
+
+static void copy_rows_out(uint8_t* dst, int32_t dstStride, const uint8_t* srcPacked, int32_t rowBytes, int32_t height) {
+    if (dstStride == rowBytes) {
+        memcpy(dst, srcPacked, (size_t)rowBytes * (size_t)height);
+        return;
+    }
+    for (int32_t y = 0; y < height; ++y) {
+        memcpy(dst + (size_t)y * (size_t)dstStride, srcPacked + (size_t)y * (size_t)rowBytes, (size_t)rowBytes);
+    }
+}
+
+static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso, int32_t w, int32_t h) {
+    NSUInteger tw = pso.threadExecutionWidth;
+    if (tw == 0) tw = 16;
+    NSUInteger maxT = pso.maxTotalThreadsPerThreadgroup;
+    NSUInteger th = maxT / tw;
+    if (th > 16) th = 16;
+    if (th == 0) th = 1;
+    if (tw > 16) tw = 16;
+    MTLSize grid = MTLSizeMake((NSUInteger)w, (NSUInteger)h, 1);
+    MTLSize tg = MTLSizeMake(tw, th, 1);
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+static NSString* metal_cache_path(id<MTLDevice> dev) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (const char* p = kModaoMetalSource; *p; ++p) {
+        hash ^= (uint8_t)(*p);
+        hash *= 1099511628211ULL;
+    }
+    const char* dname = [[dev name] UTF8String];
+    if (dname) {
+        for (const char* p = dname; *p; ++p) {
+            hash ^= (uint8_t)(*p);
+            hash *= 1099511628211ULL;
+        }
+    }
+    NSString* tmp = NSTemporaryDirectory();
+    return [tmp stringByAppendingPathComponent:[NSString stringWithFormat:@"modao-metal-pso-%016llx.bin", hash]];
+}
+
+static id<MTLComputePipelineState> make_pipeline_cached(
+    id<MTLDevice> dev,
+    id<MTLLibrary> lib,
+    id<MTLBinaryArchive> archive,
+    BOOL archiveLoaded,
+    BOOL* archiveDirty,
+    NSString* name,
+    char* err_buf,
+    size_t err_len
+) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Metal kernel not found: %s", [name UTF8String]);
+        write_err(err_buf, err_len, msg);
+        return nil;
+    }
+    NSError* err = nil;
+    MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+    desc.computeFunction = fn;
+    if (archive && archiveLoaded) {
+        desc.binaryArchives = @[archive];
+    }
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&err];
+    if (pso && archive && !archiveLoaded) {
+        NSError* addErr = nil;
+        if ([archive addComputePipelineFunctionsWithDescriptor:desc error:&addErr]) {
+            *archiveDirty = YES;
+        }
+    }
+    [desc release];
+    [fn release];
+    if (!pso) {
+        write_err(err_buf, err_len, err ? [[err localizedDescription] UTF8String] : "newComputePipelineStateWithDescriptor failed");
+        return nil;
+    }
+    return pso;
+}
+
+ModaoMetalCtx* modao_metal_create(char* device_name_buf, size_t device_name_len, char* err_buf, size_t err_len) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            write_err(err_buf, err_len, "MTLCreateSystemDefaultDevice returned nil");
+            return NULL;
+        }
+        if (device_name_buf && device_name_len > 0) {
+            snprintf(device_name_buf, device_name_len, "%s", [[dev name] UTF8String]);
+        }
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) {
+            [dev release];
+            write_err(err_buf, err_len, "newCommandQueue failed");
+            return NULL;
+        }
+        NSError* err = nil;
+        NSString* src = [NSString stringWithUTF8String:kModaoMetalSource];
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+        [opts release];
+        if (!lib) {
+            write_err(err_buf, err_len, err ? [[err localizedDescription] UTF8String] : "newLibraryWithSource failed");
+            [queue release];
+            [dev release];
+            return NULL;
+        }
+
+        ModaoMetalCtx* ctx = (ModaoMetalCtx*)calloc(1, sizeof(ModaoMetalCtx));
+        ctx->device = dev;
+        ctx->queue = queue;
+        pthread_mutex_init(&ctx->poolLock, NULL);
+
+        id<MTLBinaryArchive> archive = nil;
+        BOOL archiveLoaded = NO;
+        BOOL archiveDirty = NO;
+        NSString* cachePath = metal_cache_path(dev);
+        NSURL* cacheURL = [NSURL fileURLWithPath:cachePath];
+        if (@available(macOS 11.0, *)) {
+            MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:cachePath]) {
+                ad.url = cacheURL;
+                NSError* aErr = nil;
+                archive = [dev newBinaryArchiveWithDescriptor:ad error:&aErr];
+                if (archive) {
+                    archiveLoaded = YES;
+                }
+            }
+            if (!archive) {
+                ad.url = nil;
+                NSError* aErr = nil;
+                archive = [dev newBinaryArchiveWithDescriptor:ad error:&aErr];
+            }
+            [ad release];
+        }
+
+        ctx->pBoxPremul = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_premul", err_buf, err_len);
+        ctx->pBoxBlurH = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_blur_h", err_buf, err_len);
+        ctx->pBoxBlurV = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_blur_v", err_buf, err_len);
+        ctx->pBoxUnpremul = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_unpremul", err_buf, err_len);
+        ctx->pGaussDown2 = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_downsample2", err_buf, err_len);
+        ctx->pGaussResizePad = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_resize_pad", err_buf, err_len);
+        ctx->pGaussAxis = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_axis", err_buf, err_len);
+        ctx->pGaussOutput = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_output_nrgba", err_buf, err_len);
+        ctx->pCompositeOver = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"composite_over_nrgba", err_buf, err_len);
+        ctx->pCompositeBackdrop = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"composite_backdrop_nrgba", err_buf, err_len);
+        if (archive && archiveDirty) {
+            NSError* serErr = nil;
+            [archive serializeToURL:cacheURL error:&serErr];
+        }
+        [archive release];
+        [lib release];
+
+        if (!ctx->pBoxPremul || !ctx->pBoxBlurH || !ctx->pBoxBlurV || !ctx->pBoxUnpremul ||
+            !ctx->pGaussDown2 || !ctx->pGaussResizePad || !ctx->pGaussAxis || !ctx->pGaussOutput ||
+            !ctx->pCompositeOver || !ctx->pCompositeBackdrop) {
+            modao_metal_destroy(ctx);
+            return NULL;
+        }
+        return ctx;
+    }
+}
+
+void modao_metal_destroy(ModaoMetalCtx* ctx) {
+    if (!ctx) return;
+    @autoreleasepool {
+        for (int i = 0; i < ctx->poolCount; ++i) {
+            [ctx->pool[i] release];
+        }
+        pthread_mutex_destroy(&ctx->poolLock);
+        [ctx->pBoxPremul release];
+        [ctx->pBoxBlurH release];
+        [ctx->pBoxBlurV release];
+        [ctx->pBoxUnpremul release];
+        [ctx->pGaussDown2 release];
+        [ctx->pGaussResizePad release];
+        [ctx->pGaussAxis release];
+        [ctx->pGaussOutput release];
+        [ctx->pCompositeOver release];
+        [ctx->pCompositeBackdrop release];
+        [ctx->queue release];
+        [ctx->device release];
+        free(ctx);
+    }
+}
+
+int modao_metal_box_blur3(
+    ModaoMetalCtx* ctx,
+    const uint8_t* src, int32_t src_stride,
+    int32_t width, int32_t height, int32_t radius,
+    uint8_t* dst, int32_t dst_stride,
+    char* err_buf, size_t err_len
+) {
+    @autoreleasepool {
+        NSUInteger bytes = (NSUInteger)width * (NSUInteger)height * 4;
+        id<MTLBuffer> bufA = acquire_buf(ctx, bytes);
+        id<MTLBuffer> bufB = acquire_buf(ctx, bytes);
+        if (!bufA || !bufB) {
+            release_buf(ctx, bufA);
+            release_buf(ctx, bufB);
+            write_err(err_buf, err_len, "allocate MTLBuffer failed");
+            return -1;
+        }
+        copy_rows_in((uint8_t*)bufA.contents, src, src_stride, width * 4, height);
+
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        SizeParams sp = {width, height};
+        [enc setComputePipelineState:ctx->pBoxPremul];
+        [enc setBuffer:bufA offset:0 atIndex:0];
+        [enc setBuffer:bufB offset:0 atIndex:1];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+        dispatch_2d(enc, ctx->pBoxPremul, width, height);
+
+        BoxParams bp = {width, height, radius, 0};
+        int32_t hChunks = (width + 63) / 64;
+        int32_t vChunks = (height + 63) / 64;
+        for (int pass = 0; pass < 3; ++pass) {
+            [enc setComputePipelineState:ctx->pBoxBlurH];
+            [enc setBuffer:bufB offset:0 atIndex:0];
+            [enc setBuffer:bufA offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            dispatch_2d(enc, ctx->pBoxBlurH, hChunks, height);
+
+            [enc setComputePipelineState:ctx->pBoxBlurV];
+            [enc setBuffer:bufA offset:0 atIndex:0];
+            [enc setBuffer:bufB offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            dispatch_2d(enc, ctx->pBoxBlurV, width, vChunks);
+        }
+
+        [enc setComputePipelineState:ctx->pBoxUnpremul];
+        [enc setBuffer:bufB offset:0 atIndex:0];
+        [enc setBuffer:bufA offset:0 atIndex:1];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+        dispatch_2d(enc, ctx->pBoxUnpremul, width, height);
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        int rc = 0;
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            write_err(err_buf, err_len, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "Metal command failed");
+            rc = -1;
+        } else {
+            copy_rows_out(dst, dst_stride, (const uint8_t*)bufA.contents, width * 4, height);
+        }
+        release_buf(ctx, bufA);
+        release_buf(ctx, bufB);
+        return rc;
+    }
+}
+
+int modao_metal_backdrop_blur_composite(
+    ModaoMetalCtx* ctx,
+    uint8_t* dst, int32_t dst_stride,
+    const uint8_t* mask, int32_t mask_stride,
+    int32_t width, int32_t height, int32_t radius,
+    char* err_buf, size_t err_len
+) {
+    @autoreleasepool {
+        NSUInteger rgbaBytes = (NSUInteger)width * (NSUInteger)height * 4;
+        NSUInteger maskBytes = (NSUInteger)width * (NSUInteger)height;
+        id<MTLBuffer> bufDst = acquire_buf(ctx, rgbaBytes);
+        id<MTLBuffer> bufA = acquire_buf(ctx, rgbaBytes);
+        id<MTLBuffer> bufB = acquire_buf(ctx, rgbaBytes);
+        id<MTLBuffer> bufMask = acquire_buf(ctx, maskBytes);
+        if (!bufDst || !bufA || !bufB || !bufMask) {
+            release_buf(ctx, bufDst);
+            release_buf(ctx, bufA);
+            release_buf(ctx, bufB);
+            release_buf(ctx, bufMask);
+            write_err(err_buf, err_len, "allocate MTLBuffer failed");
+            return -1;
+        }
+        copy_rows_in((uint8_t*)bufDst.contents, dst, dst_stride, width * 4, height);
+        copy_rows_in((uint8_t*)bufMask.contents, mask, mask_stride, width, height);
+
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        SizeParams sp = {width, height};
+        [enc setComputePipelineState:ctx->pBoxPremul];
+        [enc setBuffer:bufDst offset:0 atIndex:0];
+        [enc setBuffer:bufB offset:0 atIndex:1];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+        dispatch_2d(enc, ctx->pBoxPremul, width, height);
+
+        BoxParams bp = {width, height, radius, 0};
+        int32_t hChunks = (width + 63) / 64;
+        int32_t vChunks = (height + 63) / 64;
+        for (int pass = 0; pass < 3; ++pass) {
+            [enc setComputePipelineState:ctx->pBoxBlurH];
+            [enc setBuffer:bufB offset:0 atIndex:0];
+            [enc setBuffer:bufA offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            dispatch_2d(enc, ctx->pBoxBlurH, hChunks, height);
+
+            [enc setComputePipelineState:ctx->pBoxBlurV];
+            [enc setBuffer:bufA offset:0 atIndex:0];
+            [enc setBuffer:bufB offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            dispatch_2d(enc, ctx->pBoxBlurV, width, vChunks);
+        }
+
+        [enc setComputePipelineState:ctx->pBoxUnpremul];
+        [enc setBuffer:bufB offset:0 atIndex:0];
+        [enc setBuffer:bufA offset:0 atIndex:1];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+        dispatch_2d(enc, ctx->pBoxUnpremul, width, height);
+
+        [enc setComputePipelineState:ctx->pCompositeBackdrop];
+        [enc setBuffer:bufDst offset:0 atIndex:0];
+        [enc setBuffer:bufA offset:0 atIndex:1];
+        [enc setBuffer:bufMask offset:0 atIndex:2];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+        dispatch_2d(enc, ctx->pCompositeBackdrop, width, height);
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        int rc = 0;
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            write_err(err_buf, err_len, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "Metal command failed");
+            rc = -1;
+        } else {
+            copy_rows_out(dst, dst_stride, (const uint8_t*)bufDst.contents, width * 4, height);
+        }
+        release_buf(ctx, bufDst);
+        release_buf(ctx, bufA);
+        release_buf(ctx, bufB);
+        release_buf(ctx, bufMask);
+        return rc;
+    }
+}
+
+static int run_gaussian_pipeline(
+    ModaoMetalCtx* ctx,
+    const uint8_t* input, int32_t input_stride,
+    int32_t width, int32_t height,
+    int32_t small_w, int32_t small_h,
+    int32_t mode, int32_t first_channel,
+    const ModaoMetalTap* h_taps, int32_t h_tap_count,
+    const ModaoMetalTap* v_taps, int32_t v_tap_count,
+    int want_output_nrgba,
+    uint8_t* out, int32_t out_stride,
+    int32_t out_offset_x, int32_t out_offset_y,
+    int32_t out_w, int32_t out_h,
+    char* err_buf, size_t err_len
+) {
+    @autoreleasepool {
+        NSUInteger inBytes = (NSUInteger)width * (NSUInteger)height * 4;
+        NSUInteger filtW = (NSUInteger)(small_w + 2);
+        NSUInteger filtH = (NSUInteger)(small_h + 2);
+        NSUInteger filtBytes = filtW * filtH * 4;
+        NSUInteger workBytes = inBytes > filtBytes ? inBytes : filtBytes;
+        if (want_output_nrgba) {
+            NSUInteger dstBytes = (NSUInteger)out_w * (NSUInteger)out_h * 4;
+            if (dstBytes > workBytes) workBytes = dstBytes;
+        }
+
+        id<MTLBuffer> bufOrig = acquire_buf(ctx, inBytes);
+        id<MTLBuffer> bufA = acquire_buf(ctx, workBytes);
+        id<MTLBuffer> bufB = acquire_buf(ctx, workBytes);
+        if (!bufOrig || !bufA || !bufB) {
+            release_buf(ctx, bufOrig);
+            release_buf(ctx, bufA);
+            release_buf(ctx, bufB);
+            write_err(err_buf, err_len, "allocate MTLBuffer failed");
+            return -1;
+        }
+        copy_rows_in((uint8_t*)bufOrig.contents, input, input_stride, width * 4, height);
+
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        id<MTLBuffer> cur = bufOrig;
+        int32_t curW = width;
+        int32_t curH = height;
+        int toggle = 0;
+        while (curW > 2 * small_w || curH > 2 * small_h) {
+            int32_t nw = (curW + 1) / 2;
+            if (nw < small_w) nw = small_w;
+            int32_t nh = (curH + 1) / 2;
+            if (nh < small_h) nh = small_h;
+            id<MTLBuffer> target = (toggle == 0) ? bufA : bufB;
+            toggle ^= 1;
+            ResizeParams rp = {curW, curH, curW, curH, nw, nh, 0, 0};
+            if (curW == 2 * nw && curH == 2 * nh) {
+                [enc setComputePipelineState:ctx->pGaussDown2];
+                [enc setBuffer:cur offset:0 atIndex:0];
+                [enc setBuffer:target offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                dispatch_2d(enc, ctx->pGaussDown2, nw, nh);
+            } else {
+                [enc setComputePipelineState:ctx->pGaussResizePad];
+                [enc setBuffer:cur offset:0 atIndex:0];
+                [enc setBuffer:cur offset:0 atIndex:1];
+                [enc setBuffer:target offset:0 atIndex:2];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+                dispatch_2d(enc, ctx->pGaussResizePad, nw, nh);
+            }
+            cur = target;
+            curW = nw;
+            curH = nh;
+        }
+
+        // Final resize with 1px border from bufOrig.
+        id<MTLBuffer> smallBuf = (cur == bufA) ? bufB : bufA;
+        id<MTLBuffer> otherBuf = (smallBuf == bufA) ? bufB : bufA;
+        ResizeParams rpPad = {curW, curH, width, height, small_w, small_h, 1, 0};
+        [enc setComputePipelineState:ctx->pGaussResizePad];
+        [enc setBuffer:cur offset:0 atIndex:0];
+        [enc setBuffer:bufOrig offset:0 atIndex:1];
+        [enc setBuffer:smallBuf offset:0 atIndex:2];
+        [enc setBytes:&rpPad length:sizeof(rpPad) atIndex:3];
+        dispatch_2d(enc, ctx->pGaussResizePad, (int32_t)filtW, (int32_t)filtH);
+
+        // Horizontal Gaussian pass: smallBuf -> otherBuf
+        GaussAxisParams hp = {(int32_t)filtW, (int32_t)filtH, h_tap_count, 1, mode, first_channel, 0, 0};
+        [enc setComputePipelineState:ctx->pGaussAxis];
+        [enc setBuffer:smallBuf offset:0 atIndex:0];
+        [enc setBuffer:otherBuf offset:0 atIndex:1];
+        [enc setBytes:&hp length:sizeof(hp) atIndex:2];
+        [enc setBytes:h_taps length:(NSUInteger)h_tap_count * sizeof(ModaoMetalTap) atIndex:3];
+        dispatch_2d(enc, ctx->pGaussAxis, (int32_t)filtW, (int32_t)filtH);
+
+        // Vertical Gaussian pass: otherBuf -> smallBuf
+        GaussAxisParams vp = {(int32_t)filtW, (int32_t)filtH, v_tap_count, 0, mode, first_channel, 0, 0};
+        [enc setComputePipelineState:ctx->pGaussAxis];
+        [enc setBuffer:otherBuf offset:0 atIndex:0];
+        [enc setBuffer:smallBuf offset:0 atIndex:1];
+        [enc setBytes:&vp length:sizeof(vp) atIndex:2];
+        [enc setBytes:v_taps length:(NSUInteger)v_tap_count * sizeof(ModaoMetalTap) atIndex:3];
+        dispatch_2d(enc, ctx->pGaussAxis, (int32_t)filtW, (int32_t)filtH);
+
+        id<MTLBuffer> finalBuf = smallBuf;
+        int32_t finalRowBytes = (int32_t)filtW * 4;
+        int32_t finalH = (int32_t)filtH;
+        if (want_output_nrgba) {
+            GaussOutputParams op = {(int32_t)filtW, (int32_t)filtH, width, height, out_offset_x, out_offset_y, out_w, out_h};
+            [enc setComputePipelineState:ctx->pGaussOutput];
+            [enc setBuffer:smallBuf offset:0 atIndex:0];
+            [enc setBuffer:otherBuf offset:0 atIndex:1];
+            [enc setBytes:&op length:sizeof(op) atIndex:2];
+            dispatch_2d(enc, ctx->pGaussOutput, out_w, out_h);
+            finalBuf = otherBuf;
+            finalRowBytes = out_w * 4;
+            finalH = out_h;
+        }
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        int rc = 0;
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            write_err(err_buf, err_len, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "Metal command failed");
+            rc = -1;
+        } else {
+            copy_rows_out(out, out_stride, (const uint8_t*)finalBuf.contents, finalRowBytes, finalH);
+        }
+        release_buf(ctx, bufOrig);
+        release_buf(ctx, bufA);
+        release_buf(ctx, bufB);
+        return rc;
+    }
+}
+
+int modao_metal_gaussian_filter(
+    ModaoMetalCtx* ctx,
+    const uint8_t* input, int32_t input_stride,
+    int32_t width, int32_t height,
+    int32_t small_w, int32_t small_h,
+    int32_t mode, int32_t first_channel,
+    const ModaoMetalTap* h_taps, int32_t h_tap_count,
+    const ModaoMetalTap* v_taps, int32_t v_tap_count,
+    uint8_t* out, int32_t out_stride,
+    char* err_buf, size_t err_len
+) {
+    return run_gaussian_pipeline(ctx, input, input_stride, width, height, small_w, small_h,
+        mode, first_channel, h_taps, h_tap_count, v_taps, v_tap_count,
+        0, out, out_stride, 0, 0, 0, 0, err_buf, err_len);
+}
+
+int modao_metal_gaussian_output(
+    ModaoMetalCtx* ctx,
+    const uint8_t* input, int32_t input_stride,
+    int32_t width, int32_t height,
+    int32_t small_w, int32_t small_h,
+    int32_t mode, int32_t first_channel,
+    const ModaoMetalTap* h_taps, int32_t h_tap_count,
+    const ModaoMetalTap* v_taps, int32_t v_tap_count,
+    uint8_t* dst, int32_t dst_stride,
+    int32_t out_offset_x, int32_t out_offset_y,
+    int32_t out_w, int32_t out_h,
+    char* err_buf, size_t err_len
+) {
+    return run_gaussian_pipeline(ctx, input, input_stride, width, height, small_w, small_h,
+        mode, first_channel, h_taps, h_tap_count, v_taps, v_tap_count,
+        1, dst, dst_stride, out_offset_x, out_offset_y, out_w, out_h, err_buf, err_len);
+}
+
+int modao_metal_composite_over(
+    ModaoMetalCtx* ctx,
+    uint8_t* dst, int32_t dst_stride,
+    const uint8_t* src, int32_t src_stride,
+    int32_t dst_x, int32_t dst_y,
+    int32_t src_x, int32_t src_y,
+    int32_t width, int32_t height,
+    char* err_buf, size_t err_len
+) {
+    @autoreleasepool {
+        NSUInteger bytes = (NSUInteger)width * (NSUInteger)height * 4;
+        id<MTLBuffer> bufDst = acquire_buf(ctx, bytes);
+        id<MTLBuffer> bufSrc = acquire_buf(ctx, bytes);
+        if (!bufDst || !bufSrc) {
+            release_buf(ctx, bufDst);
+            release_buf(ctx, bufSrc);
+            write_err(err_buf, err_len, "allocate MTLBuffer failed");
+            return -1;
+        }
+        uint8_t* dstBase = dst + (size_t)dst_y * (size_t)dst_stride + (size_t)dst_x * 4;
+        const uint8_t* srcBase = src + (size_t)src_y * (size_t)src_stride + (size_t)src_x * 4;
+        copy_rows_in((uint8_t*)bufDst.contents, dstBase, dst_stride, width * 4, height);
+        copy_rows_in((uint8_t*)bufSrc.contents, srcBase, src_stride, width * 4, height);
+
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        SizeParams sp = {width, height};
+        [enc setComputePipelineState:ctx->pCompositeOver];
+        [enc setBuffer:bufDst offset:0 atIndex:0];
+        [enc setBuffer:bufSrc offset:0 atIndex:1];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+        dispatch_2d(enc, ctx->pCompositeOver, width, height);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        int rc = 0;
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            write_err(err_buf, err_len, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "Metal command failed");
+            rc = -1;
+        } else {
+            copy_rows_out(dstBase, dst_stride, (const uint8_t*)bufDst.contents, width * 4, height);
+        }
+        release_buf(ctx, bufDst);
+        release_buf(ctx, bufSrc);
+        return rc;
+    }
+}
+
+int modao_metal_composite_backdrop(
+    ModaoMetalCtx* ctx,
+    uint8_t* dst, int32_t dst_stride,
+    const uint8_t* blur, int32_t blur_stride,
+    const uint8_t* mask, int32_t mask_stride,
+    int32_t width, int32_t height,
+    char* err_buf, size_t err_len
+) {
+    @autoreleasepool {
+        NSUInteger rgbaBytes = (NSUInteger)width * (NSUInteger)height * 4;
+        NSUInteger maskBytes = (NSUInteger)width * (NSUInteger)height;
+        id<MTLBuffer> bufDst = acquire_buf(ctx, rgbaBytes);
+        id<MTLBuffer> bufBlur = acquire_buf(ctx, rgbaBytes);
+        id<MTLBuffer> bufMask = acquire_buf(ctx, maskBytes);
+        if (!bufDst || !bufBlur || !bufMask) {
+            release_buf(ctx, bufDst);
+            release_buf(ctx, bufBlur);
+            release_buf(ctx, bufMask);
+            write_err(err_buf, err_len, "allocate MTLBuffer failed");
+            return -1;
+        }
+        copy_rows_in((uint8_t*)bufDst.contents, dst, dst_stride, width * 4, height);
+        copy_rows_in((uint8_t*)bufBlur.contents, blur, blur_stride, width * 4, height);
+        copy_rows_in((uint8_t*)bufMask.contents, mask, mask_stride, width, height);
+
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        SizeParams sp = {width, height};
+        [enc setComputePipelineState:ctx->pCompositeBackdrop];
+        [enc setBuffer:bufDst offset:0 atIndex:0];
+        [enc setBuffer:bufBlur offset:0 atIndex:1];
+        [enc setBuffer:bufMask offset:0 atIndex:2];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+        dispatch_2d(enc, ctx->pCompositeBackdrop, width, height);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        int rc = 0;
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            write_err(err_buf, err_len, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "Metal command failed");
+            rc = -1;
+        } else {
+            copy_rows_out(dst, dst_stride, (const uint8_t*)bufDst.contents, width * 4, height);
+        }
+        release_buf(ctx, bufDst);
+        release_buf(ctx, bufBlur);
+        release_buf(ctx, bufMask);
+        return rc;
+    }
+}

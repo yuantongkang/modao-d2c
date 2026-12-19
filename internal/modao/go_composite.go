@@ -120,6 +120,9 @@ func drawLayer(dst draw.Image, src image.Image, matrix f64.Aff3, mask *image.Alp
 // 无缩放的图层直接合成。每层按八位预乘颜色舍入，避免浅色背景累积截断误差。
 func compositePixels(dst, src *image.NRGBA, rect image.Rectangle) {
 	area := rect.Intersect(dst.Rect)
+	if gpuCompositePixels(dst, src, rect, area) {
+		return
+	}
 	if area.Dx()*area.Dy() >= 256<<10 {
 		_ = parallelRanges(area.Dy(), func(start, end int) error {
 			rows := area
