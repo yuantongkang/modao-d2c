@@ -51,9 +51,26 @@
 
 两种方式返回的节点信息完全一致，均包含 12 个画板和 6 个文字图层。该样本中，缓存命中时查询耗时降低 **94.5%**，峰值内存降低 **90.0%**。计时范围仅覆盖本地 CLI 进程从启动到输出查询结果的全过程。
 
+### 纯 Go GPU 硬件加速
+
+纯 Go 渲染引擎内置原生 GPU 计算着色器加速，覆盖背景模糊融合（3-pass 2D 分块滑窗盒式模糊 + 遮罩合成）、高斯模糊/阴影卷积管线与大图 Porter-Duff Alpha 合成，并自动保留 CPU 降级路径。
+
+- **macOS**：原生 Apple Metal Compute（统一内存缓冲池 + `MTLBinaryArchive` 管线磁盘缓存）。
+- **Windows**：纯 Go Direct3D 11 Compute（HLSL `cs_5_0`，直调 `d3d11.dll` 与 `d3dcompiler_47.dll`，零 CGO、零额外 DLL 依赖）。
+- **验证与开关**：运行 `modao-d2c doctor --gpu` 执行实时 GPU 与 CPU 逐像素校验；设置 `MODAO_GO_GPU=0` 可强制切回纯 CPU。
+
+Apple M3 实测 `BenchmarkApplyGoBackdrop1440x900Radius144`（1440 × 900、半径 144 背景模糊合成）：
+
+| 平台与路径 | 耗时/次 | 堆分配 | 分配次数 | 像素最大偏差 |
+| --- | ---: | ---: | ---: | ---: |
+| macOS Apple M3 纯 Go CPU（`MODAO_GO_GPU=0`） | 20.54 ms | 15.56 MB | 73 | 基准 |
+| macOS Apple M3 纯 Go Metal GPU（默认） | **2.86 ms** | **5.19 MB** | **3** | **0（box/gaussian/composite）** |
+| Windows AMD Ryzen 7 7840H 纯 Go CPU（`MODAO_GO_GPU=0`） | 58.03 ms | 15.56 MB | 84 | 基准 |
+| Windows AMD Radeon 780M 纯 Go D3D11 GPU（默认） | **27.88 ms** | **5.19 MB** | **31** | **0（box/gaussian/composite）** |
+
 ## 快速开始
 
-支持 macOS、Windows 和 Linux。首次登录通过独立 Chrome 窗口完成。画板定位与 PNG 渲染默认使用纯 Go，生成 JSX/CSS 需要访问墨刀服务。
+支持 macOS、Windows 和 Linux。首次认证可直接运行 `modao-d2c auth import-chrome` 触发系统授权接口（macOS 钥匙串 / Windows DPAPI / Linux Secret Service）从默认 Chrome 导入墨刀 Cookie 与 LocalStorage，也可使用 `modao-d2c auth login` 打开独立 Chrome 完成登录。画板定位与 PNG 渲染默认使用纯 Go（macOS/Windows 自动启用 GPU 硬件加速），生成 JSX/CSS 需要访问墨刀服务。
 
 ### 1. 定位目标画板
 
@@ -61,6 +78,7 @@
 
 ```fish
 set url 'https://modao.cc/design/share/REPLACE_WITH_SHARE_ID'
+modao-d2c auth import-chrome --url "$url"
 modao-d2c auth ensure --url "$url"
 modao-d2c boards --url "$url" --all-pages --filter '首页'
 ```
@@ -278,6 +296,8 @@ claude mcp add --transport http modao-d2c http://127.0.0.1:8788/mcp
 
 | 场景 | 做法 |
 | --- | --- |
+| 从默认 Chrome 同步登录态 | 运行 `modao-d2c auth import-chrome --url "$url"`（可选 `--profile <配置名>`、`--chrome-dir <路径>`、`--no-local-storage`）。CLI 会通过系统授权接口读取墨刀域名下的 Cookie 与 LevelDB LocalStorage 并立即零浏览器验活。若 Windows Chrome 启用了 v20 App-Bound Encryption 导致外部无法解密，改用 `modao-d2c auth login`。 |
+| 检查纯 Go GPU 硬件加速 | 运行 `modao-d2c doctor` 查看 `result.goGPU`，运行 `modao-d2c doctor --gpu` 执行实时 GPU/CPU 像素一致性自检；设置 `MODAO_GO_GPU=0` 可关闭 GPU 加速。 |
 | 分享稿无法访问 | 用 `modao-d2c auth verify --fast --url "$url"` 核对登录态和访问权限。 |
 | 离线读取与渲染 | 预先缓存文档、图片与字体。`boards`、`inspect` 和 `slice` 支持 `--offline`。代码生成仍需联网。 |
 | 重复导出同一张 PNG | `slice --offline --reuse-offline` 校验快照、参数和文件哈希后复用成品。字体或图片更新后，使用 `--no-cache` 重新渲染。 |

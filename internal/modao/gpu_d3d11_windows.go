@@ -1,0 +1,1093 @@
+//go:build windows
+
+package modao
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	d3dDriverTypeHardware    = 1
+	d3dFeatureLevel11_0      = 0xb000
+	d3d11SDKVersion          = 7
+	d3d11UsageDefault        = 0
+	d3d11UsageStaging        = 3
+	d3d11BindShaderResource  = 0x8
+	d3d11BindConstantBuffer  = 0x4
+	d3d11BindUnorderedAccess = 0x80
+	d3d11CPUAccessWrite      = 0x10000
+	d3d11CPUAccessRead       = 0x20000
+	d3d11MiscBufferRaw       = 0x20
+	d3d11MiscBufferStruct    = 0x40
+	d3d11MapRead             = 1
+	d3d11MapWrite            = 2
+	d3d11SRVDimBuffer        = 1
+	d3d11SRVDimBufferEx      = 11
+	d3d11UAVDimBuffer        = 1
+	d3d11BufferExSRVFlagRaw  = 0x1
+	dxgiFormatUnknown        = 0
+	dxgiFormatR32Typeless    = 39
+	d3dCompileOptimizationL3 = 1 << 15
+)
+
+type winGUID struct {
+	Data1 uint32
+	Data2 uint16
+	Data3 uint16
+	Data4 [8]byte
+}
+
+var iidIDXGIDevice = winGUID{
+	Data1: 0x54ec77fa,
+	Data2: 0x1377,
+	Data3: 0x44e6,
+	Data4: [8]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c},
+}
+
+type d3d11BufferDesc struct {
+	ByteWidth           uint32
+	Usage               uint32
+	BindFlags           uint32
+	CPUAccessFlags      uint32
+	MiscFlags           uint32
+	StructureByteStride uint32
+}
+
+type d3d11SRVDesc struct {
+	Format        uint32
+	ViewDimension uint32
+	FirstElement  uint32
+	NumElements   uint32
+	Flags         uint32
+}
+
+type d3d11UAVDesc struct {
+	Format        uint32
+	ViewDimension uint32
+	FirstElement  uint32
+	NumElements   uint32
+	Flags         uint32
+}
+
+type d3d11MappedSubresource struct {
+	Data       *byte
+	RowPitch   uint32
+	DepthPitch uint32
+}
+
+type d3d11Box struct {
+	Left, Top, Front    uint32
+	Right, Bottom, Back uint32
+}
+
+type dxgiAdapterDesc struct {
+	Description           [128]uint16
+	VendorID              uint32
+	DeviceID              uint32
+	SubSysID              uint32
+	Revision              uint32
+	DedicatedVideoMemory  uintptr
+	DedicatedSystemMemory uintptr
+	SharedSystemMemory    uintptr
+	AdapterLuidLow        uint32
+	AdapterLuidHigh       int32
+}
+
+const d3d11HLSLSource = `
+cbuffer BoxCB : register(b0) {
+    int width;
+    int height;
+    int radius;
+    int _pad0;
+};
+
+cbuffer ResizeCB : register(b0) {
+    int rSrcW;
+    int rSrcH;
+    int rBorderW;
+    int rBorderH;
+    int rDstW;
+    int rDstH;
+    int rPad;
+    int rUnused;
+};
+
+cbuffer GaussAxisCB : register(b0) {
+    int gWidth;
+    int gHeight;
+    int gTapCount;
+    int gHorizontal;
+    int gMode;
+    int gFirstChannel;
+    int gPad0;
+    int gPad1;
+    int4 gTaps[32]; // x=offset, y=frac256, z=asint(weight)
+};
+
+cbuffer GaussOutCB : register(b0) {
+    int oFiltW;
+    int oFiltH;
+    int oBoundsW;
+    int oBoundsH;
+    int oOffsetX;
+    int oOffsetY;
+    int oW;
+    int oH;
+};
+
+StructuredBuffer<uint> srcBuf : register(t0);
+StructuredBuffer<uint> auxBuf : register(t1);
+ByteAddressBuffer maskBuf : register(t2);
+RWStructuredBuffer<uint> dstBuf : register(u0);
+
+uint4 unpackU4(uint v) {
+    return uint4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, (v >> 24) & 255u);
+}
+
+int4 unpackI4(uint v) {
+    return int4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, (v >> 24) & 255u);
+}
+
+uint packU4(uint4 c) {
+    return (c.x & 255u) | ((c.y & 255u) << 8) | ((c.z & 255u) << 16) | ((c.w & 255u) << 24);
+}
+
+uint sampleTextureExact(StructuredBuffer<uint> tex, int tw, int th, float fx, float fy) {
+    fx = clamp(fx, 0.0, (float)(tw - 1));
+    fy = clamp(fy, 0.0, (float)(th - 1));
+    int x0 = (int)fx;
+    int y0 = (int)fy;
+    int x1 = min(x0 + 1, tw - 1);
+    int y1 = min(y0 + 1, th - 1);
+    int u = (int)((fx - (float)x0) * 256.0 + 0.5);
+    int v = (int)((fy - (float)y0) * 256.0 + 0.5);
+    int4 p00 = unpackI4(tex[y0 * tw + x0]);
+    int4 p10 = unpackI4(tex[y0 * tw + x1]);
+    int4 p01 = unpackI4(tex[y1 * tw + x0]);
+    int4 p11 = unpackI4(tex[y1 * tw + x1]);
+    int4 top = p00 * (256 - u) + p10 * u;
+    int4 bot = p01 * (256 - u) + p11 * u;
+    int4 val = (top * (256 - v) + bot * v + 2048) >> 12;
+    val = (val > 2040) ? (val - 1) : val;
+    return packU4((uint4)((val + 8) >> 4));
+}
+
+[numthreads(16, 16, 1)]
+void box_premul(uint3 gid : SV_DispatchThreadID) {
+    if ((int)gid.x >= width || (int)gid.y >= height) return;
+    uint idx = gid.y * (uint)width + gid.x;
+    uint4 c = unpackU4(srcBuf[idx]);
+    uint a = c.w;
+    uint3 rgb = (c.xyz * a + 127u) / 255u;
+    dstBuf[idx] = packU4(uint4(rgb, a));
+}
+
+[numthreads(8, 8, 1)]
+void box_blur_h(uint3 gid : SV_DispatchThreadID) {
+    int y = (int)gid.y;
+    int x0 = (int)gid.x * 64;
+    if (y >= height || x0 >= width) return;
+    int w = width;
+    int x1 = min(x0 + 64, w);
+    int r = radius;
+    uint span = (uint)(r * 2 + 1);
+    uint halfSpan = span >> 1;
+    int base = y * w;
+    uint4 sums = uint4(0u, 0u, 0u, 0u);
+    for (int i = x0 - r; i <= x0 + r; ++i) {
+        sums += unpackU4(srcBuf[base + clamp(i, 0, w - 1)]);
+    }
+    for (int x = x0; x < x1; ++x) {
+        dstBuf[base + x] = packU4((sums + halfSpan) / span);
+        sums = sums - unpackU4(srcBuf[base + clamp(x - r, 0, w - 1)]) + unpackU4(srcBuf[base + clamp(x + r + 1, 0, w - 1)]);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void box_blur_v(uint3 gid : SV_DispatchThreadID) {
+    int x = (int)gid.x;
+    int y0 = (int)gid.y * 64;
+    if (x >= width || y0 >= height) return;
+    int w = width;
+    int h = height;
+    int y1 = min(y0 + 64, h);
+    int r = radius;
+    uint span = (uint)(r * 2 + 1);
+    uint halfSpan = span >> 1;
+    uint4 sums = uint4(0u, 0u, 0u, 0u);
+    for (int i = y0 - r; i <= y0 + r; ++i) {
+        sums += unpackU4(srcBuf[clamp(i, 0, h - 1) * w + x]);
+    }
+    for (int y = y0; y < y1; ++y) {
+        dstBuf[y * w + x] = packU4((sums + halfSpan) / span);
+        sums = sums - unpackU4(srcBuf[clamp(y - r, 0, h - 1) * w + x]) + unpackU4(srcBuf[clamp(y + r + 1, 0, h - 1) * w + x]);
+    }
+}
+
+[numthreads(16, 16, 1)]
+void box_unpremul(uint3 gid : SV_DispatchThreadID) {
+    if ((int)gid.x >= width || (int)gid.y >= height) return;
+    uint idx = gid.y * (uint)width + gid.x;
+    uint raw = srcBuf[idx];
+    uint4 c = unpackU4(raw);
+    uint a = c.w;
+    if (a == 255u) {
+        dstBuf[idx] = raw;
+        return;
+    }
+    if (a == 0u) {
+        dstBuf[idx] = 0u;
+        return;
+    }
+    uint3 rgb = min(uint3(255u, 255u, 255u), (c.xyz * 255u + (a >> 1)) / a);
+    dstBuf[idx] = packU4(uint4(rgb, a));
+}
+
+[numthreads(16, 16, 1)]
+void gauss_downsample2(uint3 gid : SV_DispatchThreadID) {
+    int x = (int)gid.x;
+    int y = (int)gid.y;
+    if (x >= rDstW || y >= rDstH) return;
+    int sw = rSrcW;
+    int r0 = (2 * y) * sw + 2 * x;
+    int r1 = (2 * y + 1) * sw + 2 * x;
+    int4 sum = unpackI4(srcBuf[r0]) + unpackI4(srcBuf[r0 + 1]) + unpackI4(srcBuf[r1]) + unpackI4(srcBuf[r1 + 1]);
+    int4 outV = (sum > 510) ? ((sum + 1) / 4) : ((sum + 2) / 4);
+    dstBuf[y * rDstW + x] = packU4((uint4)outV);
+}
+
+[numthreads(16, 16, 1)]
+void gauss_resize_pad(uint3 gid : SV_DispatchThreadID) {
+    int outW = rDstW + 2 * rPad;
+    int outH = rDstH + 2 * rPad;
+    int gx = (int)gid.x;
+    int gy = (int)gid.y;
+    if (gx >= outW || gy >= outH) return;
+    int x = gx - rPad;
+    int y = gy - rPad;
+    bool useBorder = (rPad > 0) && (x < 0 || x >= rDstW || y < 0 || y >= rDstH);
+    if (useBorder) {
+        float u = ((float)x + 0.5) * (float)rBorderW / (float)rDstW - 0.5;
+        float v = ((float)y + 0.5) * (float)rBorderH / (float)rDstH - 0.5;
+        dstBuf[gy * outW + gx] = sampleTextureExact(auxBuf, rBorderW, rBorderH, u, v);
+    } else {
+        float u = ((float)x + 0.5) * (float)rSrcW / (float)rDstW - 0.5;
+        float v = ((float)y + 0.5) * (float)rSrcH / (float)rDstH - 0.5;
+        dstBuf[gy * outW + gx] = sampleTextureExact(srcBuf, rSrcW, rSrcH, u, v);
+    }
+}
+
+int gaussAxisIndex(int idx, int length, int mode) {
+    if (mode == 1) {
+        int span = length - 2;
+        int modSpan = span * 2;
+        int p = (idx - 1) % modSpan;
+        if (p < 0) p += modSpan;
+        idx = 1 + min(p, modSpan - 1 - p);
+    }
+    return clamp(idx, 0, length - 1);
+}
+
+[numthreads(16, 16, 1)]
+void gauss_axis(uint3 gid : SV_DispatchThreadID) {
+    int x = (int)gid.x;
+    int y = (int)gid.y;
+    if (x >= gWidth || y >= gHeight) return;
+    int length = (gHorizontal != 0) ? gWidth : gHeight;
+    int pos = (gHorizontal != 0) ? x : y;
+    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+    for (int k = 0; k < gTapCount; ++k) {
+        int4 t = gTaps[k];
+        int idx0 = gaussAxisIndex(pos + t.x, length, gMode);
+        int idx1 = gaussAxisIndex(pos + t.x + 1, length, gMode);
+        int p0 = (gHorizontal != 0) ? (y * gWidth + idx0) : (idx0 * gWidth + x);
+        int p1 = (gHorizontal != 0) ? (y * gWidth + idx1) : (idx1 * gWidth + x);
+        int4 a = unpackI4(srcBuf[p0]);
+        int4 b = unpackI4(srcBuf[p1]);
+        int4 q = (a * (256 - t.y) + b * t.y + 8) >> 4;
+        float w = asfloat(t.z) * (1.0 / 16.0);
+        acc += (float4)q * w;
+    }
+    uint4 outV = uint4(0u, 0u, 0u, 0u);
+    if (gFirstChannel == 0) {
+        outV.x = (uint)clamp(floor(acc.x + 0.5), 0.0, 255.0);
+        outV.y = (uint)clamp(floor(acc.y + 0.5), 0.0, 255.0);
+        outV.z = (uint)clamp(floor(acc.z + 0.5), 0.0, 255.0);
+    }
+    outV.w = (uint)clamp(floor(acc.w + 0.5), 0.0, 255.0);
+    dstBuf[y * gWidth + x] = packU4(outV);
+}
+
+[numthreads(16, 16, 1)]
+void gauss_output_nrgba(uint3 gid : SV_DispatchThreadID) {
+    int ox = (int)gid.x;
+    int oy = (int)gid.y;
+    if (ox >= oW || oy >= oH) return;
+    float xScale = (float)(oFiltW - 2) / (float)oBoundsW;
+    float yScale = (float)(oFiltH - 2) / (float)oBoundsH;
+    float u = ((float)(ox + oOffsetX) + 0.5) * xScale + 0.5;
+    float v = ((float)(oy + oOffsetY) + 0.5) * yScale + 0.5;
+    uint raw = sampleTextureExact(srcBuf, oFiltW, oFiltH, u, v);
+    uint4 c = unpackU4(raw);
+    uint a = c.w;
+    uint idx = (uint)oy * (uint)oW + (uint)ox;
+    if (a == 255u) {
+        dstBuf[idx] = raw;
+        return;
+    }
+    if (a == 0u) {
+        dstBuf[idx] = 0u;
+        return;
+    }
+    uint3 rgb = min(uint3(255u, 255u, 255u), (c.xyz * 255u + (a >> 1)) / a);
+    dstBuf[idx] = packU4(uint4(rgb, a));
+}
+
+[numthreads(16, 16, 1)]
+void composite_over_nrgba(uint3 gid : SV_DispatchThreadID) {
+    if ((int)gid.x >= width || (int)gid.y >= height) return;
+    uint idx = gid.y * (uint)width + gid.x;
+    uint sRaw = srcBuf[idx];
+    uint4 s = unpackU4(sRaw);
+    uint a = s.w;
+    if (a == 0u) return;
+    uint dRaw = dstBuf[idx];
+    uint4 d = unpackU4(dRaw);
+    if (a == 255u || d.w == 0u) {
+        dstBuf[idx] = sRaw;
+        return;
+    }
+    if (d.w == 255u) {
+        uint inv = 255u - a;
+        uint3 rgb = (s.xyz * a + 127u) / 255u + (d.xyz * inv + 127u) / 255u;
+        dstBuf[idx] = packU4(uint4(rgb, 255u));
+        return;
+    }
+    uint back = d.w * (255u - a);
+    uint alpha = a * 255u + back;
+    uint halfA = alpha >> 1;
+    uint3 rgb = (s.xyz * a * 255u + d.xyz * back + halfA) / alpha;
+    uint outA = (alpha + 127u) / 255u;
+    dstBuf[idx] = packU4(uint4(rgb, outA));
+}
+
+[numthreads(16, 16, 1)]
+void composite_backdrop_nrgba(uint3 gid : SV_DispatchThreadID) {
+    if ((int)gid.x >= width || (int)gid.y >= height) return;
+    uint idx = gid.y * (uint)width + gid.x;
+    uint word = maskBuf.Load((idx & ~3u));
+    uint cov = (word >> ((idx & 3u) * 8u)) & 255u;
+    if (cov == 0u) return;
+    uint bRaw = srcBuf[idx];
+    uint4 b = unpackU4(bRaw);
+    if (cov == 255u && b.w != 0u) {
+        dstBuf[idx] = bRaw;
+        return;
+    }
+    uint4 d = unpackU4(dstBuf[idx]);
+    uint wDst = d.w * (255u - cov);
+    uint wSrc = b.w * cov;
+    uint wTot = wDst + wSrc;
+    if (wTot == 0u) {
+        dstBuf[idx] = 0u;
+        return;
+    }
+    float invTot = 1.0 / (float)wTot;
+    float3 rgb = ((float3)d.xyz * (float)wDst + (float3)b.xyz * (float)wSrc) * invTot;
+    uint3 outRGB = (uint3)clamp(floor(rgb + 0.5), 0.0, 255.0);
+    uint outA = (uint)clamp(floor((float)wTot / 255.0 + 0.5), 0.0, 255.0);
+    dstBuf[idx] = packU4(uint4(outRGB, outA));
+}
+`
+
+type d3d11BufSlot struct {
+	buf      *comObject
+	srv      *comObject
+	uav      *comObject
+	capBytes uint32
+}
+
+type comObject struct {
+	vtable *[128]uintptr
+}
+
+type d3d11GoGPU struct {
+	mu     sync.Mutex
+	info   GoGPUInfo
+	device *comObject
+	ctx    *comObject
+
+	csBoxPremul      *comObject
+	csBoxBlurH       *comObject
+	csBoxBlurV       *comObject
+	csBoxUnpremul    *comObject
+	csGaussDown2     *comObject
+	csGaussResizePad *comObject
+	csGaussAxis      *comObject
+	csGaussOutput    *comObject
+	csCompositeOver  *comObject
+	csCompositeBd    *comObject
+
+	cbBox       *comObject
+	cbResize    *comObject
+	cbGaussAxis *comObject
+	cbGaussOut  *comObject
+
+	gpuOrig d3d11BufSlot
+	gpuA    d3d11BufSlot
+	gpuB    d3d11BufSlot
+	gpuMask d3d11BufSlot
+	stage   *comObject
+	stageCap uint32
+}
+
+func comCall(obj *comObject, slot int, args ...uintptr) uintptr {
+	fn := obj.vtable[slot]
+	all := make([]uintptr, 0, len(args)+1)
+	all = append(all, uintptr(unsafe.Pointer(obj)))
+	all = append(all, args...)
+	r, _, _ := syscall.SyscallN(fn, all...)
+	return r
+}
+
+func comRelease(obj *comObject) {
+	if obj != nil {
+		comCall(obj, 2)
+	}
+}
+
+func newPlatformGoGPU() (goGPUBackend, GoGPUInfo) {
+	d3d11 := syscall.NewLazyDLL("d3d11.dll")
+	compiler := syscall.NewLazyDLL("d3dcompiler_47.dll")
+	if err := d3d11.Load(); err != nil {
+		return nil, GoGPUInfo{Backend: "cpu", Error: fmt.Sprintf("加载 d3d11.dll 失败：%v", err)}
+	}
+	if err := compiler.Load(); err != nil {
+		return nil, GoGPUInfo{Backend: "cpu", Error: fmt.Sprintf("加载 d3dcompiler_47.dll 失败：%v", err)}
+	}
+	createDev := d3d11.NewProc("D3D11CreateDevice")
+	compileProc := compiler.NewProc("D3DCompile")
+
+	featureLevel := uint32(d3dFeatureLevel11_0)
+	var achieved uint32
+	var device, devCtx *comObject
+	hr, _, _ := createDev.Call(
+		0,
+		d3dDriverTypeHardware,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&featureLevel)),
+		1,
+		d3d11SDKVersion,
+		uintptr(unsafe.Pointer(&device)),
+		uintptr(unsafe.Pointer(&achieved)),
+		uintptr(unsafe.Pointer(&devCtx)),
+	)
+	if int32(hr) < 0 || device == nil || devCtx == nil {
+		return nil, GoGPUInfo{Backend: "cpu", Error: fmt.Sprintf("D3D11CreateDevice 失败: 0x%x", uint32(hr))}
+	}
+
+	devName := queryD3D11AdapterName(device)
+	g := &d3d11GoGPU{
+		device: device,
+		ctx:    devCtx,
+		info: GoGPUInfo{
+			Enabled:   true,
+			Available: true,
+			Backend:   "d3d11",
+			Device:    devName,
+		},
+	}
+
+	var err error
+	if g.csBoxPremul, err = g.compileCS(compileProc, "box_premul"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csBoxBlurH, err = g.compileCS(compileProc, "box_blur_h"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csBoxBlurV, err = g.compileCS(compileProc, "box_blur_v"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csBoxUnpremul, err = g.compileCS(compileProc, "box_unpremul"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csGaussDown2, err = g.compileCS(compileProc, "gauss_downsample2"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csGaussResizePad, err = g.compileCS(compileProc, "gauss_resize_pad"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csGaussAxis, err = g.compileCS(compileProc, "gauss_axis"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csGaussOutput, err = g.compileCS(compileProc, "gauss_output_nrgba"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csCompositeOver, err = g.compileCS(compileProc, "composite_over_nrgba"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.csCompositeBd, err = g.compileCS(compileProc, "composite_backdrop_nrgba"); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+
+	if g.cbBox, err = g.createConstBuffer(16); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.cbResize, err = g.createConstBuffer(32); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.cbGaussAxis, err = g.createConstBuffer(32 + 32*16); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	if g.cbGaussOut, err = g.createConstBuffer(32); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
+	return g, g.info
+}
+
+func queryD3D11AdapterName(device *comObject) string {
+	var dxgiDev *comObject
+	if int32(comCall(device, 0, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))) < 0 || dxgiDev == nil {
+		return "Direct3D 11 GPU"
+	}
+	defer comRelease(dxgiDev)
+	var adapter *comObject
+	if int32(comCall(dxgiDev, 7, uintptr(unsafe.Pointer(&adapter)))) < 0 || adapter == nil {
+		return "Direct3D 11 GPU"
+	}
+	defer comRelease(adapter)
+	var desc dxgiAdapterDesc
+	if int32(comCall(adapter, 8, uintptr(unsafe.Pointer(&desc)))) < 0 {
+		return "Direct3D 11 GPU"
+	}
+	return syscall.UTF16ToString(desc.Description[:])
+}
+
+func (g *d3d11GoGPU) close() {
+	releaseSlot := func(s *d3d11BufSlot) {
+		comRelease(s.srv)
+		comRelease(s.uav)
+		comRelease(s.buf)
+		*s = d3d11BufSlot{}
+	}
+	releaseSlot(&g.gpuOrig)
+	releaseSlot(&g.gpuA)
+	releaseSlot(&g.gpuB)
+	releaseSlot(&g.gpuMask)
+	comRelease(g.stage)
+	comRelease(g.cbBox)
+	comRelease(g.cbResize)
+	comRelease(g.cbGaussAxis)
+	comRelease(g.cbGaussOut)
+	comRelease(g.csBoxPremul)
+	comRelease(g.csBoxBlurH)
+	comRelease(g.csBoxBlurV)
+	comRelease(g.csBoxUnpremul)
+	comRelease(g.csGaussDown2)
+	comRelease(g.csGaussResizePad)
+	comRelease(g.csGaussAxis)
+	comRelease(g.csGaussOutput)
+	comRelease(g.csCompositeOver)
+	comRelease(g.csCompositeBd)
+	comRelease(g.ctx)
+	comRelease(g.device)
+}
+
+func (g *d3d11GoGPU) compileCS(compileProc *syscall.LazyProc, entry string) (*comObject, error) {
+	srcBytes := []byte(d3d11HLSLSource)
+	entryBytes := append([]byte(entry), 0)
+	targetBytes := []byte("cs_5_0\x00")
+	var codeBlob, errBlob *comObject
+	hr, _, _ := compileProc.Call(
+		uintptr(unsafe.Pointer(&srcBytes[0])),
+		uintptr(len(srcBytes)),
+		0, 0, 0,
+		uintptr(unsafe.Pointer(&entryBytes[0])),
+		uintptr(unsafe.Pointer(&targetBytes[0])),
+		d3dCompileOptimizationL3,
+		0,
+		uintptr(unsafe.Pointer(&codeBlob)),
+		uintptr(unsafe.Pointer(&errBlob)),
+	)
+	if errBlob != nil {
+		defer comRelease(errBlob)
+	}
+	if int32(hr) < 0 || codeBlob == nil {
+		msg := fmt.Sprintf("D3DCompile(%s) 失败: 0x%x", entry, uint32(hr))
+		if errBlob != nil {
+			ptr := comCall(errBlob, 3)
+			sz := comCall(errBlob, 4)
+			if ptr != 0 && sz > 0 && sz < 4096 {
+				buf := make([]byte, sz)
+				rtlMove := syscall.NewLazyDLL("ntdll.dll").NewProc("RtlMoveMemory")
+				_, _, _ = rtlMove.Call(uintptr(unsafe.Pointer(&buf[0])), ptr, sz)
+				msg = fmt.Sprintf("%s: %s", msg, string(buf))
+			}
+		}
+		return nil, errors.New(msg)
+	}
+	defer comRelease(codeBlob)
+	ptr := comCall(codeBlob, 3)
+	sz := comCall(codeBlob, 4)
+	var cs *comObject
+	hrCS := comCall(g.device, 18, ptr, sz, 0, uintptr(unsafe.Pointer(&cs)))
+	if int32(hrCS) < 0 || cs == nil {
+		return nil, fmt.Errorf("CreateComputeShader(%s) 失败: 0x%x", entry, uint32(hrCS))
+	}
+	return cs, nil
+}
+
+func (g *d3d11GoGPU) createConstBuffer(size uint32) (*comObject, error) {
+	aligned := (size + 15) &^ 15
+	desc := d3d11BufferDesc{
+		ByteWidth: aligned,
+		Usage:     d3d11UsageDefault,
+		BindFlags: d3d11BindConstantBuffer,
+	}
+	var buf *comObject
+	hr := comCall(g.device, 3, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&buf)))
+	if int32(hr) < 0 || buf == nil {
+		return nil, fmt.Errorf("CreateBuffer(CB) 失败: 0x%x", uint32(hr))
+	}
+	return buf, nil
+}
+
+func (g *d3d11GoGPU) ensureStructuredSlot(slot *d3d11BufSlot, minBytes uint32) error {
+	need := (minBytes + 3) &^ 3
+	if need < 256 {
+		need = 256
+	}
+	if slot.buf != nil && slot.capBytes >= need {
+		return nil
+	}
+	comRelease(slot.srv)
+	comRelease(slot.uav)
+	comRelease(slot.buf)
+	*slot = d3d11BufSlot{}
+	alloc := (need + 4095) &^ 4095
+	desc := d3d11BufferDesc{
+		ByteWidth:           alloc,
+		Usage:               d3d11UsageDefault,
+		BindFlags:           d3d11BindShaderResource | d3d11BindUnorderedAccess,
+		MiscFlags:           d3d11MiscBufferStruct,
+		StructureByteStride: 4,
+	}
+	var buf *comObject
+	if hr := comCall(g.device, 3, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&buf))); int32(hr) < 0 {
+		return fmt.Errorf("CreateBuffer(Structured) 失败: 0x%x", uint32(hr))
+	}
+	srvDesc := d3d11SRVDesc{
+		Format:        dxgiFormatUnknown,
+		ViewDimension: d3d11SRVDimBuffer,
+		NumElements:   alloc / 4,
+	}
+	var srv *comObject
+	if hr := comCall(g.device, 7, uintptr(unsafe.Pointer(buf)), uintptr(unsafe.Pointer(&srvDesc)), uintptr(unsafe.Pointer(&srv))); int32(hr) < 0 {
+		comRelease(buf)
+		return fmt.Errorf("CreateSRV 失败: 0x%x", uint32(hr))
+	}
+	uavDesc := d3d11UAVDesc{
+		Format:        dxgiFormatUnknown,
+		ViewDimension: d3d11UAVDimBuffer,
+		NumElements:   alloc / 4,
+	}
+	var uav *comObject
+	if hr := comCall(g.device, 8, uintptr(unsafe.Pointer(buf)), uintptr(unsafe.Pointer(&uavDesc)), uintptr(unsafe.Pointer(&uav))); int32(hr) < 0 {
+		comRelease(srv)
+		comRelease(buf)
+		return fmt.Errorf("CreateUAV 失败: 0x%x", uint32(hr))
+	}
+	*slot = d3d11BufSlot{buf: buf, srv: srv, uav: uav, capBytes: alloc}
+	return nil
+}
+
+func (g *d3d11GoGPU) ensureRawMaskSlot(slot *d3d11BufSlot, minBytes uint32) error {
+	need := (minBytes + 3) &^ 3
+	if need < 256 {
+		need = 256
+	}
+	if slot.buf != nil && slot.capBytes >= need {
+		return nil
+	}
+	comRelease(slot.srv)
+	comRelease(slot.buf)
+	*slot = d3d11BufSlot{}
+	alloc := (need + 4095) &^ 4095
+	desc := d3d11BufferDesc{
+		ByteWidth: alloc,
+		Usage:     d3d11UsageDefault,
+		BindFlags: d3d11BindShaderResource,
+		MiscFlags: d3d11MiscBufferRaw,
+	}
+	var buf *comObject
+	if hr := comCall(g.device, 3, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&buf))); int32(hr) < 0 {
+		return fmt.Errorf("CreateBuffer(Raw) 失败: 0x%x", uint32(hr))
+	}
+	srvDesc := d3d11SRVDesc{
+		Format:        dxgiFormatR32Typeless,
+		ViewDimension: d3d11SRVDimBufferEx,
+		NumElements:   alloc / 4,
+		Flags:         d3d11BufferExSRVFlagRaw,
+	}
+	var srv *comObject
+	if hr := comCall(g.device, 7, uintptr(unsafe.Pointer(buf)), uintptr(unsafe.Pointer(&srvDesc)), uintptr(unsafe.Pointer(&srv))); int32(hr) < 0 {
+		comRelease(buf)
+		return fmt.Errorf("CreateSRV(Raw) 失败: 0x%x", uint32(hr))
+	}
+	*slot = d3d11BufSlot{buf: buf, srv: srv, capBytes: alloc}
+	return nil
+}
+
+func (g *d3d11GoGPU) ensureStaging(minBytes uint32) error {
+	need := (minBytes + 3) &^ 3
+	if need < 256 {
+		need = 256
+	}
+	if g.stage != nil && g.stageCap >= need {
+		return nil
+	}
+	comRelease(g.stage)
+	g.stage = nil
+	g.stageCap = 0
+	alloc := (need + 4095) &^ 4095
+	desc := d3d11BufferDesc{
+		ByteWidth:      alloc,
+		Usage:          d3d11UsageStaging,
+		CPUAccessFlags: d3d11CPUAccessRead | d3d11CPUAccessWrite,
+	}
+	var buf *comObject
+	if hr := comCall(g.device, 3, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&buf))); int32(hr) < 0 {
+		return fmt.Errorf("CreateBuffer(Staging) 失败: 0x%x", uint32(hr))
+	}
+	g.stage = buf
+	g.stageCap = alloc
+	return nil
+}
+
+func (g *d3d11GoGPU) uploadRows(dstBuf *comObject, src []byte, srcStride, rowBytes, height int) error {
+	totalBytes := uint32(rowBytes * height)
+	aligned := (totalBytes + 3) &^ 3
+	if err := g.ensureStaging(aligned); err != nil {
+		return err
+	}
+	var mapped d3d11MappedSubresource
+	if hr := comCall(g.ctx, 14, uintptr(unsafe.Pointer(g.stage)), 0, d3d11MapWrite, 0, uintptr(unsafe.Pointer(&mapped))); int32(hr) < 0 {
+		return fmt.Errorf("Map(Write) 失败: 0x%x", uint32(hr))
+	}
+	dst := unsafe.Slice(mapped.Data, aligned)
+	if srcStride == rowBytes {
+		copy(dst[:totalBytes], src[:totalBytes])
+	} else {
+		for y := range height {
+			copy(dst[y*rowBytes:(y+1)*rowBytes], src[y*srcStride:y*srcStride+rowBytes])
+		}
+	}
+	comCall(g.ctx, 15, uintptr(unsafe.Pointer(g.stage)), 0)
+	box := d3d11Box{Left: 0, Top: 0, Front: 0, Right: aligned, Bottom: 1, Back: 1}
+	comCall(g.ctx, 46, uintptr(unsafe.Pointer(dstBuf)), 0, 0, 0, 0, uintptr(unsafe.Pointer(g.stage)), 0, uintptr(unsafe.Pointer(&box)))
+	return nil
+}
+
+func (g *d3d11GoGPU) downloadRows(srcBuf *comObject, dst []byte, dstStride, rowBytes, height int) error {
+	totalBytes := uint32(rowBytes * height)
+	aligned := (totalBytes + 3) &^ 3
+	if err := g.ensureStaging(aligned); err != nil {
+		return err
+	}
+	box := d3d11Box{Left: 0, Top: 0, Front: 0, Right: aligned, Bottom: 1, Back: 1}
+	comCall(g.ctx, 46, uintptr(unsafe.Pointer(g.stage)), 0, 0, 0, 0, uintptr(unsafe.Pointer(srcBuf)), 0, uintptr(unsafe.Pointer(&box)))
+	var mapped d3d11MappedSubresource
+	if hr := comCall(g.ctx, 14, uintptr(unsafe.Pointer(g.stage)), 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped))); int32(hr) < 0 {
+		return fmt.Errorf("Map(Read) 失败: 0x%x", uint32(hr))
+	}
+	src := unsafe.Slice(mapped.Data, totalBytes)
+	if dstStride == rowBytes {
+		copy(dst[:totalBytes], src)
+	} else {
+		for y := range height {
+			copy(dst[y*dstStride:y*dstStride+rowBytes], src[y*rowBytes:(y+1)*rowBytes])
+		}
+	}
+	comCall(g.ctx, 15, uintptr(unsafe.Pointer(g.stage)), 0)
+	return nil
+}
+
+func (g *d3d11GoGPU) unbindCS() {
+	var nulls [3]uintptr
+	comCall(g.ctx, 67, 0, 3, uintptr(unsafe.Pointer(&nulls[0])))
+	comCall(g.ctx, 68, 0, 1, uintptr(unsafe.Pointer(&nulls[0])), 0)
+}
+
+func (g *d3d11GoGPU) dispatchCS(cs, cb *comObject, srvs []*comObject, uav *comObject, gx, gy uint32) {
+	g.unbindCS()
+	comCall(g.ctx, 69, uintptr(unsafe.Pointer(cs)), 0, 0)
+	if cb != nil {
+		cbPtr := uintptr(unsafe.Pointer(cb))
+		comCall(g.ctx, 71, 0, 1, uintptr(unsafe.Pointer(&cbPtr)))
+	}
+	if len(srvs) > 0 {
+		var srvPtrs [3]uintptr
+		for i, s := range srvs {
+			srvPtrs[i] = uintptr(unsafe.Pointer(s))
+		}
+		comCall(g.ctx, 67, 0, uintptr(len(srvs)), uintptr(unsafe.Pointer(&srvPtrs[0])))
+	}
+	if uav != nil {
+		uavPtr := uintptr(unsafe.Pointer(uav))
+		comCall(g.ctx, 68, 0, 1, uintptr(unsafe.Pointer(&uavPtr)), 0)
+	}
+	comCall(g.ctx, 41, uintptr(gx), uintptr(gy), 1)
+}
+
+func (g *d3d11GoGPU) Info() GoGPUInfo {
+	return g.info
+}
+
+func (g *d3d11GoGPU) BoxBlur3Pass(srcPix []byte, srcStride, width, height, radius int, dstPix []byte, dstStride int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	bytes := uint32(width * height * 4)
+	if err := g.ensureStructuredSlot(&g.gpuA, bytes); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuB, bytes); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuA.buf, srcPix, srcStride, width*4, height); err != nil {
+		return err
+	}
+	cb := [4]int32{int32(width), int32(height), int32(radius), 0}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbBox)), 0, 0, uintptr(unsafe.Pointer(&cb[0])), 0, 0)
+
+	g2x, g2y := uint32((width+15)/16), uint32((height+15)/16)
+	g.dispatchCS(g.csBoxPremul, g.cbBox, []*comObject{g.gpuA.srv}, g.gpuB.uav, g2x, g2y)
+
+	hChunks := (width + 63) / 64
+	vChunks := (height + 63) / 64
+	ghx, ghy := uint32((hChunks+7)/8), uint32((height+7)/8)
+	gvx, gvy := uint32((width+7)/8), uint32((vChunks+7)/8)
+	for range 3 {
+		g.dispatchCS(g.csBoxBlurH, g.cbBox, []*comObject{g.gpuB.srv}, g.gpuA.uav, ghx, ghy)
+		g.dispatchCS(g.csBoxBlurV, g.cbBox, []*comObject{g.gpuA.srv}, g.gpuB.uav, gvx, gvy)
+	}
+	g.dispatchCS(g.csBoxUnpremul, g.cbBox, []*comObject{g.gpuB.srv}, g.gpuA.uav, g2x, g2y)
+	g.unbindCS()
+	return g.downloadRows(g.gpuA.buf, dstPix, dstStride, width*4, height)
+}
+
+func (g *d3d11GoGPU) BackdropBlurComposite(dstPix []byte, dstStride int, maskPix []byte, maskStride int, width, height, radius int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rgbaBytes := uint32(width * height * 4)
+	maskBytes := uint32(width * height)
+	if err := g.ensureStructuredSlot(&g.gpuOrig, rgbaBytes); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuA, rgbaBytes); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuB, rgbaBytes); err != nil {
+		return err
+	}
+	if err := g.ensureRawMaskSlot(&g.gpuMask, maskBytes); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuOrig.buf, dstPix, dstStride, width*4, height); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuMask.buf, maskPix, maskStride, width, height); err != nil {
+		return err
+	}
+	cb := [4]int32{int32(width), int32(height), int32(radius), 0}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbBox)), 0, 0, uintptr(unsafe.Pointer(&cb[0])), 0, 0)
+
+	g2x, g2y := uint32((width+15)/16), uint32((height+15)/16)
+	g.dispatchCS(g.csBoxPremul, g.cbBox, []*comObject{g.gpuOrig.srv}, g.gpuB.uav, g2x, g2y)
+	hChunks := (width + 63) / 64
+	vChunks := (height + 63) / 64
+	ghx, ghy := uint32((hChunks+7)/8), uint32((height+7)/8)
+	gvx, gvy := uint32((width+7)/8), uint32((vChunks+7)/8)
+	for range 3 {
+		g.dispatchCS(g.csBoxBlurH, g.cbBox, []*comObject{g.gpuB.srv}, g.gpuA.uav, ghx, ghy)
+		g.dispatchCS(g.csBoxBlurV, g.cbBox, []*comObject{g.gpuA.srv}, g.gpuB.uav, gvx, gvy)
+	}
+	g.dispatchCS(g.csBoxUnpremul, g.cbBox, []*comObject{g.gpuB.srv}, g.gpuA.uav, g2x, g2y)
+	g.dispatchCS(g.csCompositeBd, g.cbBox, []*comObject{g.gpuA.srv, nil, g.gpuMask.srv}, g.gpuOrig.uav, g2x, g2y)
+	g.unbindCS()
+	return g.downloadRows(g.gpuOrig.buf, dstPix, dstStride, width*4, height)
+}
+
+func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int, params goGPUGaussianParams, wantOutput bool, outPix []byte, outStride, outOffsetX, outOffsetY, outW, outH int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	inBytes := uint32(width * height * 4)
+	filtW, filtH := params.smallW+2, params.smallH+2
+	filtBytes := uint32(filtW * filtH * 4)
+	workBytes := max(inBytes, filtBytes)
+	if wantOutput {
+		workBytes = max(workBytes, uint32(outW*outH*4))
+	}
+	if err := g.ensureStructuredSlot(&g.gpuOrig, inBytes); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuA, workBytes); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuB, workBytes); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuOrig.buf, inputPix, inputStride, width*4, height); err != nil {
+		return err
+	}
+
+	cur := &g.gpuOrig
+	curW, curH := width, height
+	toggle := 0
+	for curW > 2*params.smallW || curH > 2*params.smallH {
+		nw := max(params.smallW, (curW+1)/2)
+		nh := max(params.smallH, (curH+1)/2)
+		target := &g.gpuA
+		if toggle == 1 {
+			target = &g.gpuB
+		}
+		toggle ^= 1
+		rcb := [8]int32{int32(curW), int32(curH), int32(curW), int32(curH), int32(nw), int32(nh), 0, 0}
+		comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbResize)), 0, 0, uintptr(unsafe.Pointer(&rcb[0])), 0, 0)
+		gx, gy := uint32((nw+15)/16), uint32((nh+15)/16)
+		if curW == 2*nw && curH == 2*nh {
+			g.dispatchCS(g.csGaussDown2, g.cbResize, []*comObject{cur.srv}, target.uav, gx, gy)
+		} else {
+			g.dispatchCS(g.csGaussResizePad, g.cbResize, []*comObject{cur.srv, cur.srv}, target.uav, gx, gy)
+		}
+		cur, curW, curH = target, nw, nh
+	}
+
+	smallBuf := &g.gpuA
+	otherBuf := &g.gpuB
+	if cur == &g.gpuA {
+		smallBuf, otherBuf = &g.gpuB, &g.gpuA
+	}
+	rcbPad := [8]int32{int32(curW), int32(curH), int32(width), int32(height), int32(params.smallW), int32(params.smallH), 1, 0}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbResize)), 0, 0, uintptr(unsafe.Pointer(&rcbPad[0])), 0, 0)
+	g.dispatchCS(g.csGaussResizePad, g.cbResize, []*comObject{cur.srv, g.gpuOrig.srv}, smallBuf.uav, uint32((filtW+15)/16), uint32((filtH+15)/16))
+
+	fillGaussCB := func(horizontal int32, taps []goGPUTap) [8 + 32*4]int32 {
+		var buf [8 + 32*4]int32
+		buf[0] = int32(filtW)
+		buf[1] = int32(filtH)
+		buf[2] = int32(len(taps))
+		buf[3] = horizontal
+		buf[4] = int32(params.mode)
+		buf[5] = int32(params.firstChannel)
+		for i, t := range taps {
+			base := 8 + i*4
+			buf[base] = t.offset
+			buf[base+1] = t.frac256
+			buf[base+2] = int32(math.Float32bits(t.weight))
+		}
+		return buf
+	}
+
+	hcb := fillGaussCB(1, params.hTaps)
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbGaussAxis)), 0, 0, uintptr(unsafe.Pointer(&hcb[0])), 0, 0)
+	g.dispatchCS(g.csGaussAxis, g.cbGaussAxis, []*comObject{smallBuf.srv}, otherBuf.uav, uint32((filtW+15)/16), uint32((filtH+15)/16))
+
+	vcb := fillGaussCB(0, params.vTaps)
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbGaussAxis)), 0, 0, uintptr(unsafe.Pointer(&vcb[0])), 0, 0)
+	g.dispatchCS(g.csGaussAxis, g.cbGaussAxis, []*comObject{otherBuf.srv}, smallBuf.uav, uint32((filtW+15)/16), uint32((filtH+15)/16))
+
+	finalBuf := smallBuf
+	finalRowBytes, finalH := filtW*4, filtH
+	if wantOutput {
+		ocb := [8]int32{int32(filtW), int32(filtH), int32(width), int32(height), int32(outOffsetX), int32(outOffsetY), int32(outW), int32(outH)}
+		comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbGaussOut)), 0, 0, uintptr(unsafe.Pointer(&ocb[0])), 0, 0)
+		g.dispatchCS(g.csGaussOutput, g.cbGaussOut, []*comObject{smallBuf.srv}, otherBuf.uav, uint32((outW+15)/16), uint32((outH+15)/16))
+		finalBuf = otherBuf
+		finalRowBytes, finalH = outW*4, outH
+	}
+	g.unbindCS()
+	return g.downloadRows(finalBuf.buf, outPix, outStride, finalRowBytes, finalH)
+}
+
+func (g *d3d11GoGPU) GaussianFilter(inputPix []byte, inputStride, width, height int, params goGPUGaussianParams, outPix []byte, outStride int) error {
+	return g.runGaussian(inputPix, inputStride, width, height, params, false, outPix, outStride, 0, 0, 0, 0)
+}
+
+func (g *d3d11GoGPU) GaussianOutput(inputPix []byte, inputStride, width, height int, params goGPUGaussianParams, dstPix []byte, dstStride, outOffsetX, outOffsetY, outW, outH int) error {
+	return g.runGaussian(inputPix, inputStride, width, height, params, true, dstPix, dstStride, outOffsetX, outOffsetY, outW, outH)
+}
+
+func (g *d3d11GoGPU) CompositeOver(dstPix []byte, dstStride int, srcPix []byte, srcStride int, dstX, dstY, srcX, srcY, width, height int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	bytes := uint32(width * height * 4)
+	if err := g.ensureStructuredSlot(&g.gpuA, bytes); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuB, bytes); err != nil {
+		return err
+	}
+	dstStart := dstY*dstStride + dstX*4
+	srcStart := srcY*srcStride + srcX*4
+	if err := g.uploadRows(g.gpuA.buf, dstPix[dstStart:], dstStride, width*4, height); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuB.buf, srcPix[srcStart:], srcStride, width*4, height); err != nil {
+		return err
+	}
+	cb := [4]int32{int32(width), int32(height), 0, 0}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbBox)), 0, 0, uintptr(unsafe.Pointer(&cb[0])), 0, 0)
+	g.dispatchCS(g.csCompositeOver, g.cbBox, []*comObject{g.gpuB.srv}, g.gpuA.uav, uint32((width+15)/16), uint32((height+15)/16))
+	g.unbindCS()
+	return g.downloadRows(g.gpuA.buf, dstPix[dstStart:], dstStride, width*4, height)
+}
+
+func (g *d3d11GoGPU) CompositeBackdrop(dstPix []byte, dstStride int, blurPix []byte, blurStride int, maskPix []byte, maskStride int, width, height int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rgbaBytes := uint32(width * height * 4)
+	maskBytes := uint32(width * height)
+	if err := g.ensureStructuredSlot(&g.gpuA, rgbaBytes); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuB, rgbaBytes); err != nil {
+		return err
+	}
+	if err := g.ensureRawMaskSlot(&g.gpuMask, maskBytes); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuA.buf, dstPix, dstStride, width*4, height); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuB.buf, blurPix, blurStride, width*4, height); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuMask.buf, maskPix, maskStride, width, height); err != nil {
+		return err
+	}
+	cb := [4]int32{int32(width), int32(height), 0, 0}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbBox)), 0, 0, uintptr(unsafe.Pointer(&cb[0])), 0, 0)
+	g.dispatchCS(g.csCompositeBd, g.cbBox, []*comObject{g.gpuB.srv, nil, g.gpuMask.srv}, g.gpuA.uav, uint32((width+15)/16), uint32((height+15)/16))
+	g.unbindCS()
+	return g.downloadRows(g.gpuA.buf, dstPix, dstStride, width*4, height)
+}

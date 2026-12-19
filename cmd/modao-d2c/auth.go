@@ -12,15 +12,53 @@ import (
 
 func runAuth(ctx context.Context, app *cli.App, args []string) error {
 	if len(args) == 0 {
-		return cli.Exit(2, "用法：modao-d2c auth status|path|login|verify|ensure")
+		return cli.Exit(2, "用法：modao-d2c auth status|path|login|import-chrome|verify|ensure")
 	}
 	action := args[0]
 	if action == "-h" || action == "--help" || action == "help" {
-		_, _ = app.Stderr.Write([]byte("用法：modao-d2c auth status|path|login|verify|ensure\n  status  检查本地墨刀登录态文件\n  path    输出登录态文件路径\n  login   打开独立浏览器完成人工登录\n  verify  验证登录态对目标分享稿是否有效\n  ensure  校验并在失效时自动引导登录\n"))
+		_, _ = app.Stderr.Write([]byte("用法：modao-d2c auth status|path|login|import-chrome|verify|ensure\n  status         检查本地墨刀登录态文件\n  path           输出登录态文件路径\n  login          打开独立浏览器完成人工登录\n  import-chrome  触发系统/Chrome 授权接口，从默认 Chrome 导入墨刀 Cookie 与 LocalStorage\n  verify         验证登录态对目标分享稿是否有效\n  ensure         校验并在失效时自动引导登录\n"))
 		return nil
 	}
 	set := cli.NewFlagSet("modao-d2c auth "+action, app.Stderr)
 	configPath := set.String("config", "", "YAML 配置路径")
+	if action == "import-chrome" {
+		profile := set.String("profile", "", "Chrome 配置目录名或显示名（默认自动使用 Local State 中的 last_used 或 Default）")
+		chromeDir := set.String("chrome-dir", "", "覆盖默认 Chrome User Data 目录")
+		shareURL := set.String("url", "", "可选墨刀分享链接，用于导入后立即零浏览器验活")
+		noVerify := set.Bool("no-verify", false, "仅导入登录态，不发起在线验活请求")
+		noLocalStorage := set.Bool("no-local-storage", false, "跳过 Chrome LocalStorage 提取，仅导入 Cookie")
+		if err := set.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		if err := cli.RejectArgs(set); err != nil {
+			return err
+		}
+		config, err := loadConfig(*configPath)
+		if err != nil {
+			return err
+		}
+		if *shareURL != "" {
+			if err := applyShareURLOverride(&config, *shareURL); err != nil {
+				return err
+			}
+		}
+		result, err := modao.ImportChromeAuth(ctx, modao.ChromeImportOptions{
+			Config:         config,
+			Profile:        *profile,
+			ChromeDir:      *chromeDir,
+			ShareURL:       *shareURL,
+			NoVerify:       *noVerify,
+			NoLocalStorage: *noLocalStorage,
+			Stderr:         app.Stderr,
+		})
+		if err != nil {
+			return cli.Exit(3, "%w", err)
+		}
+		return writeEnvelope(app, "auth", result)
+	}
 	if action == "login" {
 		timeout := set.Duration("timeout", 5*time.Minute, "登录等待时长")
 		if err := set.Parse(args[1:]); err != nil {

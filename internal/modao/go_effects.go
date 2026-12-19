@@ -117,13 +117,23 @@ func applyGoBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, e
 		if err := validateEffectBlurOp(effect.BlurOpType); err != nil {
 			return fmt.Errorf("效果 %d：%w", index, err)
 		}
-		blurred, err := blurPremultiplied(ctx, dst, effectRadiusSigma(effect.Radius, scale))
+		sigma := effectRadiusSigma(effect.Radius, scale)
+		saturation := effect.Saturation
+		if !effectFinite(saturation) || saturation < -1 {
+			return fmt.Errorf("效果 %d：饱和度调整无效", index)
+		}
+		if math.Abs(saturation) <= effectColorTolerance && sigma > 1e-9 {
+			if radius := effectBoxRadius(sigma / math.Sqrt(float64(effectBlurPasses))); radius > 0 {
+				if gpuBackdropBlurComposite(dst, mask, radius) {
+					continue
+				}
+			}
+		}
+		blurred, err := blurPremultiplied(ctx, dst, sigma)
 		if err != nil {
 			return fmt.Errorf("效果 %d：%w", index, err)
 		}
-		if saturation := effect.Saturation; !effectFinite(saturation) || saturation < -1 {
-			return fmt.Errorf("效果 %d：饱和度调整无效", index)
-		} else if math.Abs(saturation) > effectColorTolerance {
+		if math.Abs(saturation) > effectColorTolerance {
 			if err := adjustBlurSaturation(ctx, blurred, mask, saturation); err != nil {
 				return fmt.Errorf("效果 %d：%w", index, err)
 			}
@@ -508,8 +518,6 @@ func effectMorphologyLine(offset, stride, length, radius int, dilate bool, sourc
 }
 
 func blurPremultiplied(ctx context.Context, img *image.NRGBA, sigma float64) (*image.NRGBA, error) {
-	width, height := img.Bounds().Dx(), img.Bounds().Dy()
-	bounds := img.Bounds()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -520,6 +528,15 @@ func blurPremultiplied(ctx context.Context, img *image.NRGBA, sigma float64) (*i
 	if radius <= 0 {
 		return cloneEffectImage(img), nil
 	}
+	if out, ok := gpuBlurPremultiplied(img, radius); ok {
+		return out, nil
+	}
+	return blurPremultipliedCPU(ctx, img, radius)
+}
+
+func blurPremultipliedCPU(ctx context.Context, img *image.NRGBA, radius int) (*image.NRGBA, error) {
+	width, height := img.Bounds().Dx(), img.Bounds().Dy()
+	bounds := img.Bounds()
 	pixels := make([]uint8, width*height*4)
 	for row := 0; row < height; row++ {
 		if row&31 == 0 {
@@ -740,6 +757,16 @@ func effectClamp255(value float64) float64 {
 }
 
 func compositeBackdrop(ctx context.Context, dst, blurred *image.NRGBA, mask *image.Alpha) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if gpuCompositeBackdrop(dst, blurred, mask) {
+		return nil
+	}
+	return compositeBackdropCPU(ctx, dst, blurred, mask)
+}
+
+func compositeBackdropCPU(ctx context.Context, dst, blurred *image.NRGBA, mask *image.Alpha) error {
 	for row := 0; row < dst.Rect.Dy(); row++ {
 		if err := ctx.Err(); err != nil {
 			return err
