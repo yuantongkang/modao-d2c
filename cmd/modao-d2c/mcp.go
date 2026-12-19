@@ -266,7 +266,7 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				InputSchema: urlSchema(map[string]any{
 					"url":          map[string]any{"type": "string", "description": "墨刀分享链接，直接作为参数传入"},
 					"boardId":      map[string]any{"type": "string", "description": "所属画板 ID（url 含 item-id 时可省略）"},
-					"layerId":      map[string]any{"type": "string", "description": "目标子图层 ID；省略时导出整板"},
+					"layerId":      map[string]any{"type": "string", "description": "目标图层 ID；默认取链接中的节点，显式传入画板 ID 可导出整板"},
 					"size":         map[string]any{"type": "string", "description": "整板逻辑尺寸 WxH"},
 					"layerSize":    map[string]any{"type": "string", "description": "子图层逻辑尺寸 WxH"},
 					"format":       map[string]any{"type": "string", "enum": []string{"png", "svg"}, "description": "导出格式，默认 png"},
@@ -572,6 +572,9 @@ func (r *mcpRuntime) handleCapture(ctx context.Context, args map[string]any) (an
 	cliArgs := r.baseArgs(targetURL)
 	boardID := argString(args, "boardId")
 	manifestPath := argString(args, "manifest")
+	if boardID != "" && manifestPath != "" {
+		return nil, fmt.Errorf("boardId 与 manifest 互斥")
+	}
 	rawTargets, hasTargets := args["targets"]
 	if hasTargets && rawTargets != nil {
 		if boardID != "" || manifestPath != "" {
@@ -693,11 +696,10 @@ func writeInlineCaptureManifest(dir, shareURL, page string, raw any) (string, er
 
 func (r *mcpRuntime) handleSlice(ctx context.Context, args map[string]any) (any, error) {
 	targetURL := r.resolveURL(args)
-	boardID := argString(args, "boardId")
+	boardID, layerID := sliceIDs(targetURL, argString(args, "boardId"), argString(args, "layerId"), false)
 	if boardID == "" {
-		boardID = extractURLNodeID(targetURL)
+		return nil, fmt.Errorf("请提供 boardId 或带 item-id / node-id 的墨刀画板链接")
 	}
-	layerID := argString(args, "layerId")
 	format := strings.ToLower(choose(argString(args, "format"), "png"))
 	if format != "png" && format != "svg" {
 		return nil, fmt.Errorf("format 仅支持 png 或 svg")
@@ -713,21 +715,14 @@ func (r *mcpRuntime) handleSlice(ctx context.Context, args map[string]any) (any,
 	}
 	outPath := argString(args, "out")
 	if outPath == "" {
-		targetName := choose(layerID, boardID, "slice")
 		scaleTag := strconv.FormatFloat(scale, 'f', -1, 64)
-		outPath = filepath.Join(r.outRoot(), "slices", fmt.Sprintf("%s-%sx.%s", modao.SafeName(targetName), scaleTag, format))
+		outPath = filepath.Join(r.outRoot(), "slices", fmt.Sprintf("%s-%sx.%s", modao.SafeName(layerID), scaleTag, format))
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return nil, err
 		}
 	}
 
-	cliArgs := r.baseArgs(targetURL)
-	if boardID != "" {
-		cliArgs = append(cliArgs, "--board-id="+boardID)
-	}
-	if layerID != "" {
-		cliArgs = append(cliArgs, "--layer-id="+layerID)
-	}
+	cliArgs := append(r.baseArgs(targetURL), "--board-id="+boardID, "--layer-id="+layerID)
 	if size := argString(args, "size"); size != "" {
 		cliArgs = append(cliArgs, "--size="+size)
 	}

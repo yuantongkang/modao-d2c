@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -18,7 +19,7 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 	shareURL := set.String("url", "", "墨刀分享链接；直接覆盖，无需配置文件")
 	manifestPath := set.String("manifest", "", "可选 YAML/JSON manifest；单板采集直接传 --board-id 即可")
 	page := set.String("page", "", "精确页面名称；纯 CLI 或覆盖 manifest 顶层 page")
-	boardID := set.String("board-id", "", "目标画板 node id；提供时纯 CLI 运行，无需 --manifest")
+	boardID := set.String("board-id", "", "目标画板 ID；默认读取分享链接中的 item-id 或 node-id")
 	name := set.String("name", "", "画板名称；纯 CLI 下省略时默认用 --board-id")
 	size := set.String("size", "auto", "画板逻辑尺寸 WxH 或 auto（默认由 D2C 自动读取真实尺寸）")
 	expandID := set.String("expand-id", "", "单个需展开的父图层 node id")
@@ -68,18 +69,8 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 		return cli.Exit(2, "--workers 必须在 1 到 4")
 	}
 	hasManifest := strings.TrimSpace(*manifestPath) != ""
-	hasBoardID := strings.TrimSpace(*boardID) != ""
-	if hasManifest && hasBoardID {
+	if hasManifest && strings.TrimSpace(*boardID) != "" {
 		return cli.Exit(2, "--manifest 与 --board-id 互斥；单板直接用 --board-id，多板用 --manifest")
-	}
-	if !hasManifest && !hasBoardID {
-		if inferredID := extractURLNodeID(*shareURL); inferredID != "" {
-			*boardID = inferredID
-			hasBoardID = true
-		}
-	}
-	if !hasManifest && !hasBoardID {
-		return cli.Exit(2, "缺少 --board-id（纯 CLI 模式）或 --manifest")
 	}
 	var manifest modao.Manifest
 	var err error
@@ -89,9 +80,12 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 			return err
 		}
 	} else {
-		targetName := strings.TrimSpace(*name)
-		if targetName == "" {
-			targetName = strings.TrimSpace(*boardID)
+		if !seen["url"] {
+			*shareURL = os.Getenv("MODAO_SHARE_URL")
+		}
+		id := choose(strings.TrimSpace(*boardID), extractURLNodeID(*shareURL))
+		if id == "" {
+			return cli.Exit(2, "请提供带 item-id 或 node-id 的画板链接、--board-id 或 --manifest")
 		}
 		targetSize := strings.TrimSpace(*size)
 		if !seen["size"] || targetSize == "" {
@@ -105,8 +99,8 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 			ExpandPath:    normalizeExpandPath(expandPath),
 			ExpandID:      strings.TrimSpace(*expandID),
 			Targets: []modao.Target{{
-				Name:       targetName,
-				ID:         strings.TrimSpace(*boardID),
+				Name:       choose(strings.TrimSpace(*name), id),
+				ID:         id,
 				Size:       targetSize,
 				Page:       strings.TrimSpace(*page),
 				ExpandPath: normalizeExpandPath(expandPath),

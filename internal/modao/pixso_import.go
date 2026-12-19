@@ -36,6 +36,11 @@ const (
 // A schemaPath may point to a raw pixso.binary schema for an uncompressed
 // .pixkw source. Archives are always decoded with their embedded pixso.binary.
 func LoadPixso(ctx context.Context, config Config, source, schemaPath string) (*KiwiDoc, error) {
+	return LoadPixsoScope(ctx, config, source, schemaPath, nil)
+}
+
+// LoadPixsoScope 只对裸快照复用节点子集。归档始终走完整校验和内嵌资源适配。
+func LoadPixsoScope(ctx context.Context, config Config, source, schemaPath string, scope *KiwiScope) (*KiwiDoc, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -65,7 +70,7 @@ func LoadPixso(ctx context.Context, config Config, source, schemaPath string) (*
 		})
 	} else {
 		doc, err = safeDecodePixsoDoc(func() (*KiwiDoc, error) {
-			return DecodePixsoDoc(schema, document)
+			return decodeScopedDoc(config, schema, document, DocumentRevision{FileKey: "pixkw"}, ZeroBrowserDocOptions{Scope: scope, Transient: true})
 		})
 	}
 	if err != nil {
@@ -246,12 +251,16 @@ func readPixsoSource(ctx context.Context, source string) ([]byte, error) {
 	if parsed, err := url.Parse(source); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
 		return fetchPixsoDocument(ctx, source)
 	}
+	return readPixsoFile(source)
+}
+
+func readPixsoFile(source string) ([]byte, error) {
 	info, err := os.Stat(source)
 	if err != nil {
 		return nil, fmt.Errorf("读取 Pixso 文档失败：%w", err)
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("Pixso 文档必须是文件：%s", source)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("Pixso 文档必须是普通文件：%s", source)
 	}
 	if info.Size() > maxPixsoArchiveBytes {
 		return nil, fmt.Errorf("Pixso 文档超过 %d bytes", maxPixsoArchiveBytes)
@@ -261,12 +270,13 @@ func readPixsoSource(ctx context.Context, source string) ([]byte, error) {
 		return nil, fmt.Errorf("读取 Pixso 文档失败：%w", err)
 	}
 	defer file.Close()
-	body, err := io.ReadAll(io.LimitReader(file, maxPixsoArchiveBytes+1))
-	if err != nil {
+	// 按已知大小一次分配，避免 ReadAll 扩容时复制整份快照。
+	body := make([]byte, info.Size())
+	if _, err := io.ReadFull(file, body); err != nil {
 		return nil, err
 	}
-	if len(body) > maxPixsoArchiveBytes {
-		return nil, fmt.Errorf("Pixso 文档超过 %d bytes", maxPixsoArchiveBytes)
+	if n, err := file.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		return nil, errors.New("读取过程中 Pixso 文档发生变化，请重试")
 	}
 	return body, nil
 }

@@ -77,6 +77,21 @@ func imageFillNode(size KiwiVec2, hash string, blob int32, mode string) *KiwiNod
 	}
 }
 
+func TestParallelImageRows(t *testing.T) {
+	const width, height = 513, 259
+	src := image.NewNRGBA(image.Rect(0, 0, width, height))
+	for y := range height {
+		for x := range width {
+			src.SetNRGBA(x, y, color.NRGBA{R: byte(x), G: byte(y), B: byte(x * y), A: 255})
+		}
+	}
+	scene := &kiwiScene{scale: 1}
+	got, err := scene.rasterizeImage(t.Context(), src, width, height, 0, 0, KiwiPaint{ImageScaleMode: "FILL"})
+	if err != nil || !bytes.Equal(src.Pix, got.Pix) {
+		t.Fatalf("并行绘制后像素不匹配：%v", err)
+	}
+}
+
 func TestGoImageFillDecodesFormats(t *testing.T) {
 	webpBytes, err := base64.StdEncoding.DecodeString("UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAgA0JaACdLoB+AADsAD+8MQL/yC5YXXI1/8gP+QH/ID/+PIAAAA=")
 	if err != nil {

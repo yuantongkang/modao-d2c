@@ -42,3 +42,13 @@ func TestSliceChecksOnlyDeclaredTargetPNGBudgetBeforeLoadingConfig(t *testing.T)
 		})
 	}
 }
+
+func TestSliceBoardLinkWithoutExplicitID(t *testing.T) {
+	app := newApp()
+	var stderr bytes.Buffer
+	app.Stderr = &stderr
+	code := app.Run([]string{"slice", "--url", "https://modao.cc/design/share/example?node-id=1%3A2", "--format", "png", "--size", "6891x11515"})
+	if code != 2 || !strings.Contains(stderr.String(), "--scale 0.7") {
+		t.Fatalf("画板链接应进入整板尺寸检查：%d %s", code, stderr.String())
+	}
+}

@@ -130,6 +130,40 @@ func TestMaterializeCachedSliceAfterLookupRejectsChangedSource(t *testing.T) {
 	}
 }
 
+func TestRestoreSliceSkipsIdenticalTargetAndChecksSource(t *testing.T) {
+	cfg := offlineTestConfig(t)
+	cache := OpenDocCache(cfg)
+	rev := DocumentRevision{FileKey: "demo", ObjectPoint: "point", RevisionKey: "rev"}
+	src := filepath.Join(cfg.Paths.Home, "source.svg")
+	dst := filepath.Join(cfg.Paths.Home, "target.svg")
+	data := []byte("<svg/>")
+	for _, path := range []string{src, dst} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cache.RecordSlice(rev, SliceResult{LayerID: "1:2", Format: "svg", Scale: 1, Out: src, SHA256: SHA256Bytes(data)}); err != nil {
+		t.Fatal(err)
+	}
+	opts := SliceOptions{LayerID: "1:2", Scale: 1, Out: dst, Format: "svg"}
+	before, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := cache.RestoreSlice(rev, opts); !ok || got.Out != dst {
+		t.Fatalf("未命中相同内容：%+v", got)
+	}
+	if after, err := os.Stat(dst); err != nil || !os.SameFile(before, after) {
+		t.Fatal("相同内容被重复写入")
+	}
+	if err := os.WriteFile(src, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.RestoreSlice(rev, opts); ok {
+		t.Fatal("源文件损坏不应命中缓存")
+	}
+}
+
 func TestMaterializeCachedSlicePublishesVerifiedBytes(t *testing.T) {
 	const original = `<svg viewBox="0 0 4 4"><rect width="4" height="4"/></svg>`
 	dir := t.TempDir()

@@ -87,6 +87,24 @@ func TestPNGRejectsMalformedStreams(t *testing.T) {
 	}
 }
 
+func TestRGBAValidationAcrossChunks(t *testing.T) {
+	const width = 16384
+	const stride = 4*width + 1
+	rows := bytes.Repeat([]byte{255}, 3*stride)
+	for _, filter := range []byte{0, 1, 2, 3, 4, 5, 255} {
+		rows[0], rows[stride], rows[2*stride] = 0, filter, 4
+		raw := tinyPNG(t, 8, 6, nil, rows, nil)
+		binary.BigEndian.PutUint32(raw[16:20], width)
+		binary.BigEndian.PutUint32(raw[20:24], 3)
+		binary.BigEndian.PutUint32(raw[29:33], crc32.ChecksumIEEE(raw[12:29]))
+		_, err := ValidatePNGBytes(raw, width, 3)
+		_, refErr := png.Decode(bytes.NewReader(raw))
+		if (err == nil) != (refErr == nil) || (err == nil) != (filter <= 4) {
+			t.Fatalf("过滤器 %d：校验 %v，标准解码 %v", filter, err, refErr)
+		}
+	}
+}
+
 func TestPNGPaletteGrayAndAlpha(t *testing.T) {
 	palette := append(pngChunk("PLTE", []byte{10, 20, 30, 240, 220, 200}), pngChunk("tRNS", []byte{128, 0})...)
 	tests := []struct {

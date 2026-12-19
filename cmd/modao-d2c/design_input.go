@@ -16,6 +16,7 @@ import (
 type designInput struct {
 	source, schema string
 	prototype      bool
+	noCache, reuse bool
 }
 
 func registerDesignInput(set *flag.FlagSet) *designInput {
@@ -85,7 +86,18 @@ func (input designInput) export(ctx context.Context, app *cli.App, config modao.
 			Warnings []string `json:"warnings"`
 		}{result, []string{"原型静态预览，动态组件、交互状态和部分矢量效果可能缺失。"}})
 	}
-	doc, err := modao.LoadPixso(ctx, config, input.source, input.schema)
+	if input.reuse {
+		result, err := modao.ExportSnapshotPNG(ctx, config, input.source, input.schema, opts, input.noCache, app.Stderr)
+		if err != nil {
+			return err
+		}
+		return writeEnvelope(app, "slice", result)
+	}
+	var scope *modao.KiwiScope
+	if !input.noCache {
+		scope = &modao.KiwiScope{Roots: []string{choose(opts.LayerID, opts.Board.ID)}}
+	}
+	doc, err := modao.LoadPixsoScope(ctx, config, input.source, input.schema, scope)
 	if err != nil {
 		return err
 	}

@@ -23,14 +23,14 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	configPath := set.String("config", "", "可选 YAML 配置路径；日常直接用 --url")
 	shareURL := set.String("url", "", "墨刀分享链接；直接覆盖，无需配置文件或 manifest")
 	manifestPath := set.String("manifest", "", "可选采稿 manifest；纯 CLI 可直接传 --url/--page/--expand-path")
-	boardID := set.String("board-id", "", "画板 node id")
+	boardID := set.String("board-id", "", "所属画板 ID；墨刀画板链接可省略，图层链接请指定所属画板")
 	name := set.String("board", "", "画板名；省略时使用 --board-id")
 	size := set.String("size", "1440x900", "画板尺寸；子图层导出可省略，整板导出提供真实尺寸")
 	page := set.String("page", "", "页面名称；manifest 命中时可省略")
 	expandID := set.String("expand-id", "", "单个需展开的父图层 node id")
 	var expandPath expandPathFlag
 	set.Var(&expandPath, "expand-path", "按顺序展开的父图层 node id；可重复")
-	layerID := set.String("layer-id", "", "目标图层 node id；省略时导出整板")
+	layerID := set.String("layer-id", "", "目标图层 ID；默认取链接中的节点，显式传入画板 ID 可导出整板")
 	layerSize := set.String("layer-size", "", "子图层已量测逻辑尺寸，例如 120x20；整板使用 --size")
 	diagnostics := set.String("diagnostics", "", "切图面板和点击前后截图的诊断输出目录")
 	format := set.String("format", "svg", "svg|png")
@@ -42,7 +42,7 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	nativeOnly := set.Bool("native-only", false, "直连原生 GPU，不回退 Chrome 或使用守护进程")
 	goOnly := set.Bool("go-only", false, "仅用纯 Go 渲染（默认），省略格式时导出 PNG")
 	offline := set.Bool("offline", false, "使用本机已缓存的文档、图片和字体")
-	reuseOffline := set.Bool("reuse-offline", false, "配合 --offline 复用相同文档快照已验证的原生 PNG；资源变化时用 --no-cache 刷新")
+	reuseOffline := set.Bool("reuse-offline", false, "配合 --offline 或本地 --input 文件.pixkw 复用已验证的 PNG；资源变化时用 --no-cache 刷新")
 	noCache := set.Bool("no-cache", false, "跳过切图本地版本指纹缓存，强制重新渲染")
 	noDaemon := set.Bool("no-daemon", false, "跳过运行中的热守护进程")
 	timeout := set.Duration("timeout", 2*time.Minute, "单次尝试超时")
@@ -60,9 +60,13 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	seen := make(map[string]bool)
 	set.Visit(func(value *flag.Flag) { seen[value.Name] = true })
 	if input.resolve(*shareURL) {
-		if err := input.validate(set, *shareURL, "board-id", "layer-id", "scale", "out", "format", "go-only"); err != nil {
+		if err := input.validate(set, *shareURL, "board-id", "layer-id", "scale", "out", "format", "go-only", "reuse-offline"); err != nil {
 			return err
 		}
+		if *reuseOffline && input.prototype {
+			return cli.Exit(2, "原型不支持 --reuse-offline")
+		}
+		input.noCache, input.reuse = *noCache, *reuseOffline
 		if !seen["format"] {
 			*format = "png"
 		}
@@ -96,19 +100,6 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	if *retries < 0 || *retries > 3 {
 		return cli.Exit(2, "--retries 必须在 0 到 3 之间")
 	}
-	urlItemID := extractURLNodeID(*shareURL)
-	if strings.TrimSpace(*boardID) == "" {
-		if urlItemID != "" {
-			return cli.Exit(2, "必须提供 --board-id（已识别到 --url 中的 item-id=%s；整板切图请加 --board-id %s --size WxH，子图层切图请加所属画板 --board-id <boardId>）", urlItemID, urlItemID)
-		}
-		return cli.Exit(2, "必须提供 --board-id")
-	}
-	if !seen["layer-id"] && strings.TrimSpace(*layerID) == "" && urlItemID != "" {
-		*layerID = urlItemID
-		if urlItemID != strings.TrimSpace(*boardID) {
-			fmt.Fprintf(app.Stderr, "[slice] 未显式传 --layer-id，自动采用 --url 中的目标图层 %s\n", urlItemID)
-		}
-	}
 	if math.IsNaN(*scale) || math.IsInf(*scale, 0) || *scale <= 0 {
 		return cli.Exit(2, "--scale 必须是有限正数")
 	}
@@ -131,12 +122,18 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		}
 		manifest = &loaded
 	}
+	if manifest == nil && !seen["url"] && strings.TrimSpace(*boardID) == "" {
+		*shareURL = os.Getenv("MODAO_SHARE_URL")
+	}
 	resolved, err := resolveSliceTargetWithCLI(
 		manifest, *boardID, *name, *size, *layerID, *page, *shareURL,
 		normalizeExpandPath(expandPath), *expandID, seen,
 	)
 	if err != nil {
 		return cli.Exit(2, "%w", err)
+	}
+	if !seen["layer-id"] && resolved.LayerID != resolved.Board.ID {
+		fmt.Fprintf(app.Stderr, "[slice] 未显式传 --layer-id，自动采用 --url 中的目标图层 %s\n", resolved.LayerID)
 	}
 	if *format == "png" {
 		measured := strings.TrimSpace(*layerSize)
@@ -202,11 +199,9 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		started := time.Now()
 		if rev, revErr := modao.CheckDocumentRevision(ctx, config, nil, config.Browser.ShareURL); revErr == nil && rev.Cacheable() {
 			revPtr = &rev
-			if entry, ok := cache.LookupSliceForOptions(rev, sliceOpts); ok {
-				if matRes, matErr := modao.MaterializeCachedSlice(entry, sliceOpts.Out); matErr == nil {
-					fmt.Fprintf(app.Stderr, "[cache] 命中切图版本缓存（object_point=%s, %dms）\n", rev.ObjectPoint, time.Since(started).Milliseconds())
-					return writeEnvelope(app, "slice", matRes)
-				}
+			if result, ok := cache.RestoreSlice(rev, sliceOpts); ok {
+				fmt.Fprintf(app.Stderr, "[cache] 命中切图版本缓存（object_point=%s, %dms）\n", rev.ObjectPoint, time.Since(started).Milliseconds())
+				return writeEnvelope(app, "slice", result)
 			}
 		}
 	}
@@ -233,7 +228,7 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		attemptCtx, cancel := context.WithTimeout(ctx, *timeout)
 		diagnosticsDir := diagnosticsForAttempt(diagnosticsBase, attempt, attempts)
 		if *preset == "hd" && !seen["diagnostics"] {
-			diagnosticsDir, err = createSliceDiagnosticsDir(config.Paths.OutRoot, resolved.Board.Name, *boardID, *out, *format, *scale)
+			diagnosticsDir, err = createSliceDiagnosticsDir(config.Paths.OutRoot, resolved.Board.Name, resolved.Board.ID, *out, *format, *scale)
 			if err != nil {
 				cancel()
 				return err
@@ -273,8 +268,14 @@ type sliceTargetResolution struct {
 	ShareURL string
 }
 
-func resolveSliceTarget(manifest *modao.Manifest, boardID, boardName, size, layerID, page string, seen map[string]bool) (sliceTargetResolution, error) {
-	return resolveSliceTargetWithCLI(manifest, boardID, boardName, size, layerID, page, "", nil, "", seen)
+// 画板链接可直接导出；指定所属画板后，链接中的节点表示目标图层。
+func sliceIDs(shareURL, board, layer string, layerExplicit bool) (string, string) {
+	node := extractURLNodeID(shareURL)
+	board = choose(strings.TrimSpace(board), node)
+	if layerExplicit {
+		return board, choose(strings.TrimSpace(layer), board)
+	}
+	return board, choose(strings.TrimSpace(layer), node, board)
 }
 
 func resolveSliceTargetWithCLI(
@@ -284,9 +285,9 @@ func resolveSliceTargetWithCLI(
 	cliExpandID string,
 	seen map[string]bool,
 ) (sliceTargetResolution, error) {
-	boardID = strings.TrimSpace(boardID)
+	boardID, resolvedLayer := sliceIDs(cliShareURL, boardID, layerID, seen["layer-id"])
 	if boardID == "" {
-		return sliceTargetResolution{}, errors.New("board id 不能为空")
+		return sliceTargetResolution{}, errors.New("请提供 --board-id 或带 item-id / node-id 的墨刀画板链接")
 	}
 	var target *modao.Target
 	if manifest != nil {
@@ -310,15 +311,6 @@ func resolveSliceTargetWithCLI(
 	resolvedSize := strings.TrimSpace(size)
 	if !seen["size"] && target != nil {
 		resolvedSize = target.KnownSize()
-	}
-	resolvedLayer := strings.TrimSpace(layerID)
-	if resolvedLayer == "" && !seen["layer-id"] {
-		if urlLayer := extractURLNodeID(cliShareURL); urlLayer != "" {
-			resolvedLayer = urlLayer
-		}
-	}
-	if resolvedLayer == "" {
-		resolvedLayer = boardID
 	}
 	if resolvedSize == "" && resolvedLayer == boardID {
 		return sliceTargetResolution{}, errors.New("整板切图必须提供 --size，或通过 --manifest 命中画板尺寸")

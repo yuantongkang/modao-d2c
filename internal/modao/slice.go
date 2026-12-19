@@ -1343,7 +1343,7 @@ type slicePublishResult struct {
 func publishSliceDownload(source, target, format string, dimensions sliceDimensions) (slicePublishResult, error) {
 	switch format {
 	case "png":
-		snapshot, err := imageops.ReadPNGSnapshot(source)
+		snapshot, err := imageops.ReadValidatedPNG(source)
 		if err != nil {
 			return slicePublishResult{}, fmt.Errorf("下载结果 PNG 完整性校验失败（源文件 %s）：%w", source, err)
 		}

@@ -61,12 +61,12 @@ func readPNGBytes(path string) ([]byte, error) {
 	if stat.Size() > MaxPNGEncodedBytes {
 		return nil, fmt.Errorf("PNG 文件过大：%d 字节，上限 %d", stat.Size(), MaxPNGEncodedBytes)
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, MaxPNGEncodedBytes+1))
-	if err != nil {
+	raw := make([]byte, stat.Size())
+	if _, err := io.ReadFull(file, raw); err != nil {
 		return nil, err
 	}
-	if int64(len(raw)) > MaxPNGEncodedBytes {
-		return nil, fmt.Errorf("PNG 文件过大：%d 字节，上限 %d", len(raw), MaxPNGEncodedBytes)
+	if n, err := file.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		return nil, fmt.Errorf("读取过程中 PNG 文件发生变化")
 	}
 	return raw, nil
 }
@@ -75,7 +75,7 @@ func readPNGBytes(path string) ([]byte, error) {
 // ValidatePNGFile. expectedWidth or expectedHeight may be zero to skip that
 // dimension, but a zero never bypasses container or decode validation.
 func ValidatePNGBytes(raw []byte, expectedWidth, expectedHeight int) (PNGInfo, error) {
-	info, _, err := validatePNGAndDecode(raw, expectedWidth, expectedHeight)
+	info, _, err := inspectPNG(raw, expectedWidth, expectedHeight, false)
 	info.Bytes = len(raw)
 	return info, err
 }
@@ -85,6 +85,10 @@ func validatePNGBytes(raw []byte, expectedWidth, expectedHeight int) (PNGInfo, e
 }
 
 func validatePNGAndDecode(raw []byte, expectedWidth, expectedHeight int) (PNGInfo, image.Image, error) {
+	return inspectPNG(raw, expectedWidth, expectedHeight, true)
+}
+
+func inspectPNG(raw []byte, expectedWidth, expectedHeight int, decode bool) (PNGInfo, image.Image, error) {
 	info := PNGInfo{Bytes: len(raw)}
 	if int64(len(raw)) > MaxPNGEncodedBytes {
 		return info, nil, fmt.Errorf("PNG 文件过大：%d 字节，上限 %d", len(raw), MaxPNGEncodedBytes)
@@ -272,7 +276,26 @@ func validatePNGAndDecode(raw []byte, expectedWidth, expectedHeight int) (PNGInf
 	var unfiltered *image.NRGBA
 	var inflated int64
 	var readErr error
-	if colorType == 6 && bitDepth == 8 && interlace == 0 && !sawPLTE {
+	rgba := colorType == 6 && bitDepth == 8 && interlace == 0 && !sawPLTE
+	if rgba && !decode {
+		// RGBA8 无调色板，过滤后的通道允许任意值。逐块检查每行过滤字节，
+		// 保留完整解压、长度、CRC 和 Adler 校验，无需分配整张位图。
+		stride := 1 + info.Width*4
+		buf := make([]byte, min(expectedInflated, 64<<10))
+		for inflated < expectedInflated {
+			chunk := buf[:min(int64(len(buf)), expectedInflated-inflated)]
+			if _, readErr = io.ReadFull(zr, chunk); readErr != nil {
+				break
+			}
+			for i := (stride - int(inflated)%stride) % stride; i < len(chunk); i += stride {
+				if chunk[i] > 4 {
+					_ = zr.Close()
+					return info, nil, fmt.Errorf("PNG 行过滤器无效：%d", chunk[i])
+				}
+			}
+			inflated += int64(len(chunk))
+		}
+	} else if rgba {
 		var filter [1]byte
 		for row := range info.Height {
 			if _, readErr = io.ReadFull(zr, filter[:]); readErr != nil {
@@ -293,7 +316,7 @@ func validatePNGAndDecode(raw []byte, expectedWidth, expectedHeight int) (PNGInf
 			inflated += int64(stride)
 		}
 	}
-	if unfiltered == nil && readErr == nil {
+	if unfiltered == nil && readErr == nil && inflated < expectedInflated {
 		remaining, err := io.Copy(io.Discard, io.LimitReader(zr, expectedInflated-inflated+1))
 		inflated += remaining
 		readErr = err
@@ -329,6 +352,10 @@ func validatePNGAndDecode(raw []byte, expectedWidth, expectedHeight int) (PNGInf
 		return info, nil, fmt.Errorf("IDAT 解压后 %d 字节，期望 %d", inflated, expectedInflated)
 	}
 
+	if rgba && !decode {
+		info.Inflated = true
+		return info, nil, nil
+	}
 	if unfiltered != nil {
 		info.Inflated = true
 		return info, unfiltered, nil

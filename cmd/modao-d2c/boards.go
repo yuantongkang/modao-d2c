@@ -202,7 +202,16 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 			}
 			return writeEnvelope(app, "boards", map[string]any{"boards": boards, "sourcePath": "proto2", "zeroBrowser": true})
 		}
-		doc, err := modao.LoadPixso(runCtx, config, input.source, input.schema)
+		expand := modao.Target{ExpandID: *expandID, ExpandPath: normalizeExpandPath(expandPath)}
+		var scope *modao.KiwiScope
+		if !*noCache {
+			scope = &modao.KiwiScope{List: true, Roots: expand.ExpansionIDs()}
+			if len(ids) > 0 {
+				scope = boardLookupScope(ids, *children)
+				scope.ChildText = *withText
+			}
+		}
+		doc, err := modao.LoadPixsoScope(runCtx, config, input.source, input.schema, scope)
 		if err != nil {
 			return err
 		}
@@ -213,7 +222,6 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 			}
 			return writeEnvelope(app, "boards", map[string]any{"node": nodes[0], "nodes": nodes, "zeroBrowser": true})
 		}
-		expand := modao.Target{ExpandID: *expandID, ExpandPath: normalizeExpandPath(expandPath)}
 		boards, resolved, err := modao.BoardsFromKiwiDoc(doc, *page, expand.ExpansionIDs(), *filter, *allPages || *page == "")
 		if err != nil {
 			return err

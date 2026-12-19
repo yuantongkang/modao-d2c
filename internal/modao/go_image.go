@@ -195,6 +195,9 @@ func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint Kiw
 	if paint.PaintFilter != nil {
 		applyGoPaintFilter(layer, *paint.PaintFilter)
 	}
+	if opacity == 1 && mask.Opaque() && layer.Opaque() {
+		return layer, ctx.Err()
+	}
 	for y := 0; y < height; y++ {
 		if y&63 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -314,6 +317,9 @@ func decodeGoImage(ctx context.Context, encoded []byte) (*image.NRGBA, error) {
 	if source == nil || source.Bounds().Dx() != config.Width || source.Bounds().Dy() != config.Height {
 		return nil, errors.New("图片解码尺寸与头部不一致")
 	}
+	if pixels, ok := source.(*image.NRGBA); ok && pixels.Rect.Min == (image.Point{}) {
+		return pixels, ctx.Err()
+	}
 	pixels := image.NewNRGBA(image.Rect(0, 0, config.Width, config.Height))
 	stddraw.Draw(pixels, pixels.Bounds(), source, source.Bounds().Min, stddraw.Src)
 	return pixels, ctx.Err()
@@ -397,40 +403,53 @@ func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA,
 			return nil, err
 		}
 	}
-	for y := 0; y < height; y++ {
-		if y&63 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		for x := 0; x < width; x++ {
-			targetX := (float64(x) + 0.5) / float64(width)
-			targetY := (float64(y) + 0.5) / float64(height)
-			if mode == "TILE" {
-				pixelX, pixelY := imageInverseTransform(targetX, targetY, width, height, rotation, sine, cosine, scale)
-				phaseX := positiveRemainder(pixelX+left*scene.scale, tileWidth) / tileWidth
-				phaseY := positiveRemainder(pixelY+top*scene.scale, tileHeight) / tileHeight
-				sourceX, sourceY := applyNormalizedImageTransform(transform, phaseX, phaseY)
-				sampleGoImageBilinear(layer, source, x, y, sourceX, sourceY)
-				continue
-			}
-			targetX, targetY = inverseRotateScaleNormalized(targetX, targetY, rotation, sine, cosine, scale)
-			sourceX, sourceY, inside := normalizedImagePoint(mode, targetX, targetY, width, height, sourceWidth, sourceHeight)
-			if !inside {
-				continue
-			}
-			if hasCropTransform {
-				sourceX, sourceY = applyNormalizedImageTransform(transform, sourceX, sourceY)
-			}
-			if texture != nil {
-				if sourceX >= 0 && sourceX <= 1 && sourceY >= 0 && sourceY <= 1 {
-					pixel := blurSample(texture, sourceX*float64(texture.Rect.Dx())-.5, sourceY*float64(texture.Rect.Dy())-.5)
-					storePremultiplied(layer, x, y, pixel)
+	// 共享纹理只读，各任务只写自己的行，保留原有采样顺序和精度。
+	rasterRows := func(start, end int) error {
+		for y := start; y < end; y++ {
+			if y == start || y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				continue
 			}
-			sampleGoImageBilinear(layer, source, x, y, sourceX, sourceY)
+			rowY := (float64(y) + 0.5) / float64(height)
+			for x := 0; x < width; x++ {
+				targetX := (float64(x) + 0.5) / float64(width)
+				targetY := rowY
+				if mode == "TILE" {
+					pixelX, pixelY := imageInverseTransform(targetX, targetY, width, height, rotation, sine, cosine, scale)
+					phaseX := positiveRemainder(pixelX+left*scene.scale, tileWidth) / tileWidth
+					phaseY := positiveRemainder(pixelY+top*scene.scale, tileHeight) / tileHeight
+					sourceX, sourceY := applyNormalizedImageTransform(transform, phaseX, phaseY)
+					sampleGoImageBilinear(layer, source, x, y, sourceX, sourceY)
+					continue
+				}
+				targetX, targetY = inverseRotateScaleNormalized(targetX, targetY, rotation, sine, cosine, scale)
+				sourceX, sourceY, inside := normalizedImagePoint(mode, targetX, targetY, width, height, sourceWidth, sourceHeight)
+				if !inside {
+					continue
+				}
+				if hasCropTransform {
+					sourceX, sourceY = applyNormalizedImageTransform(transform, sourceX, sourceY)
+				}
+				if texture != nil {
+					if sourceX >= 0 && sourceX <= 1 && sourceY >= 0 && sourceY <= 1 {
+						pixel := blurSample(texture, sourceX*float64(texture.Rect.Dx())-.5, sourceY*float64(texture.Rect.Dy())-.5)
+						storePremultiplied(layer, x, y, pixel)
+					}
+					continue
+				}
+				sampleGoImageBilinear(layer, source, x, y, sourceX, sourceY)
+			}
 		}
+		return nil
+	}
+	if width*height >= 128<<10 {
+		err = parallelRanges(height, rasterRows)
+	} else {
+		err = rasterRows(0, height)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return layer, nil
 }
