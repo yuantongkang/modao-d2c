@@ -85,12 +85,20 @@ jobs:
       - run: SKIP_EXISTING_BINS=1 bash scripts/build-npm.sh
       - name: Verify npm tarball installation
         run: |
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            test -x "dist/$target/modao-d2c"
+          done
           test -s dist/darwin-arm64/native-gl/modao_gl.node
           test -s dist/darwin-arm64/native-gl/render_worker.mjs
           test -s dist/darwin-x64/native-gl/modao_gl.node
           test -s dist/darwin-x64/native-gl/render_worker.mjs
           mkdir -p "$RUNNER_TEMP/npm-package"
           npm pack --pack-destination "$RUNNER_TEMP/npm-package"
+          tgz=$(printf '%s\n' "$RUNNER_TEMP"/npm-package/*.tgz)
+          test -f "$tgz"
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            tar -tvzf "$tgz" "package/dist/$target/modao-d2c" | grep -q '^-rwx'
+          done
           npm install --prefix "$RUNNER_TEMP/npm-smoke" --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/npm-package/*.tgz
           "$RUNNER_TEMP/npm-smoke/node_modules/.bin/modao-d2c" version
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
