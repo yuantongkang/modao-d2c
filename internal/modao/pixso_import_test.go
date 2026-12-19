@@ -96,7 +96,7 @@ func TestLoadPixsoArchiveEndToEnd(t *testing.T) {
 	if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 48 {
 		t.Fatalf("rendered bounds = %v", img.Bounds())
 	}
-	r, g, b, a := img.At(10, 10).RGBA()
+	r, g, b, a := img.At(60, 44).RGBA()
 	if r>>8 != 0x11 || g>>8 != 0x22 || b>>8 != 0x33 || a>>8 != 0xff {
 		t.Fatalf("pixel = %02x%02x%02x%02x, want 112233ff", r>>8, g>>8, b>>8, a>>8)
 	}
