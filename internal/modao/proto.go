@@ -1,0 +1,813 @@
+package modao
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	xdraw "golang.org/x/image/draw"
+)
+
+// PrototypePage describes one renderable canvas in a Modao prototype.
+type PrototypePage struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	PageID   string `json:"pageId,omitempty"`
+	PageName string `json:"pageName,omitempty"`
+}
+
+// Prototype is the decoded form of a Modao proto2 flpak archive. It exposes
+// page metadata and renders the primary embedded/page bitmap without a browser.
+type Prototype struct {
+	Source     string
+	Pages      []PrototypePage
+	nodes      map[string]map[string]any
+	parents    map[string]string
+	children   map[string][]string
+	baseURL    string
+	imageCache map[string][]byte
+	imageMu    sync.Mutex
+	fetchImage func(context.Context, string) ([]byte, error)
+}
+
+// LoadPrototype loads a public Modao proto2 archive from a local .pak file or
+// from a public p2mkt_view/details URL. No browser credentials are required.
+func LoadPrototype(ctx context.Context, source string) (*Prototype, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return nil, errors.New("prototype source 不能为空")
+	}
+	var raw []byte
+	var baseURL string
+	var err error
+	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		if err := validatePrototypeAssetURL(source); err != nil {
+			return nil, err
+		}
+		baseURL, raw, err = fetchPrototypeArchive(ctx, source)
+	} else {
+		info, statErr := os.Stat(source)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if info.Size() > maxPrototypeArchiveBytes {
+			return nil, fmt.Errorf("flpak 文件超过 %d 字节限制", maxPrototypeArchiveBytes)
+		}
+		raw, err = os.ReadFile(source)
+		baseURL = "https://modao.cc"
+	}
+	if err != nil {
+		return nil, err
+	}
+	p, err := parsePrototypeArchive(raw)
+	if err != nil {
+		return nil, err
+	}
+	p.Source = source
+	p.baseURL = baseURL
+	p.fetchImage = fetchPrototypeImage
+	return p, nil
+}
+
+func fetchPrototypeArchive(ctx context.Context, source string) (string, []byte, error) {
+	u, err := url.Parse(source)
+	if err != nil {
+		return "", nil, fmt.Errorf("原型 URL 无效：%w", err)
+	}
+	client := prototypeHTTPClient
+	key := ""
+	path := strings.TrimRight(u.Path, "/")
+	parts := strings.Split(path, "/")
+	if len(parts) >= 4 && parts[len(parts)-2] == "w-pakget" {
+		key = parts[len(parts)-1]
+	}
+	if key == "" && (strings.Contains(path, "/p2mkt_view/") || strings.Contains(path, "/details/")) {
+		id := parts[len(parts)-1]
+		metaURL := "https://modao.cc/api/community/v1/market_template/" + url.PathEscape(id)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+		resp, reqErr := client.Do(req)
+		if reqErr != nil {
+			return "", nil, reqErr
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var payload struct {
+				ProjectMetas []struct {
+					CID string `json:"cid"`
+				} `json:"project_metas"`
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload) == nil && len(payload.ProjectMetas) > 0 {
+				key = payload.ProjectMetas[0].CID
+			}
+		}
+	}
+	if key == "" {
+		return "", nil, fmt.Errorf("无法从原型链接提取 flpakKey：%s", source)
+	}
+	archiveURL := "https://modao.cc/flpak/w-pakget/" + url.PathEscape(key)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, archiveURL, nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", nil, fmt.Errorf("下载原型数据失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, fmt.Errorf("下载原型数据返回 HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPrototypeArchiveBytes+1))
+	if err != nil {
+		return "", nil, err
+	}
+	if len(raw) > maxPrototypeArchiveBytes {
+		return "", nil, fmt.Errorf("原型数据超过 %d 字节限制", maxPrototypeArchiveBytes)
+	}
+	return "https://modao.cc", raw, nil
+}
+
+func parsePrototypeArchive(raw []byte) (*Prototype, error) {
+	if len(raw) < 8 {
+		return nil, errors.New("flpak 文件过短")
+	}
+	headerLen := int(binary.BigEndian.Uint32(raw[:4]))
+	if headerLen <= 0 || 4+headerLen > len(raw) {
+		return nil, errors.New("flpak header 长度无效")
+	}
+	var header []json.RawMessage
+	if err := json.Unmarshal(raw[4:4+headerLen], &header); err != nil {
+		return nil, fmt.Errorf("flpak header JSON 无效：%w", err)
+	}
+	if len(header) < 5 {
+		return nil, errors.New("flpak header 缺少分片长度表")
+	}
+	var lengths []int
+	if err := json.Unmarshal(header[4], &lengths); err != nil {
+		return nil, fmt.Errorf("flpak 分片长度表无效：%w", err)
+	}
+	offset := 4 + headerLen
+	for _, n := range lengths {
+		if n < 0 || n > maxPrototypeChunkBytes || offset+n > len(raw) {
+			return nil, errors.New("flpak 分片长度无效或超过限制")
+		}
+		offset += n
+	}
+	if offset != len(raw) {
+		return nil, fmt.Errorf("flpak 分片总长度不匹配：header=%d actual=%d", offset, len(raw))
+	}
+	p := &Prototype{nodes: map[string]map[string]any{}, parents: map[string]string{}, children: map[string][]string{}, imageCache: map[string][]byte{}}
+	offset = 4 + headerLen
+	remaining := maxPrototypeArchiveBytes
+	for index, n := range lengths {
+		chunk := raw[offset : offset+n]
+		offset += n
+		if len(chunk) >= 3 && chunk[0] == 0x1f && chunk[1] == 0x8b && chunk[2] == 0x08 {
+			zr, err := gzip.NewReader(bytes.NewReader(chunk))
+			if err != nil {
+				return nil, fmt.Errorf("flpak 分片 %d gzip 无效：%w", index, err)
+			}
+			decoded, readErr := io.ReadAll(io.LimitReader(zr, int64(min(remaining, maxPrototypeChunkBytes))+1))
+			_ = zr.Close()
+			if readErr != nil {
+				return nil, fmt.Errorf("flpak 分片 %d 解压失败：%w", index, readErr)
+			}
+			chunk = decoded
+		}
+		remaining -= len(chunk)
+		if remaining < 0 || len(chunk) > maxPrototypeChunkBytes {
+			return nil, errors.New("原型解压数据超出限制")
+		}
+		p.parsePrototypeChunk(chunk)
+		if len(p.nodes)+len(p.parents) > maxPrototypeNodes {
+			return nil, errors.New("原型图层数量超出限制")
+		}
+	}
+	for _, children := range p.children {
+		sort.SliceStable(children, func(i, j int) bool {
+			left, _ := protoNumber(str(p.nodes[children[i]], "Z"))
+			right, _ := protoNumber(str(p.nodes[children[j]], "Z"))
+			return left < right
+		})
+	}
+	if err := p.buildPages(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *Prototype) parsePrototypeChunk(chunk []byte) {
+	s := string(chunk)
+	// Non-gzip chunks begin with a short binary prefix followed by CR-delimited
+	// records. Gzip chunks use LF records. Values are JSON and never contain raw newlines.
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	for _, line := range strings.Split(s, "\n") {
+		if len(p.nodes)+len(p.parents) > maxPrototypeNodes {
+			return
+		}
+		line = strings.TrimSpace(line)
+		if len(line) < 3 || (line[0] != 'I' && line[0] != 'A' && line[0] != 'D') || line[1] != ' ' {
+			continue
+		}
+		body := line[2:]
+		tab := strings.IndexByte(body, '\t')
+		if tab <= 0 {
+			continue
+		}
+		key, value := body[:tab], body[tab+1:]
+		if key == "" {
+			continue
+		}
+		switch line[0] {
+		case 'I':
+			p.parents[key] = strings.TrimSpace(value)
+			p.nodes[key] = p.ensureProtoNode(key)
+			p.children[strings.TrimSpace(value)] = appendUnique(p.children[strings.TrimSpace(value)], key)
+		case 'D':
+			delete(p.nodes, key)
+			delete(p.parents, key)
+		case 'A':
+			var attrs map[string]any
+			if json.Unmarshal([]byte(value), &attrs) == nil {
+				node := p.ensureProtoNode(key)
+				for k, v := range attrs {
+					node[k] = v
+				}
+			}
+		}
+	}
+}
+
+func (p *Prototype) ensureProtoNode(key string) map[string]any {
+	if n := p.nodes[key]; n != nil {
+		return n
+	}
+	n := map[string]any{}
+	p.nodes[key] = n
+	return n
+}
+
+func appendUnique(list []string, item string) []string {
+	for _, x := range list {
+		if x == item {
+			return list
+		}
+	}
+	return append(list, item)
+}
+
+func (p *Prototype) buildPages() error {
+	var pages []PrototypePage
+	for id, n := range p.nodes {
+		if str(n, "T") != "*" {
+			continue
+		}
+		owner := p.nodes[p.parents[id]]
+		if owner == nil || str(owner, "B") != ")" || p.parents[p.parents[id]] != "B@main" {
+			continue
+		}
+		w, h := protoCanvasSize(n, p.nodes)
+		if w <= 0 || h <= 0 {
+			continue
+		}
+		name := str(n, "N")
+		if name == "" {
+			name = id
+		}
+		pageID, pageName := p.pageOwner(id)
+		pages = append(pages, PrototypePage{ID: id, Name: name, Width: w, Height: h, PageID: pageID, PageName: pageName})
+	}
+	sort.Slice(pages, func(i, j int) bool {
+		pi, pj := pages[i], pages[j]
+		if pi.PageName != pj.PageName {
+			return pi.PageName < pj.PageName
+		}
+		return pi.ID < pj.ID
+	})
+	if len(pages) == 0 {
+		return errors.New("flpak 中没有可渲染的 rResCanvas")
+	}
+	p.Pages = pages
+	return nil
+}
+
+func (p *Prototype) pageOwner(canvasID string) (string, string) {
+	parent := p.parents[canvasID]
+	if parent == "" {
+		return "", ""
+	}
+	return parent, str(p.nodes[parent], "N")
+}
+
+func protoCanvasSize(n map[string]any, nodes map[string]map[string]any) (int, int) {
+	if w, h := numPair(str(n, "wh")); w > 0 && h > 0 {
+		return w, h
+	}
+	_ = nodes
+	return 0, 0
+}
+
+func str(n map[string]any, key string) string { v, _ := n[key].(string); return v }
+func numPair(s string) (int, int) {
+	if s == "" {
+		return 0, 0
+	}
+	if len(s) != 8 {
+		return 0, 0
+	}
+	decode := func(part string) float64 {
+		var value int64
+		for _, ch := range part {
+			digit := int(ch) - 40
+			if ch > '[' {
+				digit--
+			}
+			value = value*86 + int64(digit)
+		}
+		return float64(value-10000000) / 100
+	}
+	half := len(s) / 2
+	return int(decode(s[:half])), int(decode(s[half:]))
+}
+
+// Render renders one prototype canvas to PNG at scale. The primary page bitmap
+// is decoded and scaled with the same pure Go image pipeline used by the normal
+// renderer; no browser or external runtime is started.
+func (p *Prototype) Render(ctx context.Context, id, path string, scale float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if math.IsNaN(scale) || scale <= 0 || scale > 8 {
+		return fmt.Errorf("原型渲染倍率无效：%g", scale)
+	}
+	page, ok := p.findPage(id)
+	if !ok {
+		return fmt.Errorf("未找到原型页面：%s", id)
+	}
+	outW, outH := int(math.Round(float64(page.Width)*scale)), int(math.Round(float64(page.Height)*scale))
+	if outW <= 0 || outH <= 0 || int64(outW)*int64(outH) > maxPrototypeRenderPixels {
+		return fmt.Errorf("原型页面尺寸超出渲染限制：%dx%d", outW, outH)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, outW, outH))
+	items := p.drawItems(page.ID)
+	if len(items) == 0 {
+		return fmt.Errorf("原型页面 %s 未找到可渲染图层", id)
+	}
+	var imageArea int64
+	for _, item := range items {
+		if item.kind != protoDrawImage {
+			continue
+		}
+		if item.area <= 0 || item.area > maxPrototypeImageArea || imageArea > maxPrototypeImageArea-item.area {
+			return fmt.Errorf("原型页面图像面积超过限制")
+		}
+		imageArea += item.area
+	}
+	draw.Src.Draw(dst, dst.Bounds(), image.NewUniform(color.NRGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{})
+	if fill := protoBackgroundFill(p.nodes[page.ID]); fill != nil {
+		draw.Src.Draw(dst, dst.Bounds(), image.NewUniform(*fill), image.Point{})
+	}
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rect := image.Rect(
+			int((float64(item.x)-float64(item.w)/2)*scale),
+			int((float64(item.y)-float64(item.h)/2)*scale),
+			int((float64(item.x)+float64(item.w)/2)*scale),
+			int((float64(item.y)+float64(item.h)/2)*scale),
+		)
+		if !rect.Overlaps(dst.Bounds()) {
+			continue
+		}
+		switch item.kind {
+		case protoDrawImage:
+			img, err := p.loadProtoImage(ctx, item.url)
+			if err != nil {
+				return err
+			}
+			xdraw.CatmullRom.Scale(dst, rect, img, img.Bounds(), xdraw.Over, nil)
+		case protoDrawSolid:
+			if str(item.node, "icP") != "" {
+				drawProtoIcon(dst, rect, item.node, item.fill)
+				continue
+			}
+			radius := protoRadius(item.node, rect, scale)
+			if item.gradient != nil || radius > 0 {
+				item.drawShape(dst, rect, radius)
+			} else {
+				draw.Draw(dst, rect, image.NewUniform(item.fill), image.Point{}, draw.Over)
+			}
+		case protoDrawText:
+			if !drawProtoText(dst, item.text, item.fill, rect.Min.X, rect.Min.Y, max(1, int(math.Round(float64(item.textSize)*scale)))) {
+				continue
+			}
+		}
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
+	encErr := png.Encode(f, dst)
+	closeErr := f.Close()
+	if err := errors.Join(encErr, closeErr); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (p *Prototype) findPage(id string) (PrototypePage, bool) {
+	for _, page := range p.Pages {
+		if page.ID == id || page.Name == id || page.PageID == id {
+			return page, true
+		}
+	}
+	return PrototypePage{}, false
+}
+
+type protoDrawKind uint8
+
+const (
+	protoDrawImage protoDrawKind = iota
+	protoDrawSolid
+	protoDrawText
+)
+
+type protoDrawItem struct {
+	kind     protoDrawKind
+	url      string
+	text     string
+	fill     color.NRGBA
+	gradient *protoGradient
+	textSize int
+	x, y     int
+	w, h     int
+	area     int64
+	node     map[string]any
+}
+
+func (p *Prototype) drawItems(canvasID string) []protoDrawItem {
+	var items []protoDrawItem
+	var walk func(string, int, int, bool, int, map[string]bool)
+	walk = func(id string, baseX, baseY int, parentIsCanvas bool, depth int, stack map[string]bool) {
+		if depth > maxPrototypeDepth || stack[id] || len(items) > maxPrototypeNodes {
+			return
+		}
+		stack[id] = true
+		defer delete(stack, id)
+		n := p.nodes[id]
+		centerX, centerY := baseX, baseY
+		if n != nil {
+			x, y := numPair(str(n, "xy"))
+			if parentIsCanvas {
+				centerX, centerY = x, y
+			} else {
+				centerX, centerY = baseX+x, baseY+y
+			}
+			w, h := numPair(str(n, "wh"))
+			if w <= 0 {
+				w = 1
+			}
+			if h <= 0 {
+				h = 1
+			}
+			item := protoDrawItem{x: centerX, y: centerY, w: w, h: h, area: int64(w) * int64(h), node: n}
+			opacity := 1.0
+			if encoded := str(n, "o"); encoded != "" {
+				if value, valid := protoNumber(encoded); valid {
+					opacity = min(1, float64(value)/1000)
+				}
+			}
+			gradient := parseProtoGradient(str(n, "fill"))
+			if fill, ok := decodeProtoFill(n["fill"]); (ok || gradient != nil) && str(n, "T") != "x" && !parentIsCanvas {
+				item.kind = protoDrawSolid
+				item.gradient = gradient
+				fill.A = paintClampByte(float64(fill.A) * opacity)
+				if gradient != nil {
+					for index := range gradient.stops {
+						gradient.stops[index].alpha *= opacity
+					}
+				}
+				item.fill = fill
+				items = append(items, item)
+			}
+			if text, clr, size, ok := decodeProtoText(n); ok {
+				if len(items) <= maxPrototypeNodes-2 {
+					clr.A = paintClampByte(float64(clr.A) * opacity)
+					item.kind = protoDrawText
+					item.text = text
+					item.fill = clr
+					item.textSize = size
+					item.h = size + 4
+					items = append(items, item)
+				}
+			}
+			ref := str(n, "imgR")
+			if ref == "" {
+				ref = id
+			}
+			if rn := p.nodes[ref]; rn != nil {
+				if u := str(rn, "eD"); u != "" && isProtoImageURL(u) {
+					item.kind = protoDrawImage
+					item.url = u
+					items = append(items, item)
+				}
+			}
+		}
+		nextBaseX, nextBaseY := centerX, centerY
+		if parentIsCanvas {
+			nextBaseX, nextBaseY = 0, 0
+		}
+		for _, child := range p.children[id] {
+			if p.parents[child] != id {
+				continue
+			}
+			walk(child, nextBaseX, nextBaseY, false, depth+1, stack)
+		}
+	}
+	walk(canvasID, 0, 0, true, 0, map[string]bool{})
+	return items
+}
+
+func isProtoImageURL(s string) bool {
+	l := strings.ToLower(s)
+	return strings.HasSuffix(l, ".png") || strings.HasSuffix(l, ".jpg") || strings.HasSuffix(l, ".jpeg") || strings.HasSuffix(l, ".webp")
+}
+func (p *Prototype) resolveProtoURL(raw string) string {
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return raw
+	}
+	base := p.baseURL
+	if base == "" {
+		base = "https://modao.cc"
+	}
+	u, _ := url.Parse(base)
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.ResolveReference(ref).String()
+}
+func (p *Prototype) loadProtoImage(ctx context.Context, raw string) (image.Image, error) {
+	u := p.resolveProtoURL(raw)
+	if err := validatePrototypeAssetURL(u); err != nil {
+		return nil, err
+	}
+	p.imageMu.Lock()
+	data := p.imageCache[u]
+	fetch := p.fetchImage
+	p.imageMu.Unlock()
+	if fetch == nil {
+		fetch = fetchPrototypeImage
+	}
+	if data == nil {
+		var err error
+		data, err = fetch(ctx, u)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxPrototypeImageBytes {
+			return nil, fmt.Errorf("原型图片超过 %d 字节限制", maxPrototypeImageBytes)
+		}
+		p.imageMu.Lock()
+		p.imageCache[u] = data
+		p.imageMu.Unlock()
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("读取原型图片尺寸失败：%w", err)
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxPrototypeImagePixels {
+		return nil, fmt.Errorf("原型图片像素面积超过限制：%dx%d", cfg.Width, cfg.Height)
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("解码原型图片失败：%w", err)
+	}
+	return img, nil
+}
+
+const (
+	maxPrototypeArchiveBytes = 128 << 20
+	maxPrototypeImageBytes   = 64 << 20
+	maxPrototypeChunkBytes   = 32 << 20
+	maxPrototypeNodes        = 200000
+	maxPrototypeDepth        = 256
+	maxPrototypeRenderPixels = 32 << 20
+	maxPrototypeImagePixels  = 32 << 20
+	maxPrototypeImageArea    = 64 << 20
+)
+
+func validatePrototypeAssetURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return fmt.Errorf("原型素材必须使用 HTTPS：%q", raw)
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.User != nil || u.Port() != "" || (host != "modao.cc" && !strings.HasSuffix(host, ".modao.cc")) {
+		return fmt.Errorf("原型素材域名不在墨刀允许范围：%s", host)
+	}
+	return nil
+}
+
+var prototypeHTTPClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	if len(via) >= 6 {
+		return errors.New("原型请求重定向次数过多")
+	}
+	return validatePrototypeAssetURL(req.URL.String())
+}}
+
+func fetchPrototypeImage(ctx context.Context, u string) ([]byte, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	resp, err := prototypeHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("下载原型图片失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("下载原型图片返回 HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPrototypeImageBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxPrototypeImageBytes {
+		return nil, fmt.Errorf("原型图片超过 %d 字节限制", maxPrototypeImageBytes)
+	}
+	return data, nil
+}
+
+func decodeProtoFill(value any) (color.NRGBA, bool) {
+	fill, ok := value.(string)
+	if !ok || fill == "" {
+		return color.NRGBA{}, false
+	}
+	fields := strings.Fields(fill)
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "h") {
+		return color.NRGBA{}, false
+	}
+	for _, field := range fields[1:] {
+		if value, ok := decodeProtoBase86Color(field); ok {
+			return value, true
+		}
+		if strings.HasPrefix(field, "#") {
+			v, err := strconv.ParseUint(strings.TrimPrefix(field, "#"), 16, 32)
+			if err != nil {
+				return color.NRGBA{}, false
+			}
+			switch len(strings.TrimPrefix(field, "#")) {
+			case 6:
+				return color.NRGBA{R: uint8(v >> 16), G: uint8(v >> 8), B: uint8(v), A: 255}, true
+			case 8:
+				return color.NRGBA{R: uint8(v >> 24), G: uint8(v >> 16), B: uint8(v >> 8), A: uint8(v)}, true
+			}
+		}
+	}
+	return color.NRGBA{}, false
+}
+
+func protoBackgroundFill(node map[string]any) *color.NRGBA {
+	fill, ok := node["fill"].(string)
+	if !ok {
+		return nil
+	}
+	fields := strings.Fields(fill)
+	for _, field := range fields {
+		switch strings.ToLower(field) {
+		case "wtr":
+			value := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+			return &value
+		case "btr":
+			value := color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+			return &value
+		}
+		if value, ok := decodeProtoBase86Color(field); ok {
+			return &value
+		}
+	}
+	if value, ok := decodeProtoFill(fill); ok {
+		return &value
+	}
+	return nil
+}
+
+func protoNumber(token string) (uint64, bool) {
+	var value uint64
+	for _, ch := range token {
+		digit := int(ch) - 40
+		if ch > '[' {
+			digit--
+		}
+		if digit < 0 || digit >= 86 || ch == '\\' {
+			return 0, false
+		}
+		value = value*86 + uint64(digit)
+	}
+	return value, true
+}
+
+func decodeProtoBase86Color(token string) (color.NRGBA, bool) {
+	if len(token) != 5 {
+		return color.NRGBA{}, false
+	}
+	value, ok := protoNumber(token)
+	if !ok || value > 0xffffffff {
+		return color.NRGBA{}, false
+	}
+	return color.NRGBA{
+		R: uint8(value >> 24),
+		G: uint8(value >> 16),
+		B: uint8(value >> 8),
+		A: uint8(value),
+	}, true
+}
+
+func decodeProtoText(node map[string]any) (string, color.NRGBA, int, bool) {
+	raw, ok := node["b/#000000"].([]any)
+	if !ok || len(raw) < 2 {
+		return "", color.NRGBA{}, 0, false
+	}
+	text, _ := raw[1].(string)
+	if text == "" {
+		return "", color.NRGBA{}, 0, false
+	}
+	var style []any
+	if len(raw) > 2 {
+		style, _ = raw[2].([]any)
+	}
+	clr := color.NRGBA{R: 16, G: 16, B: 16, A: 255}
+	size := 14
+	if fields := strings.Fields(str(node, "rtN")); len(fields) > 3 {
+		if value, valid := protoNumber(fields[3]); valid && value > 0 && value <= 512 {
+			size = int(value)
+		}
+	}
+	for _, item := range style {
+		s, _ := item.(string)
+		for _, token := range strings.Fields(s) {
+			if strings.HasPrefix(token, "fontsize-") {
+				if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(token, "fontsize-"))); err == nil && n > 0 && n <= 512 {
+					size = n
+				}
+			}
+			if strings.HasPrefix(token, "color-rgba(") {
+				inner := strings.TrimSuffix(strings.TrimPrefix(token, "color-rgba("), ")")
+				if rgba := strings.Split(inner, ","); len(rgba) >= 3 {
+					r, rErr := strconv.Atoi(strings.TrimSpace(rgba[0]))
+					g, gErr := strconv.Atoi(strings.TrimSpace(rgba[1]))
+					b, bErr := strconv.Atoi(strings.TrimSpace(rgba[2]))
+					if rErr == nil && gErr == nil && bErr == nil {
+						clr = color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}
+					}
+				}
+			}
+		}
+	}
+	if rgba, ok := node["rtS"].([]any); ok && len(rgba) >= 3 {
+		if s, ok := rgba[2].(string); ok && strings.HasPrefix(s, "rgba(") {
+			parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(s, "rgba("), ")"), ",")
+			if len(parts) >= 3 {
+				r, rErr := strconv.Atoi(strings.TrimSpace(parts[0]))
+				g, gErr := strconv.Atoi(strings.TrimSpace(parts[1]))
+				b, bErr := strconv.Atoi(strings.TrimSpace(parts[2]))
+				if rErr == nil && gErr == nil && bErr == nil {
+					clr = color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}
+				}
+			}
+		}
+	}
+	return text, clr, size, true
+}

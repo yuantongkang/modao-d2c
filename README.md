@@ -70,7 +70,7 @@ Apple M3 实测 `BenchmarkApplyGoBackdrop1440x900Radius144`（1440 × 900、半�
 
 ## 快速开始
 
-支持 macOS、Windows 和 Linux。首次认证可直接运行 `modao-d2c auth import-chrome` 触发系统授权接口（macOS 钥匙串 / Windows DPAPI / Linux Secret Service）从默认 Chrome 导入墨刀 Cookie 与 LocalStorage，也可使用 `modao-d2c auth login` 打开独立 Chrome 完成登录。画板定位与 PNG 渲染默认使用纯 Go（macOS/Windows 自动启用 GPU 硬件加速），生成 JSX/CSS 需要访问墨刀服务。
+支持 macOS、Windows 和 Linux。首次认证使用 `modao-d2c auth login` 打开独立 Chrome 完成登录。画板定位与 PNG 渲染默认使用 Go（macOS/Windows 自动启用 GPU 硬件加速），生成 JSX/CSS 需要访问墨刀服务。
 
 ### 1. 定位目标画板
 
@@ -78,7 +78,6 @@ Apple M3 实测 `BenchmarkApplyGoBackdrop1440x900Radius144`（1440 × 900、半�
 
 ```fish
 set url 'https://modao.cc/design/share/REPLACE_WITH_SHARE_ID'
-modao-d2c auth import-chrome --url "$url"
 modao-d2c auth ensure --url "$url"
 modao-d2c boards --url "$url" --all-pages --filter '首页'
 ```
@@ -116,6 +115,26 @@ out/home/
 AI Agent 可直接将采稿包目录作为任务输入。通过 `pack.json` 确认采集状态与目标 ID，从 `design-spec.json` 提取样式参数，结合 `dsl.json` 解析父子关系。生成的 JSX/CSS 可作为组件实现参考，整板 PNG 用于最终视觉核对。
 
 ## 常用任务
+
+### Pixso、墨刀设计快照和原型预览
+
+`boards` 和 `slice` 可读取本地 `.pix` 归档、`.pixkw` 快照或公开的 Pixso 文件直链。`.pix` 使用归档内的 schema。裸快照可用 `--schema` 指定对应版本，图片与字体需要本机已有缓存。墨刀设计分享链接继续使用 `--url`。
+
+```fish
+modao-d2c boards --input design.pix --all-pages
+modao-d2c slice --input design.pix --board-id 2:100 --out board.png
+modao-d2c boards --input design.pixkw --schema pixso.binary --find 2:100 --children
+```
+
+墨刀公开原型支持社区详情、`p2mkt_view` 预览链接及本地 `.pak`、`.flpak`。用 `boards` 查询画布 ID，按 `pageName` 区分同名画布。渲染本地原型时也可能联网下载墨刀图片。
+
+```fish
+set link 'https://modao.cc/p2mkt_view/mtmfnraivolqqpnk'
+modao-d2c boards --url "$link" --filter 监视画面
+modao-d2c slice --url "$link" --board-id rcUwG22lUx0qycsurAOW1l --out monitor.png
+```
+
+原型仅导出整张画布的静态 PNG，部分组件、动画、矢量和字体效果仍有差异。检查 `result.warnings` 了解降级情况。`pngValidated` 和 `dimensionsValidated` 分别表示文件完整性和尺寸校验，视觉一致性需要单独比对。
 
 ### 查询分区直属子项
 
@@ -296,7 +315,6 @@ claude mcp add --transport http modao-d2c http://127.0.0.1:8788/mcp
 
 | 场景 | 做法 |
 | --- | --- |
-| 从默认 Chrome 同步登录态 | 运行 `modao-d2c auth import-chrome --url "$url"`（可选 `--profile <配置名>`、`--chrome-dir <路径>`、`--no-local-storage`）。CLI 会通过系统授权接口读取墨刀域名下的 Cookie 与 LevelDB LocalStorage 并立即零浏览器验活。若 Windows Chrome 启用了 v20 App-Bound Encryption 导致外部无法解密，改用 `modao-d2c auth login`。 |
 | 检查纯 Go GPU 硬件加速 | 运行 `modao-d2c doctor` 查看 `result.goGPU`，运行 `modao-d2c doctor --gpu` 执行实时 GPU/CPU 像素一致性自检；设置 `MODAO_GO_GPU=0` 可关闭 GPU 加速。 |
 | 分享稿无法访问 | 用 `modao-d2c auth verify --fast --url "$url"` 核对登录态和访问权限。 |
 | 离线读取与渲染 | 预先缓存文档、图片与字体。`boards`、`inspect` 和 `slice` 支持 `--offline`。代码生成仍需联网。 |
