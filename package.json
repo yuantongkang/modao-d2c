@@ -1,6 +1,6 @@
 {
   "name": "@yuantongkang/modao-d2c",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "墨刀采稿 CLI、MCP 服务（stdio / Streamable HTTP）与 HTTPS 服务端，默认使用纯 Go 解析 Kiwi、排版并合成 PNG，支持 JSX/CSS、SVG、设计规范与历史差异。",
   "keywords": [
     "modao",

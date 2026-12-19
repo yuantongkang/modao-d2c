@@ -19,6 +19,7 @@ import (
 
 func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	set := cli.NewFlagSet("modao-d2c slice", app.Stderr)
+	input := registerDesignInput(set)
 	configPath := set.String("config", "", "可选 YAML 配置路径；日常直接用 --url")
 	shareURL := set.String("url", "", "墨刀分享链接；直接覆盖，无需配置文件或 manifest")
 	manifestPath := set.String("manifest", "", "可选采稿 manifest；纯 CLI 可直接传 --url/--page/--expand-path")
@@ -58,6 +59,21 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	}
 	seen := make(map[string]bool)
 	set.Visit(func(value *flag.Flag) { seen[value.Name] = true })
+	if input.resolve(*shareURL) {
+		if err := input.validate(set, *shareURL, "board-id", "layer-id", "scale", "out", "format", "go-only"); err != nil {
+			return err
+		}
+		if !seen["format"] {
+			*format = "png"
+		}
+		config, err := loadConfig(*configPath)
+		if err != nil {
+			return err
+		}
+		runCtx, cancel := context.WithTimeout(ctx, *timeout)
+		defer cancel()
+		return input.export(runCtx, app, config, modao.SliceOptions{Board: modao.Target{ID: *boardID}, LayerID: *layerID, Out: *out, Format: *format, Scale: *scale, GoOnly: true})
+	}
 	if *nativeOnly && (*browserMode || seen["headed"]) {
 		return cli.Exit(2, "--native-only 与 --browser、--headed 互斥")
 	}

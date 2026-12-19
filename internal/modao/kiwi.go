@@ -957,14 +957,15 @@ type KiwiMsg struct {
 // KiwiDoc is an indexed zero-browser Modao document with O(1) lookup by node ID,
 // page enumeration, sorted child traversal, and automatic expand-path calculation.
 type KiwiDoc struct {
-	SchemaVersion string
-	FileVersion   uint32
-	Nodes         []*KiwiNode
-	Blobs         [][]byte
-	ByID          map[string]*KiwiNode
-	Children      map[string][]*KiwiNode
-	Pages         []*KiwiNode
-	childCounts   map[string]int
+	ImportWarnings []string `json:"importWarnings,omitempty"`
+	SchemaVersion  string
+	FileVersion    uint32
+	Nodes          []*KiwiNode
+	Blobs          [][]byte
+	ByID           map[string]*KiwiNode
+	Children       map[string][]*KiwiNode
+	Pages          []*KiwiNode
+	childCounts    map[string]int
 }
 
 func (doc *KiwiDoc) childCount(id string) int {

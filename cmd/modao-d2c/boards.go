@@ -124,6 +124,7 @@ func boardsPayload(
 
 func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	set := cli.NewFlagSet("modao-d2c boards", app.Stderr)
+	input := registerDesignInput(set)
 	configPath := set.String("config", "", "可选 YAML 配置路径；日常直接用 --url")
 	shareURL := set.String("url", "", "墨刀分享链接；省略时使用默认配置或 MODAO_SHARE_URL")
 	filter := set.String("filter", "", "名称/id 子串过滤")
@@ -175,6 +176,51 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	config, err := loadConfig(*configPath)
 	if err != nil {
 		return err
+	}
+	if input.resolve(*shareURL) {
+		if err := input.validate(set, *shareURL, "filter", "all-pages", "page", "find", "children", "text", "expand-id", "expand-path"); err != nil {
+			return err
+		}
+		runCtx, cancel := context.WithTimeout(ctx, *timeout)
+		defer cancel()
+		if input.prototype {
+			if len(ids) != 0 || len(expandPath) != 0 || *expandID != "" {
+				return cli.Exit(2, "原型请使用 --filter 查找画布")
+			}
+			project, err := modao.LoadPrototype(runCtx, input.source)
+			if err != nil {
+				return err
+			}
+			boards := []modao.PrototypePage{}
+			for _, board := range project.Pages {
+				if *page != "" && board.PageName != *page && board.PageID != *page {
+					continue
+				}
+				if strings.Contains(board.Name, *filter) || strings.Contains(board.ID, *filter) || strings.Contains(board.PageName, *filter) {
+					boards = append(boards, board)
+				}
+			}
+			return writeEnvelope(app, "boards", map[string]any{"boards": boards, "sourcePath": "proto2", "zeroBrowser": true})
+		}
+		doc, err := modao.LoadPixso(runCtx, config, input.source, input.schema)
+		if err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			nodes, err := locateBoards(runCtx, doc, ids, *children, *withText)
+			if err != nil {
+				return err
+			}
+			return writeEnvelope(app, "boards", map[string]any{"node": nodes[0], "nodes": nodes, "zeroBrowser": true})
+		}
+		expand := modao.Target{ExpandID: *expandID, ExpandPath: normalizeExpandPath(expandPath)}
+		boards, resolved, err := modao.BoardsFromKiwiDoc(doc, *page, expand.ExpansionIDs(), *filter, *allPages || *page == "")
+		if err != nil {
+			return err
+		}
+		payload := boardsPayload(resolved, expand.ExpandPath, *expandID, *filter, boards)
+		payload["pages"], payload["zeroBrowser"] = modao.ListPagesFromKiwiDoc(doc), true
+		return writeEnvelope(app, "boards", payload)
 	}
 	chosenURL := choose(*shareURL, os.Getenv("MODAO_SHARE_URL"))
 	if err := applyShareURLOverride(&config, chosenURL); err != nil {
