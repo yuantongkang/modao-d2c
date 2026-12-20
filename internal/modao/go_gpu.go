@@ -267,7 +267,8 @@ func gpuGaussianOutput(input *image.RGBA, result *image.NRGBA, bounds, output im
 }
 
 func gpuCompositePixels(dst, src *image.NRGBA, rect, area image.Rectangle) bool {
-	if area.Dx()*area.Dy() < gpuMinCompositePixels {
+	// 简单图层合成属于纯内存带宽操作，多核 CPU 原地合成远快于 CGO 上传+同步+回读；仅在显式强制 GPU 时启用。
+	if goGPUEnvMode() != "on" || area.Dx()*area.Dy() < gpuMinCompositePixels {
 		return false
 	}
 	backend := activeGoGPU()

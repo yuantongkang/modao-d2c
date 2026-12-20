@@ -6,6 +6,7 @@ import (
 	"image"
 	"math"
 	"slices"
+	"sync"
 
 	tfont "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
@@ -151,6 +152,17 @@ type glyphSampling struct {
 	regular       bool
 }
 
+type glyphScratch struct {
+	rows    [][]crossing
+	storage []crossing
+}
+
+var glyphScratchPool = sync.Pool{
+	New: func() any {
+		return &glyphScratch{}
+	},
+}
+
 // 每组四个旋转采样点。逐边只访问其覆盖的采样行，非零环绕填充保留字腔。
 func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) error {
 	xSamples, ySamples := sampling.grid, 4*sampling.grid
@@ -160,13 +172,31 @@ func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) er
 		xSamples, ySamples = 4, 4
 		grid = 65536 * 4
 	}
-	rows := make([][]crossing, mask.Rect.Dy()*ySamples)
-	// 常规字形每条扫描线只需少量交点。共享连续存储，每行独立限容。
-	if len(rows) <= 4096 {
-		storage := make([]crossing, 4*len(rows))
-		for i := range rows {
-			rows[i] = storage[i*4 : i*4 : (i+1)*4]
+	numRows := mask.Rect.Dy() * ySamples
+	var rows [][]crossing
+	if numRows <= 4096 {
+		scratch := glyphScratchPool.Get().(*glyphScratch)
+		if cap(scratch.rows) < numRows {
+			scratch.rows = make([][]crossing, numRows)
+		} else {
+			scratch.rows = scratch.rows[:numRows]
 		}
+		needStorage := 4 * numRows
+		if cap(scratch.storage) < needStorage {
+			scratch.storage = make([]crossing, needStorage)
+		} else {
+			scratch.storage = scratch.storage[:needStorage]
+		}
+		rows = scratch.rows
+		for i := range rows {
+			rows[i] = scratch.storage[i*4 : i*4 : (i+1)*4]
+		}
+		defer func() {
+			clear(scratch.rows)
+			glyphScratchPool.Put(scratch)
+		}()
+	} else {
+		rows = make([][]crossing, numRows)
 	}
 	budget := 4 << 20
 	for _, e := range edges {

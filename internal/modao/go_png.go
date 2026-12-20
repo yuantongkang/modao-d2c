@@ -15,21 +15,21 @@ import (
 )
 
 func parallelRanges(count int, run func(int, int) error) error {
-	workers := min(count, 4, runtime.GOMAXPROCS(0))
+	workers := min(count, max(1, runtime.GOMAXPROCS(0)), 32)
 	if workers <= 1 {
 		return run(0, count)
 	}
 	var group sync.WaitGroup
-	var failures [4]error
+	var failures [32]error
 	for worker := range workers {
 		group.Go(func() {
 			failures[worker] = run(count*worker/workers, count*(worker+1)/workers)
 		})
 	}
 	group.Wait()
-	for _, err := range failures {
-		if err != nil {
-			return err
+	for i := range workers {
+		if failures[i] != nil {
+			return failures[i]
 		}
 	}
 	return nil

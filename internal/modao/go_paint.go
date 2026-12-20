@@ -31,14 +31,19 @@ func gradientCoordinate(pos, extent int) int {
 }
 
 func paintLinearGradient(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64, window renderWindow) (*image.NRGBA, error) {
+	return paintLinearGradientPool(ctx, node, mask, left, top, scale, window, nil)
+}
+
+func paintLinearGradientPool(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64, window renderWindow, pool *pixelPool) (*image.NRGBA, error) {
 	canvas := window.canvas
 	paint := node.FillPaints[0]
-	result := image.NewNRGBA(mask.Rect)
+	result := pool.allocNRGBA(mask.Rect)
 	if paint.HasVisible && !paint.Visible {
 		return result, nil
 	}
 	source, err := makeFillSource(paint, node)
 	if err != nil {
+		pool.releaseNRGBA(result)
 		return nil, err
 	}
 	if node.Type == "FRAME" && left == 0 && top == 0 {
@@ -53,47 +58,65 @@ func paintLinearGradient(ctx context.Context, node *KiwiNode, mask *image.Alpha,
 			columns[x] = source.gradientAt(left+(float64(x)+.5)/scale, 0)
 		}
 	}
-	for y := range mask.Rect.Dy() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	width, height := mask.Rect.Dx(), mask.Rect.Dy()
+	renderRows := func(start, end int) error {
+		for y := start; y < end; y++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			v := gradientCoordinate(origin.Y+y, canvas.Dy())
+			py := top + (float64(y)+0.5)/scale
+			var shade gradientColor
+			if source.ramp.matrix.M00 == 0 {
+				shade = source.gradientAt(0, py)
+			}
+			maskRow := mask.Pix[y*mask.Stride : y*mask.Stride+width]
+			dstRow := result.Pix[y*result.Stride : y*result.Stride+4*width]
+			for x, coverage := range maskRow {
+				if coverage == 0 {
+					continue
+				}
+				u := gradientCoordinate(origin.X+x, canvas.Dx())
+				if columns != nil {
+					shade = columns[x]
+				} else if source.ramp.matrix.M00 != 0 {
+					shade = source.gradientAt(left+(float64(x)+.5)/scale, py)
+				}
+				i := 4 * x
+				noise := gradientNoise(u, v)
+				if dstRow[i+3] == 255 {
+					shade.blendOpaque(dstRow[i:i+4], noise, float64(coverage)/255)
+					continue
+				}
+				p := shade.pixel(noise, float64(coverage)/255)
+				if p[3] == 0 {
+					continue
+				}
+				for c := range 3 {
+					dstRow[i+c] = byte(min(255, (int(p[c])*255+int(p[3])/2)/int(p[3])))
+				}
+				dstRow[i+3] = p[3]
+			}
 		}
-		v := gradientCoordinate(origin.Y+y, canvas.Dy())
-		py := top + (float64(y)+0.5)/scale
-		var shade gradientColor
-		if source.ramp.matrix.M00 == 0 {
-			shade = source.gradientAt(0, py)
-		}
-		for x := range mask.Rect.Dx() {
-			coverage := mask.AlphaAt(x, y).A
-			if coverage == 0 {
-				continue
-			}
-			u := gradientCoordinate(origin.X+x, canvas.Dx())
-			if columns != nil {
-				shade = columns[x]
-			} else if source.ramp.matrix.M00 != 0 {
-				shade = source.gradientAt(left+(float64(x)+.5)/scale, py)
-			}
-			i := result.PixOffset(x, y)
-			noise := gradientNoise(u, v)
-			if result.Pix[i+3] == 255 {
-				shade.blendOpaque(result.Pix[i:i+4], noise, float64(coverage)/255)
-				continue
-			}
-			p := shade.pixel(noise, float64(coverage)/255)
-			if p[3] == 0 {
-				continue
-			}
-			for c := range 3 {
-				result.Pix[i+c] = byte(min(255, (int(p[c])*255+int(p[3])/2)/int(p[3])))
-			}
-			result.Pix[i+3] = p[3]
-		}
+		return nil
+	}
+	if width*height >= 64<<10 {
+		err = parallelRanges(height, renderRows)
+	} else {
+		err = renderRows(0, height)
+	}
+	if err != nil {
+		pool.releaseNRGBA(result)
+		return nil, err
 	}
 	return result, nil
 }
 
 func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64) (*image.NRGBA, error) {
+	return paintKiwiMaskPool(ctx, node, mask, left, top, scale, nil)
+}
+
+func paintKiwiMaskPool(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, scale float64, pool *pixelPool) (*image.NRGBA, error) {
 	if ctx == nil {
 		return nil, errors.New("缺少渲染上下文")
 	}
@@ -136,9 +159,8 @@ func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left,
 		paints = append(paints, source)
 	}
 
-	result := image.NewNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
 	if len(paints) == 0 {
-		return result, nil
+		return pool.allocNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy())), nil
 	}
 	if len(paints) == 1 && paints[0].kind == "SOLID" {
 		fill := paints[0].color
@@ -146,6 +168,7 @@ func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left,
 		if mask.Opaque() {
 			fill.A = paintClampByte(255 * opacity)
 			if fill.A > 0 {
+				result := pool.allocNRGBARaw(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
 				// 先写一行原始通道值，再复制其余行，保留非预乘颜色。
 				row := result.Pix[:result.Stride]
 				for x := 0; x < len(row); x += 4 {
@@ -154,15 +177,18 @@ func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left,
 				for y := 1; y < bounds.Dy(); y++ {
 					copy(result.Pix[y*result.Stride:], row)
 				}
+				return result, ctx.Err()
 			}
-			return result, ctx.Err()
+			return pool.allocNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy())), ctx.Err()
 		}
+		result := pool.allocNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
 		var alpha [256]byte
 		for coverage := range alpha {
 			alpha[coverage] = paintClampByte(float64(coverage) * opacity)
 		}
 		for row := 0; row < bounds.Dy(); row++ {
 			if err := ctx.Err(); err != nil {
+				pool.releaseNRGBA(result)
 				return nil, err
 			}
 			pixels := result.Pix[row*result.Stride : (row+1)*result.Stride]
@@ -180,19 +206,71 @@ func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left,
 		}
 		return result, nil
 	}
-	for y := 0; y < bounds.Dy(); y++ {
+	result := pool.allocNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+	width, height := bounds.Dx(), bounds.Dy()
+	if len(paints) == 1 {
+		source := paints[0]
+		renderRows := func(start, end int) error {
+			for y := start; y < end; y++ {
+				if y&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				localY := (float64(y)+0.5)/scale + top
+				maskRow := mask.Pix[y*mask.Stride : y*mask.Stride+width]
+				dstRow := result.Pix[y*result.Stride : y*result.Stride+4*width]
+				for x, cov := range maskRow {
+					if cov == 0 {
+						continue
+					}
+					localX := (float64(x)+0.5)/scale + left
+					red, green, blue, alpha := source.sample(localX, localY)
+					if alpha <= 0 {
+						continue
+					}
+					// 单层填充直接在浮点域乘以蒙版覆盖率和图层透明度，避免中间 8-bit 二次量化误差。
+					finalA := paintClampByte(alpha * float64(cov) * layerOpacity)
+					if finalA == 0 {
+						continue
+					}
+					i := 4 * x
+					dstRow[i] = paintClampByte(red)
+					dstRow[i+1] = paintClampByte(green)
+					dstRow[i+2] = paintClampByte(blue)
+					dstRow[i+3] = finalA
+				}
+			}
+			return nil
+		}
+		var err error
+		if width*height >= 64<<10 {
+			err = parallelRanges(height, renderRows)
+		} else {
+			err = renderRows(0, height)
+		}
+		if err != nil {
+			pool.releaseNRGBA(result)
+			return nil, err
+		}
+		return result, nil
+	}
+	for y := 0; y < height; y++ {
 		if y&63 == 0 {
 			if err := ctx.Err(); err != nil {
+				pool.releaseNRGBA(result)
 				return nil, err
 			}
 		}
-		for x := 0; x < bounds.Dx(); x++ {
-			maskAlpha := float64(mask.AlphaAt(x, y).A) / 255
-			if maskAlpha == 0 {
+		localY := (float64(y)+0.5)/scale + top
+		maskRow := mask.Pix[y*mask.Stride : y*mask.Stride+width]
+		dstRow := result.Pix[y*result.Stride : y*result.Stride+4*width]
+		for x, cov := range maskRow {
+			if cov == 0 {
 				continue
 			}
+			maskAlpha := float64(cov) / 255
 			localX := (float64(x)+0.5)/scale + left
-			localY := (float64(y)+0.5)/scale + top
 			for _, source := range paints {
 				red, green, blue, alpha := source.sample(localX, localY)
 				if alpha <= 0 {
@@ -200,8 +278,8 @@ func paintKiwiMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left,
 				}
 				blendNRGBA(result, x, y, red, green, blue, alpha)
 			}
-			offset := result.PixOffset(x, y)
-			result.Pix[offset+3] = paintClampByte(float64(result.Pix[offset+3]) * maskAlpha * layerOpacity)
+			i := 4 * x
+			dstRow[i+3] = paintClampByte(float64(dstRow[i+3]) * maskAlpha * layerOpacity)
 		}
 	}
 	return result, nil

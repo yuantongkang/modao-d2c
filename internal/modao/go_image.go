@@ -37,7 +37,7 @@ type goImageCache struct {
 	limit  int64
 }
 
-var sharedImages = goImageCache{limit: 8 << 20}
+var sharedImages = goImageCache{limit: 32 << 20}
 
 func (cache *goImageCache) pixelLimit() int64 {
 	if cache.limit > 0 {
@@ -102,17 +102,21 @@ func (cache *goImageCache) mipmap(ctx context.Context, source *image.NRGBA, rati
 		return layers[level-1], nil
 	}
 	var current *image.RGBA
+	var tempBase *image.RGBA
 	if len(layers) > 0 {
 		current = layers[len(layers)-1]
 	} else {
-		current = image.NewRGBA(source.Rect.Sub(source.Rect.Min))
-		stddraw.Draw(current, current.Rect, source, source.Rect.Min, stddraw.Src)
+		tempBase = allocRGBA(source.Rect.Sub(source.Rect.Min))
+		defer releaseRGBA(tempBase)
+		premulNRGBAToRGBA(tempBase, source)
+		current = tempBase
 	}
 	for i := len(layers); i < level && min(current.Rect.Dx(), current.Rect.Dy()) >= 2; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		current = blurResize(current, current.Rect.Dx()/2, current.Rect.Dy()/2, nil)
+		next := blurResize(current, current.Rect.Dx()/2, current.Rect.Dy()/2, nil)
+		current = next
 		area := int64(current.Rect.Dx()) * int64(current.Rect.Dy())
 		if cacheable && i == len(layers) && cache.area+area <= cache.pixelLimit() {
 			layers = append(layers, current)
@@ -121,6 +125,31 @@ func (cache *goImageCache) mipmap(ctx context.Context, source *image.NRGBA, rati
 		}
 	}
 	return current, nil
+}
+
+// premulNRGBAToRGBA 将非预乘 NRGBA 快速转换为预乘 RGBA，避免 stddraw.Draw 的通用路径开销。
+func premulNRGBAToRGBA(dst *image.RGBA, src *image.NRGBA) {
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	for y := range h {
+		si := src.PixOffset(src.Rect.Min.X, src.Rect.Min.Y+y)
+		di := y * dst.Stride
+		sRow := src.Pix[si : si+w*4]
+		dRow := dst.Pix[di : di+w*4]
+		for i := 0; i < len(sRow); i += 4 {
+			a := int(sRow[i+3])
+			switch a {
+			case 0:
+				dRow[i], dRow[i+1], dRow[i+2], dRow[i+3] = 0, 0, 0, 0
+			case 255:
+				dRow[i], dRow[i+1], dRow[i+2], dRow[i+3] = sRow[i], sRow[i+1], sRow[i+2], 255
+			default:
+				dRow[i] = byte(div255Round(int(sRow[i]) * a))
+				dRow[i+1] = byte(div255Round(int(sRow[i+1]) * a))
+				dRow[i+2] = byte(div255Round(int(sRow[i+2]) * a))
+				dRow[i+3] = byte(a)
+			}
+		}
+	}
 }
 
 func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint KiwiPaint, mask *image.Alpha, left, top float64) (*image.NRGBA, error) {
@@ -204,19 +233,59 @@ func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint Kiw
 				return nil, err
 			}
 		}
-		for x := 0; x < width; x++ {
-			offset := layer.PixOffset(x, y)
-			maskAlpha := float64(mask.AlphaAt(x, y).A) / 255
-			alpha := paintImageAlphaByte(float64(layer.Pix[offset+3]) * maskAlpha * opacity)
-			layer.Pix[offset+3] = alpha
+		mRow := mask.Pix[y*mask.Stride : y*mask.Stride+width]
+		lRow := layer.Pix[y*layer.Stride : y*layer.Stride+width*4]
+		for x, cov := range mRow {
+			i := 4 * x
+			alpha := paintImageAlphaByte(float64(lRow[i+3]) * (float64(cov) / 255) * opacity)
+			lRow[i+3] = alpha
 			if alpha == 0 {
-				layer.Pix[offset] = 0
-				layer.Pix[offset+1] = 0
-				layer.Pix[offset+2] = 0
+				lRow[i], lRow[i+1], lRow[i+2] = 0, 0, 0
 			}
 		}
 	}
 	return layer, nil
+}
+
+// prefetchImages 并行预解码当前子树已缓存的嵌入图片，充分利用多核 CPU 缩短冷启动解码耗时。
+func (scene *kiwiScene) prefetchImages(ctx context.Context) {
+	if len(scene.imagePaths) <= 1 {
+		return
+	}
+	type item struct {
+		hash string
+		path string
+	}
+	items := make([]item, 0, len(scene.imagePaths))
+	for h, p := range scene.imagePaths {
+		if p != "" {
+			items = append(items, item{hash: h, path: p})
+		}
+	}
+	if len(items) <= 1 {
+		return
+	}
+	_ = parallelRanges(len(items), func(start, end int) error {
+		for _, it := range items[start:end] {
+			if ctx.Err() != nil {
+				return nil
+			}
+			cacheKey := "hash:" + it.hash
+			if _, ok := scene.imageCache().get(cacheKey); ok {
+				continue
+			}
+			encoded, err := securefs.ReadPrivateFile(it.path, goMaxEncodedImageBytes)
+			if err != nil {
+				continue
+			}
+			decoded, err := decodeSharedImage(ctx, "blob:"+SHA256Bytes(encoded), encoded)
+			if err != nil {
+				continue
+			}
+			scene.imageCache().put(cacheKey, decoded)
+		}
+		return nil
+	})
 }
 
 func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*image.NRGBA, error) {
@@ -226,12 +295,12 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 		blob := scene.doc.Blobs[reference.DataBlob]
 		if len(blob) > 0 {
 			blobKey = "blob:" + SHA256Bytes(blob)
-			if cached, ok := scene.images.get(blobKey); ok {
+			if cached, ok := scene.imageCache().get(blobKey); ok {
 				return cached, nil
 			}
 			decoded, err := decodeSharedImage(ctx, blobKey, blob)
 			if err == nil {
-				scene.images.put(blobKey, decoded)
+				scene.imageCache().put(blobKey, decoded)
 				return decoded, nil
 			}
 			if strings.TrimSpace(reference.Hash) == "" {
@@ -244,7 +313,7 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 		return nil, errors.New("图片哈希格式无效")
 	}
 	cacheKey := "hash:" + hash
-	if cached, ok := scene.images.get(cacheKey); ok {
+	if cached, ok := scene.imageCache().get(cacheKey); ok {
 		return cached, nil
 	}
 	path := scene.imagePaths[hash]
@@ -262,7 +331,7 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 	if err != nil {
 		return nil, fmt.Errorf("解码图片资源 %s：%w", hash, err)
 	}
-	scene.images.put(cacheKey, decoded)
+	scene.imageCache().put(cacheKey, decoded)
 	return decoded, nil
 }
 
@@ -391,7 +460,7 @@ func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA,
 		if mode == "STRETCH" {
 			ratio = min(math.Abs(transform.M00)*sx, math.Abs(transform.M11)*sy)
 		}
-		cache := &scene.images
+		cache := scene.imageCache()
 		sharedImages.mu.Lock()
 		_, shared := sharedImages.mips[source]
 		sharedImages.mu.Unlock()
