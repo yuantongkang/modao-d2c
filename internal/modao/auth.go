@@ -40,7 +40,7 @@ func SessionPolicy(config Config) session.Policy {
 func LoadAuth(config Config) (*session.Document, error) {
 	raw, err := securefs.ReadPrivateFile(config.Paths.Session, 4<<20)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("当前配置缺少登录文件，请用 auth path 核对路径，已有登录态请指定对应的 --config 或 MODAO_D2C_CONFIG，首次使用请运行 auth login：%w", err)
+		return nil, fmt.Errorf("当前配置缺少登录文件，请用 auth path 核对路径；在有桌面的设备运行 auth import-chrome --url <分享链接>，无 GUI 时请通过私密挂载提供已授权的 session.json，用 --config 或 MODAO_D2C_CONFIG 指定 paths.session：%w", err)
 	}
 	if err != nil {
 		return nil, err

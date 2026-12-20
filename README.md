@@ -1,3 +1,5 @@
+<img src="assets/modao-d2c-icon.png" alt="" width="88" align="right">
+
 # modao-d2c
 
 **让前端开发者和 AI 编程助手直接读取墨刀图层，精确还原设计稿。**
@@ -44,6 +46,17 @@ modao-d2c capture --url "$url" --pack-dir ./out/home
 | 画板标识、代码来源和内容哈希 | `meta.json` |
 
 只有文档链接时，用 `modao-d2c boards --url "$url" --all-pages --filter '首页'` 查找画板，再给 `capture` 加上 `--board-id 1:2`。示例中的 ID 请替换成查询结果。
+
+## 读取全部评论（含无桌面环境）
+
+先执行 `modao-d2c comments --help`。已发布的 0.14.2 没有该命令，登录时可用 `auth import-chrome --url`。使用源码版时，在仓库根目录运行 `go build -o ./modao-d2c ./cmd/modao-d2c`（Go 1.26），将下面的 `modao-d2c` 替换为 `./modao-d2c`。无桌面环境的会话挂载和 `MT_NOT_FOUND` 排查步骤见[公开技能说明](skill/modao-d2c/SKILL.md)。
+
+```fish
+modao-d2c auth verify --fast --url "$url"
+modao-d2c comments --url "$url" --out ~/.modao-d2c-cli/out/comments.md
+```
+
+命令读取整份设计稿，保留主评论和回复。需要机器处理的原文和坐标时，把输出扩展名改成 `.json`。只有退出码为 0 且本次回执 `total` 为 0 才能报告无可见评论。
 
 ## 精确还原一个组件
 

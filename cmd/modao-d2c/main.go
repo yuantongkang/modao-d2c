@@ -36,11 +36,14 @@ func newApp() *cli.App {
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 	}
 	app.Commands = map[string]cli.Command{
-		"server":  {Summary: "启动配对访问的 HTTPS 采稿服务", Run: func(ctx context.Context, args []string) error { return runServer(ctx, app, args) }},
-		"remote":  {Summary: "在已配对的服务端执行查询或导出并下载结果", Run: func(ctx context.Context, args []string) error { return runRemote(ctx, app, args) }},
-		"auth":    {Summary: "墨刀登录态管理（支持 --fast 零浏览器验活）", Usage: "auth status|path|login|import-chrome|verify|ensure", Run: func(ctx context.Context, args []string) error { return runAuth(ctx, app, args) }},
-		"check":   {Summary: "零浏览器检查线上版本指纹与本地缓存状态", Run: func(ctx context.Context, args []string) error { return runCheck(ctx, app, args) }},
-		"boards":  {Summary: "零浏览器枚举页面/画板并支持跨页搜索", Run: func(ctx context.Context, args []string) error { return runBoards(ctx, app, args) }},
+		"server": {Summary: "启动配对访问的 HTTPS 采稿服务", Run: func(ctx context.Context, args []string) error { return runServer(ctx, app, args) }},
+		"remote": {Summary: "在已配对的服务端执行查询或导出并下载结果", Run: func(ctx context.Context, args []string) error { return runRemote(ctx, app, args) }},
+		"auth":   {Summary: "墨刀登录态管理（支持 --fast 零浏览器验活）", Usage: "auth status|path|login|import-chrome|verify|ensure", Run: func(ctx context.Context, args []string) error { return runAuth(ctx, app, args) }},
+		"check":  {Summary: "零浏览器检查线上版本指纹与本地缓存状态", Run: func(ctx context.Context, args []string) error { return runCheck(ctx, app, args) }},
+		"boards": {Summary: "零浏览器枚举页面/画板并支持跨页搜索", Run: func(ctx context.Context, args []string) error { return runBoards(ctx, app, args) }},
+
+		"comments": {Summary: "零浏览器读取分享稿全部评论与回复，导出 Markdown 或 JSON", Run: func(ctx context.Context, args []string) error { return runComments(ctx, app, args) }},
+
 		"inspect": {Summary: "零浏览器提取量化设计规范（含可选 React/Vue/HTML 代码）", Run: func(ctx context.Context, args []string) error { return runInspect(ctx, app, args) }},
 		"capture": {Summary: "采集画板 JSX/CSS、纯 Go 渲染的 PNG 与证据包", Run: func(ctx context.Context, args []string) error { return runCapture(ctx, app, args) }},
 		"slice":   {Summary: "零浏览器任意倍率 1×/2×/3× PNG 或矢量 SVG 切图（免预设）", Run: func(ctx context.Context, args []string) error { return runSlice(ctx, app, args) }},

@@ -130,6 +130,9 @@ func (c *FreshnessClient) Check(ctx context.Context, config Config, auth *sessio
 		if reqErr != nil {
 			return "", "", ms, reqErr
 		}
+		if status == http.StatusNotFound {
+			return "", "", ms, fmt.Errorf("entry/preview 未找到分享稿（HTTP %d），请核对完整分享链接、有效期和当前账号的访问权限", status)
+		}
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
 			return "", "", ms, fmt.Errorf("%w（preview HTTP %d）", ErrFastAuthRequired, status)
 		}
@@ -149,6 +152,9 @@ func (c *FreshnessClient) Check(ctx context.Context, config Config, auth *sessio
 			return "", "", ms, fmt.Errorf("解析 entry/preview JSON 失败：%w", err)
 		}
 		if strings.TrimSpace(payload.DesignMeta.FileKey) == "" {
+			if strings.Contains(string(body), `"MT_NOT_FOUND"`) {
+				return "", "", ms, fmt.Errorf("entry/preview 返回 MT_NOT_FOUND，请核对完整分享链接、有效期和当前账号的访问权限")
+			}
 			if payload.User == nil {
 				return "", "", ms, fmt.Errorf("%w（未登录或缺少 design_meta.file_key）", ErrFastAuthRequired)
 			}

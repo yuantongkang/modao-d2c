@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">modao-d2c · 设计图层转代码</title>
+  <defs>
+    <linearGradient id="porcelain" x2="0.3" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e8eef9"/>
+    </linearGradient>
+    <linearGradient id="iris" x2="0.94" y2="0.35">
+      <stop stop-color="#94d9ff"/>
+      <stop offset="0.5" stop-color="#728ef6"/>
+      <stop offset="1" stop-color="#b39afa"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0.15" y1="0.1" x2="0.82" y2="0.9">
+      <stop stop-color="#d8fcff"/>
+      <stop offset="0.39" stop-color="#92dcff"/>
+      <stop offset="0.74" stop-color="#94b7ff"/>
+      <stop offset="1" stop-color="#cdc4ff"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0.1" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.36"/>
+    </linearGradient>
+    <linearGradient id="code" x2="0.6" y2="1">
+      <stop stop-color="#4261c2"/>
+      <stop offset="1" stop-color="#344896"/>
+    </linearGradient>
+    <filter id="shadow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="17"/>
+    </filter>
+    <path id="layer" d="M218 108Q256 86 294 108L418 180Q460 205 418 230L294 302Q256 324 218 302L94 230Q52 205 94 180Z"/>
+    <path id="brackets" d="M219 170 165 205 219 240M293 170 347 205 293 240"/>
+  </defs>
+  <rect width="512" height="512" fill="url(#porcelain)"/>
+  <use href="#layer" y="117" fill="#5567be" opacity="0.29" filter="url(#shadow)"/>
+  <use href="#layer" y="98" fill="#7882dc"/>
+  <use href="#layer" y="90" fill="url(#iris)" stroke="url(#edge)" stroke-width="3"/>
+  <use href="#layer" y="44" fill="#38489e" opacity="0.35" filter="url(#shadow)"/>
+  <use href="#layer" y="10" fill="url(#iris)"/>
+  <use href="#layer" fill="url(#glass)" stroke="url(#edge)" stroke-width="4"/>
+  <g fill="none" stroke-width="27" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#brackets" y="3" stroke="white" opacity="0.55"/>
+    <use href="#brackets" stroke="url(#code)"/>
+  </g>
+</svg>
