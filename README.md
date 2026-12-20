@@ -6,6 +6,13 @@
 
 例如，按钮里的图标看起来只有 16 × 16 px，设计图层却是 24 × 24 px。导出完整图层后，如果透明边缘已经占了每侧 4 px，直接按 24 × 24 px 显示即可。再加一层 CSS `padding` 就会把按钮撑大。
 
+**为什么这么快且不需要浏览器？**
+
+- **零浏览器纯 Go 渲染引擎**：直接解析墨刀 / Pixso 原生 Kiwi 二进制快照，内置矢量光栅化、字形塑形、阴影/模糊滤镜与 PNG/SVG 编码，日常查图和切图无需拉起 Chrome。
+- **原生 GPU 硬件加速**：macOS 内置 Metal 计算着色器（附带原生 Metal-GL 后端），Windows 支持 Direct3D 11，大半径高斯模糊与背景毛玻璃直接卸载到 GPU 执行。
+- **游戏引擎级渲染管线**：采用单帧缓冲直绘 + Scissor 裁剪、透明容器 SaveLayer 消除、AABB 视锥裁剪、瞬态 Render Target 内存池与多核并行子树渲染，Apple M3 上 3× 整板（4320 × 3693）完整重绘约 343 ms，内存分配下降 80%。
+- **按需解码与离线成品复用**：本地 `.pixkw` 按查询范围缓存节点子集，配合 `--reuse-offline` 校验快照与成品 SHA-256，同快照重复导出可降至约 7 ms。
+
 [下载 CLI](https://github.com/yuantongkang/modao-d2c/releases/latest) · [npm](https://www.npmjs.com/package/@yuantongkang/modao-d2c) · [接入 AI 助手](#接入-ai-助手) · [使用参考](GUIDE.md) · [远程采稿](SERVER.md) · [反馈问题](https://github.com/yuantongkang/modao-d2c/issues)
 
 ## 快速开始
