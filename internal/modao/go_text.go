@@ -202,7 +202,7 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 	if window.textInk && baseSize > 2*filterTileSize {
 		samples.levels = 256
 	}
-	canvas := image.NewNRGBA(image.Rect(0, 0, width, height))
+	canvas := scene.pool.allocNRGBA(image.Rect(0, 0, width, height))
 	if window.supersampled {
 		samples = glyphSampling{grid: 1, levels: 255, quantizePaint: true}
 	} else if largePath {
@@ -214,14 +214,18 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 	}
 	for _, line := range lines {
 		if err := ctx.Err(); err != nil {
+			scene.pool.releaseNRGBA(canvas)
 			return nil, err
 		}
 		if err := drawTextLine(canvas, line, node, styles, window.offset.x-origin.x, line.baseline-origin.y, scene.scale, samples); err != nil {
+			scene.pool.releaseNRGBA(canvas)
 			return nil, err
 		}
 	}
 	if downsample {
-		canvas = downsampleText2(canvas)
+		down := downsampleText2(canvas)
+		scene.pool.releaseNRGBA(canvas)
+		canvas = down
 	}
 	return canvas, nil
 }

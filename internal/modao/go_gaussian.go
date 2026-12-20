@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/draw"
 	"iter"
 	"math"
 )
@@ -50,13 +49,18 @@ func gaussianInnerShadow(ctx context.Context, target *image.NRGBA, mask *image.A
 }
 
 func filterShadowMask(ctx context.Context, mask *image.Alpha, bounds image.Rectangle, radius float64) (*image.RGBA, error) {
-	input := image.NewRGBA(bounds.Sub(bounds.Min))
+	input := allocRGBA(bounds.Sub(bounds.Min))
+	defer releaseRGBA(input)
+	w := mask.Rect.Dx()
 	for y := mask.Rect.Min.Y; y < mask.Rect.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		for x := mask.Rect.Min.X; x < mask.Rect.Max.X; x++ {
-			input.Pix[input.PixOffset(x-bounds.Min.X, y-bounds.Min.Y)+3] = mask.AlphaAt(x, y).A
+		mRow := mask.Pix[mask.PixOffset(mask.Rect.Min.X, y) : mask.PixOffset(mask.Rect.Min.X, y)+w]
+		di := input.PixOffset(mask.Rect.Min.X-bounds.Min.X, y-bounds.Min.Y) + 3
+		for _, a := range mRow {
+			input.Pix[di] = a
+			di += 4
 		}
 	}
 	return filterGaussian(ctx, input, radius*gaussianSigmaFactor, gaussianShadow)
@@ -75,30 +79,45 @@ func drawGaussianShadow(ctx context.Context, target *image.NRGBA, mask *image.Al
 		return err
 	}
 	sx, sy := float64(filtered.Rect.Dx()-2)/float64(bounds.Dx()), float64(filtered.Rect.Dy()-2)/float64(bounds.Dy())
-	out := image.NewNRGBA(area)
-	for y := shadow.Min.Y; y < shadow.Max.Y; y++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for x := shadow.Min.X; x < shadow.Max.X; x++ {
-			u := (float64(x-offset.X-bounds.Min.X)+.5)*sx + .5
+	out := allocNRGBA(area)
+	renderRows := func(start, end int) error {
+		for row := start; row < end; row++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			y := shadow.Min.Y + row
 			v := (float64(y-offset.Y-bounds.Min.Y)+.5)*sy + .5
-			// 阴影着色阶段以单精度相乘，恰好位于两个透明度等级之间时取较低值。
-			coverage := float64(float32(sampleTexture(filtered, u, v, 3)[3]) * float32(opacity))
-			a := int(math.Ceil(coverage - .5))
-			if a == 0 {
-				continue
-			}
-			i := out.PixOffset(x, y)
-			out.Pix[i+3] = byte(a)
-			for c, channel := range rgb {
-				premul := min(a, int(math.Round(channel*coverage/255)))
-				out.Pix[i+c] = byte((premul*255 + a/2) / a)
+			di := out.PixOffset(shadow.Min.X, y)
+			for x := shadow.Min.X; x < shadow.Max.X; x++ {
+				u := (float64(x-offset.X-bounds.Min.X)+.5)*sx + .5
+				// 阴影着色阶段以单精度相乘，恰好位于两个透明度等级之间时取较低值。
+				coverage := float64(float32(sampleTexture(filtered, u, v, 3)[3]) * float32(opacity))
+				a := int(math.Ceil(coverage - .5))
+				if a != 0 {
+					out.Pix[di+3] = byte(a)
+					for c, channel := range rgb {
+						premul := min(a, int(math.Round(channel*coverage/255)))
+						out.Pix[di+c] = byte((premul*255 + a/2) / a)
+					}
+				}
+				di += 4
 			}
 		}
+		return nil
 	}
-	draw.Draw(out, target.Rect, target, target.Rect.Min, draw.Over)
+	if shadow.Dx()*shadow.Dy() >= 64<<10 {
+		err = parallelRanges(shadow.Dy(), renderRows)
+	} else {
+		err = renderRows(0, shadow.Dy())
+	}
+	if err != nil {
+		releaseNRGBA(out)
+		return err
+	}
+	compositePixels(out, target, target.Rect)
+	oldPix := target.Pix
 	*target = *out
+	releasePixelBytes(oldPix)
 	return nil
 }
 
@@ -214,7 +233,8 @@ func filterTiles(canvas, bounds image.Rectangle) iter.Seq[image.Rectangle] {
 // 所有分块都读取原始背景，最后一次性按遮罩混合，防止相邻块重复模糊。
 func gaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, canvas image.Rectangle, sigma float64) error {
 	region := mask.Rect
-	blurred := image.NewNRGBA(region)
+	blurred := allocNRGBA(region)
+	defer releaseNRGBA(blurred)
 	var tiles []image.Rectangle
 	for tile := range filterTiles(canvas, region) {
 		tiles = append(tiles, tile)
@@ -225,10 +245,12 @@ func gaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, 
 				return err
 			}
 			bounds := tile.Inset(-filterTilePadding).Intersect(region)
-			input := image.NewRGBA(bounds.Sub(bounds.Min))
-			draw.Draw(input, input.Rect, dst, bounds.Min, draw.Src)
-			if err := gaussianOutput(ctx, input, blurred, bounds, tile.Intersect(region), sigma, gaussianBackground); err != nil {
-				return err
+			input := allocRGBA(bounds.Sub(bounds.Min))
+			premulNRGBAToRGBA(input, dst.SubImage(bounds).(*image.NRGBA))
+			gErr := gaussianOutput(ctx, input, blurred, bounds, tile.Intersect(region), sigma, gaussianBackground)
+			releaseRGBA(input)
+			if gErr != nil {
+				return gErr
 			}
 		}
 		return nil

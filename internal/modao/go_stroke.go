@@ -92,16 +92,23 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 		return nil, 0, 0, errors.New("描边宽度无效")
 	}
 	if mask != nil {
-		border := image.NewAlpha(mask.Bounds())
+		border := scene.pool.allocAlpha(mask.Bounds())
+		w, h := mask.Rect.Dx(), mask.Rect.Dy()
 		if node.BorderLeft != node.BorderRight || node.BorderTop != node.BorderBottom || node.BorderTop != node.BorderLeft {
-			for row := 0; row < mask.Rect.Dy(); row++ {
+			for row := 0; row < h; row++ {
 				if err := ctx.Err(); err != nil {
+					scene.pool.releaseAlpha(border)
 					return nil, 0, 0, err
 				}
-				for col := 0; col < mask.Rect.Dx(); col++ {
-					horizontal := max(node.BorderLeft*scene.scale-float64(col), node.BorderRight*scene.scale-float64(mask.Rect.Dx()-col-1))
-					vertical := max(node.BorderTop*scene.scale-float64(row), node.BorderBottom*scene.scale-float64(mask.Rect.Dy()-row-1))
-					border.Pix[row*border.Stride+col] = paintClampByte(min(1.0, max(0.0, horizontal, vertical)) * float64(mask.AlphaAt(col, row).A))
+				mRow := mask.Pix[row*mask.Stride : row*mask.Stride+w]
+				bRow := border.Pix[row*border.Stride : row*border.Stride+w]
+				vertical := max(node.BorderTop*scene.scale-float64(row), node.BorderBottom*scene.scale-float64(h-row-1))
+				for col, cov := range mRow {
+					if cov == 0 {
+						continue
+					}
+					horizontal := max(node.BorderLeft*scene.scale-float64(col), node.BorderRight*scene.scale-float64(w-col-1))
+					bRow[col] = paintClampByte(min(1.0, max(0.0, horizontal, vertical)) * float64(cov))
 				}
 			}
 			return border, left, top, nil

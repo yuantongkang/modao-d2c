@@ -193,7 +193,7 @@ func effectBoxRadius(sigma float64) int {
 }
 
 func cloneEffectImage(img *image.NRGBA) *image.NRGBA {
-	clone := image.NewNRGBA(img.Bounds())
+	clone := allocNRGBARaw(img.Bounds())
 	copy(clone.Pix, img.Pix)
 	return clone
 }

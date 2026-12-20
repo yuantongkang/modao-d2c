@@ -24,16 +24,14 @@ func (scene *kiwiScene) renderEllipseGroup(ctx context.Context, node *KiwiNode, 
 	for _, layer := range layers {
 		rect := layer.bounds()
 		bounds = bounds.Union(rect)
-		scene.remaining -= rect.Dx() * rect.Dy()
+		scene.consumePixels(rect.Dx() * rect.Dy())
 		if layer.weight > 0 {
-			scene.remaining -= rect.Dx() * rect.Dy()
+			scene.consumePixels(rect.Dx() * rect.Dy())
 		}
 	}
-	scene.nodes += len(layers)
-	if scene.nodes > 16384 || max(bounds.Dx(), bounds.Dy()) > 32768 || bounds.Dx()*bounds.Dy() > scene.remaining {
+	if scene.incNodes(len(layers)) > 16384 || max(bounds.Dx(), bounds.Dy()) > 32768 || scene.consumePixels(bounds.Dx()*bounds.Dy()) < 0 {
 		return nil, 0, 0, fmt.Errorf("%w：模糊编组超限", ErrGoRenderUnsupported)
 	}
-	scene.remaining -= bounds.Dx() * bounds.Dy()
 	img, err := scene.blurRegion(ctx, nil, bounds, layers, node, window)
 	if err != nil {
 		return nil, 0, 0, err

@@ -62,8 +62,8 @@ func rotateRoot(src *image.NRGBA, m KiwiMatrix) (*image.NRGBA, float64, float64,
 	if !(w*h <= maxRasterPixels && w >= 1 && h >= 1) {
 		return nil, 0, 0, fmt.Errorf("%w：旋转后画布过大", ErrGoRenderUnsupported)
 	}
-	out := image.NewNRGBA(image.Rect(0, 0, int(w), int(h)))
-	draw.ApproxBiLinear.Transform(out, f64.Aff3{m.M00, m.M01, -minX, m.M10, m.M11, -minY}, src, src.Rect, draw.Src, nil)
+	out := allocNRGBA(image.Rect(0, 0, int(w), int(h)))
+	draw.BiLinear.Transform(out, f64.Aff3{m.M00, m.M01, -minX, m.M10, m.M11, -minY}, src, src.Rect, draw.Src, nil)
 	return out, minX, minY, nil
 }
 
@@ -115,30 +115,172 @@ func instanceChild(base *KiwiNode, overrides []*KiwiNode) (*KiwiNode, []*KiwiNod
 }
 
 func drawLayer(dst draw.Image, src image.Image, matrix f64.Aff3, mask *image.Alpha) {
+	drawLayerClipped(dst, src, matrix, mask, image.Rectangle{})
+}
+
+func drawLayerClipped(dst draw.Image, src image.Image, matrix f64.Aff3, mask *image.Alpha, clip image.Rectangle) {
 	if matrix[0] == 1 && matrix[1] == 0 && matrix[3] == 0 && matrix[4] == 1 && matrix[2] == math.Round(matrix[2]) && matrix[5] == math.Round(matrix[5]) {
 		rect := src.Bounds().Add(image.Pt(int(matrix[2]), int(matrix[5])))
 		target, dstNRGBA := dst.(*image.NRGBA)
 		pixels, srcNRGBA := src.(*image.NRGBA)
 		switch {
+		case mask != nil && dstNRGBA && srcNRGBA:
+			compositeMaskedPixelsClipped(target, pixels, mask, rect, clip)
 		case mask != nil:
+			if !clip.Empty() {
+				if sub, ok := dst.(interface {
+					SubImage(image.Rectangle) image.Image
+				}); ok {
+					if clipped, ok := sub.SubImage(dst.Bounds().Intersect(clip)).(draw.Image); ok {
+						dst = clipped
+					}
+				}
+			}
 			draw.DrawMask(dst, rect, src, src.Bounds().Min, mask, rect.Min, draw.Over)
 		case dstNRGBA && srcNRGBA:
-			compositePixels(target, pixels, rect)
+			compositePixelsClipped(target, pixels, rect, clip)
 		default:
+			if dstAlpha, ok1 := dst.(*image.Alpha); ok1 {
+				if srcAlpha, ok2 := src.(*image.Alpha); ok2 {
+					compositeAlphaOver(dstAlpha, srcAlpha, rect)
+					return
+				}
+			}
 			draw.Draw(dst, rect, src, src.Bounds().Min, draw.Over)
 		}
 		return
+	}
+	if !clip.Empty() {
+		if target, ok := dst.(*image.NRGBA); ok {
+			clipped := target.Rect.Intersect(clip)
+			if clipped.Empty() {
+				return
+			}
+			dst = target.SubImage(clipped).(*image.NRGBA)
+		}
 	}
 	var options *draw.Options
 	if mask != nil {
 		options = &draw.Options{DstMask: mask}
 	}
-	draw.ApproxBiLinear.Transform(dst, matrix, src, src.Bounds(), draw.Over, options)
+	draw.BiLinear.Transform(dst, matrix, src, src.Bounds(), draw.Over, options)
+}
+
+func compositeAlphaOver(dst, src *image.Alpha, rect image.Rectangle) {
+	area := rect.Intersect(dst.Rect)
+	if area.Empty() {
+		return
+	}
+	w := area.Dx()
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		si := src.PixOffset(src.Rect.Min.X+area.Min.X-rect.Min.X, src.Rect.Min.Y+y-rect.Min.Y)
+		di := dst.PixOffset(area.Min.X, y)
+		sRow := src.Pix[si : si+w]
+		dRow := dst.Pix[di : di+w]
+		for x, sa := range sRow {
+			if sa == 0 {
+				continue
+			}
+			if sa == 255 || dRow[x] == 0 {
+				dRow[x] = sa
+				continue
+			}
+			dRow[x] = byte((int(sa)*255 + int(dRow[x])*(255-int(sa)) + 127) / 255)
+		}
+	}
+}
+
+// compositeMaskedPixels 使用与 compositeRows 一致的 8-bit 舍入 Porter-Duff Over 合成带蒙版图层，
+// 既避免 image/draw.DrawMask 的通用接口分派开销，也消除 16-bit 截断偏差。
+func compositeMaskedPixels(dst, src *image.NRGBA, mask *image.Alpha, rect image.Rectangle) {
+	compositeMaskedPixelsClipped(dst, src, mask, rect, image.Rectangle{})
+}
+
+func compositeMaskedPixelsClipped(dst, src *image.NRGBA, mask *image.Alpha, rect, clip image.Rectangle) {
+	area := rect.Intersect(dst.Rect).Intersect(mask.Rect)
+	if !clip.Empty() {
+		area = area.Intersect(clip)
+	}
+	if area.Empty() {
+		return
+	}
+	if area.Dx()*area.Dy() >= 256<<10 {
+		_ = parallelRanges(area.Dy(), func(start, end int) error {
+			rows := area
+			rows.Min.Y, rows.Max.Y = area.Min.Y+start, area.Min.Y+end
+			compositeMaskedRows(dst, src, mask, rect, rows)
+			return nil
+		})
+		return
+	}
+	compositeMaskedRows(dst, src, mask, rect, area)
+}
+
+func compositeMaskedRows(dst, src *image.NRGBA, mask *image.Alpha, rect, area image.Rectangle) {
+	w := area.Dx()
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		si := src.PixOffset(src.Rect.Min.X+area.Min.X-rect.Min.X, src.Rect.Min.Y+y-rect.Min.Y)
+		di := dst.PixOffset(area.Min.X, y)
+		mi := mask.PixOffset(area.Min.X, y)
+		mRow := mask.Pix[mi : mi+w]
+		for _, ma := range mRow {
+			if ma == 0 {
+				si += 4
+				di += 4
+				continue
+			}
+			s, d := src.Pix[si:si+4], dst.Pix[di:di+4]
+			si += 4
+			di += 4
+			sa := int(s[3])
+			if sa == 0 {
+				continue
+			}
+			a := sa
+			if ma != 255 {
+				a = div255Round(sa * int(ma))
+				if a == 0 {
+					continue
+				}
+			}
+			if a == 255 {
+				copy(d, s)
+				continue
+			}
+			if d[3] == 0 {
+				d[0], d[1], d[2], d[3] = s[0], s[1], s[2], byte(a)
+				continue
+			}
+			if d[3] == 255 {
+				inv := 255 - a
+				d[0] = byte(div255Round(int(s[0])*a) + div255Round(int(d[0])*inv))
+				d[1] = byte(div255Round(int(s[1])*a) + div255Round(int(d[1])*inv))
+				d[2] = byte(div255Round(int(s[2])*a) + div255Round(int(d[2])*inv))
+				continue
+			}
+			back := int(d[3]) * (255 - a)
+			alpha := a*255 + back
+			for c := range 3 {
+				d[c] = byte((int(s[c])*a*255 + int(d[c])*back + alpha/2) / alpha)
+			}
+			d[3] = byte(div255Round(alpha))
+		}
+	}
 }
 
 // 无缩放的图层直接合成。每层按八位预乘颜色舍入，避免浅色背景累积截断误差。
 func compositePixels(dst, src *image.NRGBA, rect image.Rectangle) {
+	compositePixelsClipped(dst, src, rect, image.Rectangle{})
+}
+
+func compositePixelsClipped(dst, src *image.NRGBA, rect, clip image.Rectangle) {
 	area := rect.Intersect(dst.Rect)
+	if !clip.Empty() {
+		area = area.Intersect(clip)
+	}
+	if area.Empty() {
+		return
+	}
 	if gpuCompositePixels(dst, src, rect, area) {
 		return
 	}
@@ -178,9 +320,10 @@ func compositeRows(dst, src *image.NRGBA, rect, area image.Rectangle) {
 				continue
 			}
 			if d[3] == 255 {
-				for c := range 3 {
-					d[c] = byte((int(s[c])*a+127)/255 + (int(d[c])*(255-a)+127)/255)
-				}
+				inv := 255 - a
+				d[0] = byte(div255Round(int(s[0])*a) + div255Round(int(d[0])*inv))
+				d[1] = byte(div255Round(int(s[1])*a) + div255Round(int(d[1])*inv))
+				d[2] = byte(div255Round(int(s[2])*a) + div255Round(int(d[2])*inv))
 				continue
 			}
 			back := int(d[3]) * (255 - a)
@@ -188,7 +331,7 @@ func compositeRows(dst, src *image.NRGBA, rect, area image.Rectangle) {
 			for c := range 3 {
 				d[c] = byte((int(s[c])*a*255 + int(d[c])*back + alpha/2) / alpha)
 			}
-			d[3] = byte((alpha + 127) / 255)
+			d[3] = byte(div255Round(alpha))
 		}
 	}
 }
@@ -211,7 +354,7 @@ func opaqueRow(row []byte) bool {
 }
 
 func layerMask(part *image.NRGBA, kind string) *image.Alpha {
-	mask := image.NewAlpha(part.Rect)
+	mask := allocAlpha(part.Rect)
 	for y := range part.Rect.Dy() {
 		src := part.Pix[y*part.Stride:][:4*part.Rect.Dx()]
 		dst := mask.Pix[y*mask.Stride:][:part.Rect.Dx()]
@@ -250,8 +393,235 @@ func (w renderWindow) child(m KiwiMatrix, sx, sy, scale float64) renderWindow {
 	return renderWindow{canvas: w.canvas.Sub(origin), clip: w.clip.Sub(origin), supersampled: w.supersampled}
 }
 
-func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent *KiwiNode, children []*KiwiNode, depth int, overrides []*KiwiNode, sx, sy float64, window renderWindow) error {
+func childClippedOut(scene *kiwiScene, child *KiwiNode, matrix KiwiMatrix, sx, sy float64, clip image.Rectangle) bool {
+	if clip.Empty() || child.Mask || child.Size == nil {
+		return false
+	}
+	// 只对有明确尺寸裁剪或叶子矩形/文本做视锥裁剪，避免误裁外扩的编组或任意矢量路径。
+	switch child.Type {
+	case "FRAME", "RECTANGLE", "ROUNDED_RECTANGLE", "ELLIPSE", "TEXT":
+	default:
+		return false
+	}
+	if child.Type == "FRAME" && child.FrameMaskDisabled && len(scene.doc.Children[child.ID()]) > 0 {
+		return false
+	}
+	if child.Type == "TEXT" {
+		// 文本字形可能略微超出排版框，保留保守安全边。
+	}
+	w, h := child.Size.X, child.Size.Y
+	if !paintFinite(w) || !paintFinite(h) || w < 0 || h < 0 {
+		return false
+	}
+	marginX, marginY := 2.0, 2.0
+	if child.Type == "TEXT" {
+		marginX += max(8.0, child.FontSize*scene.scale)
+		marginY += max(8.0, child.FontSize*scene.scale)
+	}
+	if hasVisibleStroke(child) {
+		sw := child.StrokeWeight
+		if !child.HasStrokeWeight && sw == 0 {
+			sw = 1
+		}
+		marginX += math.Abs(sw) * scene.scale
+		marginY += math.Abs(sw) * scene.scale
+	}
+	for _, effect := range child.Effects {
+		if effect.HasVisible && !effect.Visible {
+			continue
+		}
+		if effect.Type == effectBackdropBlur {
+			return false
+		}
+		pad := math.Abs(effect.Radius)*scene.scale*3 + math.Abs(effect.Spread)*scene.scale
+		ox, oy := 0.0, 0.0
+		if effect.Offset != nil {
+			ox = math.Abs(effect.Offset.X) * scene.scale
+			oy = math.Abs(effect.Offset.Y) * scene.scale
+		}
+		marginX += pad + ox
+		marginY += pad + oy
+	}
+	m00, m01, m02 := matrix.M00*scene.scale*sx, matrix.M01*scene.scale*sx, matrix.M02*scene.scale*sx
+	m10, m11, m12 := matrix.M10*scene.scale*sy, matrix.M11*scene.scale*sy, matrix.M12*scene.scale*sy
+	minX := m02 + min(0.0, m00*w) + min(0.0, m01*h) - marginX
+	maxX := m02 + max(0.0, m00*w) + max(0.0, m01*h) + marginX
+	minY := m12 + min(0.0, m10*w) + min(0.0, m11*h) - marginY
+	maxY := m12 + max(0.0, m10*w) + max(0.0, m11*h) + marginY
+	aabb := image.Rect(int(math.Floor(minX)), int(math.Floor(minY)), int(math.Ceil(maxX)), int(math.Ceil(maxY)))
+	return aabb.Intersect(clip).Empty()
+}
+
+func canPassThroughGroup(scene *kiwiScene, child *KiwiNode, children []*KiwiNode, matrix KiwiMatrix, sx, sy float64, active *image.Alpha, depth int, overrides []*KiwiNode, childWindow renderWindow) (image.Point, bool) {
+	if depth >= 64 || active != nil || child.Mask || child.IsStateGroup {
+		return image.Point{}, false
+	}
+	if child.Type != "GROUP" && (child.Type != "FRAME" || !child.FrameMaskDisabled) {
+		return image.Point{}, false
+	}
+	if child.BlendMode != "" && child.BlendMode != "NORMAL" && child.BlendMode != "PASS_THROUGH" {
+		return image.Point{}, false
+	}
+	if child.EffectiveOpacity() != 1 || len(child.Effects) != 0 || hasVisibleStroke(child) {
+		return image.Point{}, false
+	}
+	if len(child.FillPaints) != 0 || len(child.BackgroundPaints) != 0 || !child.InheritFillStyle.IsZero() {
+		return image.Point{}, false
+	}
+	if sx != 1 || sy != 1 || matrix.M00 != 1 || matrix.M11 != 1 || matrix.M01 != 0 || matrix.M10 != 0 {
+		return image.Point{}, false
+	}
+	tx, ty := matrix.M02*scene.scale, matrix.M12*scene.scale
+	if !paintFinite(tx) || !paintFinite(ty) || math.Abs(tx) > 1e8 || math.Abs(ty) > 1e8 {
+		return image.Point{}, false
+	}
+	if tx != math.Round(tx) || ty != math.Round(ty) {
+		return image.Point{}, false
+	}
+	if len(scene.ellipseLayers(child, children, overrides, childWindow)) > 0 {
+		return image.Point{}, false
+	}
+	return image.Pt(int(tx), int(ty)), true
+}
+
+func hasBackdropBlurEffect(effects []KiwiEffect) bool {
+	for _, e := range effects {
+		if e.Type == effectBackdropBlur && (!e.HasVisible || e.Visible) {
+			return true
+		}
+	}
+	return false
+}
+
+type parallelChildJob struct {
+	step        int
+	child       *KiwiNode
+	nested      []*KiwiNode
+	childWindow renderWindow
+	part        *image.NRGBA
+	x, y        float64
+	err         error
+}
+
+// preRenderIndependentChildren 在顶层容器（depth <= 2）中将互不依赖父画布像素的兄弟子树
+// 分发到多核并行渲染，随后由 composite 按严格画家顺序回写，保证逐像素一致。
+func (scene *kiwiScene) preRenderIndependentChildren(ctx context.Context, parent *KiwiNode, children []*KiwiNode, depth int, overrides []*KiwiNode, sx, sy float64, window renderWindow) ([]*parallelChildJob, func()) {
+	if depth > 2 || len(children) < 2 {
+		return nil, nil
+	}
+	var jobs []*parallelChildJob
+	for step := range len(children) {
+		index := len(children) - 1 - step
+		if parent.AutoLayoutReverseDraw {
+			index = step
+		}
+		child, nested := instanceChild(children[index], overrides)
+		if !child.IsVisible() || child.InternalOnly {
+			continue
+		}
+		if child.Mask {
+			// 存在蒙版兄弟层时退回串行，保持 active 蒙版作用域语义简单清晰。
+			return nil, nil
+		}
+		if child.EffectiveOpacity() == 0 {
+			continue
+		}
+		if (child.Type == "LINE" || child.Type == "VECTOR" && len(child.FillGeometry) == 0) && !hasVisibleStroke(child) {
+			continue
+		}
+		if hasBackdropBlurEffect(child.Effects) {
+			continue
+		}
+		matrix := KiwiMatrix{M00: 1, M11: 1}
+		if child.Transform != nil {
+			matrix = *child.Transform
+		}
+		if !paintMatrixFinite(matrix) || math.Abs(matrix.M00*matrix.M11-matrix.M10*matrix.M01) < 1e-12 {
+			continue
+		}
+		matrix.M02 += window.offset.x / scene.scale
+		matrix.M12 += window.offset.y / scene.scale
+		if childClippedOut(scene, child, matrix, sx, sy, window.clip) {
+			continue
+		}
+		var offset pathPoint
+		if sx == 1 && sy == 1 && matrix.M00 == 1 && matrix.M11 == 1 && matrix.M01 == 0 && matrix.M10 == 0 {
+			tx, ty := matrix.M02*scene.scale, matrix.M12*scene.scale
+			switch child.Type {
+			case "TEXT", "FRAME", "GROUP":
+				offset = pathPoint{tx - math.Round(tx), ty - math.Round(ty)}
+			case "RECTANGLE":
+				if largeForegroundBlur(child.Effects, scene.scale) && !hasVisibleStroke(child) && len(child.FillGeometry) == 0 && len(scene.doc.Children[child.ID()]) == 0 {
+					offset = pathPoint{tx - math.Floor(tx), ty - math.Floor(ty)}
+				}
+			}
+			if offset != (pathPoint{}) {
+				matrix.M02 = (tx - offset.x) / scene.scale
+				matrix.M12 = (ty - offset.y) / scene.scale
+			}
+		}
+		childWindow := window.child(matrix, sx, sy, scene.scale)
+		childWindow.offset = offset
+		grandChildren := scene.doc.Children[child.ID()]
+		if _, ok := canPassThroughGroup(scene, child, grandChildren, matrix, sx, sy, nil, depth, nested, childWindow); ok {
+			continue
+		}
+		if _, ok := canDirectSolidLeaf(scene, child, grandChildren, matrix, sx, sy, nil); ok {
+			continue
+		}
+		if _, ok := canDirectSolidFrame(scene, child, grandChildren, matrix, sx, sy, nil, depth, nested, childWindow); ok {
+			continue
+		}
+		// 需要读取父画布不透明底色的文字/编组/渐变不参与并行预渲染。
+		textBackdrop := child.Type == "TEXT" && len(child.Effects) == 0
+		gradientBackdrop := child.Type == "FRAME" && child.FrameMaskDisabled && len(child.FillPaints) == 1 && child.FillPaints[0].Type == "GRADIENT_LINEAR" && !hasForegroundEffect(child.Effects)
+		if (child.Type == "GROUP" || textBackdrop || gradientBackdrop) && child.EffectiveOpacity() == 1 && !childWindow.canvas.Empty() {
+			continue
+		}
+		jobs = append(jobs, &parallelChildJob{
+			step:        step,
+			child:       child,
+			nested:      nested,
+			childWindow: childWindow,
+		})
+	}
+	if len(jobs) < 2 {
+		return nil, nil
+	}
+	scene.ensureSharedCounters()
+	_ = parallelRanges(len(jobs), func(start, end int) error {
+		worker := scene.forkWorker()
+		for _, job := range jobs[start:end] {
+			if ctx.Err() != nil {
+				job.err = ctx.Err()
+				continue
+			}
+			job.part, job.x, job.y, job.err = worker.renderClipped(ctx, job.child, depth+1, job.nested, job.childWindow)
+		}
+		return nil
+	})
+	byStep := make([]*parallelChildJob, len(children))
+	for _, job := range jobs {
+		byStep[job.step] = job
+	}
+	cleanup := func() {
+		for _, job := range jobs {
+			if job.part != nil {
+				scene.pool.releaseNRGBA(job.part)
+				job.part = nil
+			}
+		}
+	}
+	return byStep, cleanup
+}
+
+func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent *KiwiNode, children []*KiwiNode, depth int, overrides []*KiwiNode, sx, sy float64, window renderWindow, canExpand bool) error {
 	var active *image.Alpha
+	defer func() { scene.pool.releaseAlpha(active) }()
+	preRendered, cleanupPre := scene.preRenderIndependentChildren(ctx, parent, children, depth, overrides, sx, sy, window)
+	if cleanupPre != nil {
+		defer cleanupPre()
+	}
 	for step := range len(children) {
 		index := len(children) - 1 - step
 		if parent.AutoLayoutReverseDraw {
@@ -277,6 +647,9 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 		// 子像素平移随布局层向下传递，文字在最终落点栅格化，避免层层插值。
 		matrix.M02 += window.offset.x / scene.scale
 		matrix.M12 += window.offset.y / scene.scale
+		if childClippedOut(scene, child, matrix, sx, sy, window.clip) {
+			continue
+		}
 		var offset pathPoint
 		if sx == 1 && sy == 1 && matrix.M00 == 1 && matrix.M11 == 1 && matrix.M01 == 0 && matrix.M10 == 0 && !child.Mask {
 			tx, ty := matrix.M02*scene.scale, matrix.M12*scene.scale
@@ -295,6 +668,55 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 		}
 		childWindow := window.child(matrix, sx, sy, scene.scale)
 		childWindow.offset = offset
+		// 透明且无裁剪/无滤镜/整数平移的 GROUP/FRAME 直接跳过离屏 Render Target，
+		// 在父画布坐标系内平移 Rect 后直接绘制子图层（SaveLayer Elision）。
+		grandChildren := scene.doc.Children[child.ID()]
+		if delta, ok := canPassThroughGroup(scene, child, grandChildren, matrix, sx, sy, active, depth, nested, childWindow); ok {
+			if scene.incNodes(1) > 16384 {
+				return fmt.Errorf("%w：图层结构、可见性或嵌套深度", ErrGoRenderUnsupported)
+			}
+			if len(grandChildren) == 0 {
+				continue
+			}
+			dst.Rect = dst.Rect.Sub(delta)
+			err := scene.composite(ctx, dst, child, grandChildren, depth+1, nested, 1, 1, childWindow, canExpand)
+			dst.Rect = dst.Rect.Add(delta)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		// 叶子纯色矩形/圆角矩形直接解析绘制到父 Framebuffer，零离屏画布与蒙版分配。
+		if origin, ok := canDirectSolidLeaf(scene, child, grandChildren, matrix, sx, sy, active); ok {
+			if _, handled, derr := drawDirectSolidNode(scene, dst, child, origin, window.clip, canExpand); derr != nil {
+				return fmt.Errorf("图层 %s：%w", child.ID(), derr)
+			} else if handled {
+				continue
+			}
+		}
+		// 无圆角/无滤镜的纯色底 FRAME 容器：直绘底色并在共享 Framebuffer 上以 Scissor Clip 递归子图层。
+		if delta, ok := canDirectSolidFrame(scene, child, grandChildren, matrix, sx, sy, active, depth, nested, childWindow); ok {
+			if nodeRect, handled, derr := drawDirectSolidNode(scene, dst, child, delta, window.clip, canExpand); derr != nil {
+				return fmt.Errorf("图层 %s：%w", child.ID(), derr)
+			} else if handled {
+				subClip := window.clip
+				if !child.FrameMaskDisabled {
+					if subClip.Empty() {
+						subClip = nodeRect
+					} else {
+						subClip = subClip.Intersect(nodeRect)
+					}
+				}
+				childWindow.clip = subClip.Sub(delta)
+				dst.Rect = dst.Rect.Sub(delta)
+				err := scene.composite(ctx, dst, child, grandChildren, depth+1, nested, 1, 1, childWindow, canExpand && child.FrameMaskDisabled)
+				dst.Rect = dst.Rect.Add(delta)
+				if err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		// 矩阵已对齐整数落点，分数偏移由子层在栅格化时消化。
 		textBackdrop := child.Type == "TEXT" && len(child.Effects) == 0
 		gradientBackdrop := child.Type == "FRAME" && child.FrameMaskDisabled && len(child.FillPaints) == 1 && child.FillPaints[0].Type == "GRADIENT_LINEAR" && !hasForegroundEffect(child.Effects)
@@ -311,17 +733,27 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 				return err
 			}
 		}
-		part, x, y, err := scene.renderClipped(ctx, child, depth+1, nested, childWindow)
+		var part *image.NRGBA
+		var x, y float64
+		var err error
+		if preRendered != nil && preRendered[step] != nil {
+			job := preRendered[step]
+			part, x, y, err = job.part, job.x, job.y, job.err
+			job.part = nil
+		} else {
+			part, x, y, err = scene.renderClipped(ctx, child, depth+1, nested, childWindow)
+		}
 		if err != nil {
 			return err
 		}
 		transform := f64.Aff3{matrix.M00 * sx, matrix.M01 * sx, (matrix.M02 + matrix.M00*x + matrix.M01*y) * scene.scale * sx, matrix.M10 * sy, matrix.M11 * sy, (matrix.M12 + matrix.M10*x + matrix.M11*y) * scene.scale * sy}
 		for _, v := range transform {
 			if !paintFinite(v) || math.Abs(v) > 1e8 {
+				scene.pool.releaseNRGBA(part)
 				return errors.New("子图层变换超出范围")
 			}
 		}
-		if parent.FrameMaskDisabled && parent.Type != "INSTANCE" && active == nil && !child.Mask {
+		if canExpand && active == nil && !child.Mask {
 			width, height := float64(part.Rect.Dx()), float64(part.Rect.Dy())
 			minX := transform[2] + min(0.0, transform[0]*width) + min(0.0, transform[1]*height)
 			minY := transform[5] + min(0.0, transform[3]*width) + min(0.0, transform[4]*height)
@@ -330,37 +762,52 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 			rect := dst.Rect.Union(image.Rect(int(math.Floor(minX+1e-4)), int(math.Floor(minY+1e-4)), int(math.Ceil(maxX-1e-4)), int(math.Ceil(maxY-1e-4))))
 			if rect != dst.Rect {
 				if rect.Dx() > 32768 || rect.Dy() > 32768 || rect.Dx()*rect.Dy() > maxRasterPixels {
+					scene.pool.releaseNRGBA(part)
 					return fmt.Errorf("%w：子图层外扩过大", ErrGoRenderUnsupported)
 				}
-				scene.remaining -= rect.Dx() * rect.Dy()
-				if scene.remaining < 0 {
+				if scene.consumePixels(rect.Dx()*rect.Dy()) < 0 {
+					scene.pool.releaseNRGBA(part)
 					return fmt.Errorf("%w：子图层合成超限", ErrGoRenderUnsupported)
 				}
-				larger := image.NewNRGBA(rect)
-				draw.Draw(larger, dst.Rect, dst, dst.Rect.Min, draw.Src)
+				larger := scene.pool.allocNRGBA(rect)
+				copyNRGBARect(larger, dst, dst.Rect, dst.Rect.Min)
+				oldPix := dst.Pix
 				*dst = *larger
+				scene.pool.releaseBytes(oldPix)
 			}
 		}
 		if child.Mask {
-			active = image.NewAlpha(dst.Rect)
-			shape := layerMask(part, child.MaskType)
+			scene.pool.releaseAlpha(active)
+			maskRect := dst.Rect
+			if !window.clip.Empty() {
+				maskRect = maskRect.Intersect(window.clip)
+			}
+			active = scene.pool.allocAlpha(maskRect)
+			var shape *image.Alpha
 			if child.MaskIsOutline || child.MaskType == "OUTLINE" {
 				shape, _, _, err = scene.mask(ctx, child)
 				if err != nil {
+					scene.pool.releaseNRGBA(part)
 					return err
 				}
+			} else {
+				shape = layerMask(part, child.MaskType)
 			}
 			drawLayer(active, shape, transform, nil)
+			scene.pool.releaseAlpha(shape)
 			if !child.ShowMask {
+				scene.pool.releaseNRGBA(part)
 				continue
 			}
 		}
 		if !blurBeforePaint {
 			if err := scene.applyBackdrop(ctx, dst, child, transform, active, x, y, window.canvas); err != nil {
+				scene.pool.releaseNRGBA(part)
 				return err
 			}
 		}
-		drawLayer(dst, part, transform, active)
+		drawLayerClipped(dst, part, transform, active, window.clip)
+		scene.pool.releaseNRGBA(part)
 	}
 	return nil
 }
@@ -392,7 +839,7 @@ func (w renderWindow) copyOpaqueBackdrop(dst *image.NRGBA) {
 	}
 	area := dst.Rect.Add(w.backdropOrigin)
 	if area.In(w.backdrop.Rect) && w.backdrop.SubImage(area).(*image.NRGBA).Opaque() {
-		draw.Draw(dst, dst.Rect, w.backdrop, area.Min, draw.Src)
+		copyNRGBARect(dst, w.backdrop, dst.Rect, area.Min)
 	}
 }
 
