@@ -23,9 +23,7 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 	configPath := set.String("config", "", "YAML 配置路径")
 	if action == "login" || action == "import-chrome" {
 		var target string
-		if action == "import-chrome" {
-			set.StringVar(&target, "url", "", "独立 Chrome 登录后验证的墨刀分享链接")
-		}
+		set.StringVar(&target, "url", "", "独立 Chrome 登录后验证的墨刀分享链接")
 		timeout := set.Duration("timeout", 5*time.Minute, "登录等待时长")
 		if err := set.Parse(args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -57,7 +55,7 @@ func runAuth(ctx context.Context, app *cli.App, args []string) error {
 		if !status.OK {
 			return cli.Exit(1, "登录态写入后校验失败")
 		}
-		if action == "import-chrome" {
+		if action == "import-chrome" || target != "" {
 			if target != "" {
 				verifyCtx, cancel := context.WithTimeout(ctx, modao.DefaultAuthVerifyTimeout)
 				defer cancel()
