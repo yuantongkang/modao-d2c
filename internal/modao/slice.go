@@ -1355,10 +1355,14 @@ func publishSliceDownload(source, target, format string, dimensions sliceDimensi
 		}
 		if dimensions.Known &&
 			(snapshot.Info.Width != dimensions.ExpectedWidth || snapshot.Info.Height != dimensions.ExpectedHeight) {
+			hint := ""
+			if dimensions.Source == SliceSizeSourceLayer {
+				hint = "；请核对图层分数坐标与效果外扩。如需检查原始边界，可省略 --layer-size 并另存到新路径，核对 renderBounds 和 dimensionsValidated"
+			}
 			return slicePublishResult{}, fmt.Errorf(
-				"下载结果 PNG 尺寸为 %dx%d，按逻辑尺寸和倍率期望 %dx%d；未替换目标文件（来源 %s）",
+				"下载结果 PNG 尺寸为 %dx%d，按逻辑尺寸和倍率期望 %dx%d；未替换目标文件（来源 %s）%s",
 				snapshot.Info.Width, snapshot.Info.Height,
-				dimensions.ExpectedWidth, dimensions.ExpectedHeight, source,
+				dimensions.ExpectedWidth, dimensions.ExpectedHeight, source, hint,
 			)
 		}
 		if err := WritePublicOutputFile(target, snapshot.Bytes); err != nil {

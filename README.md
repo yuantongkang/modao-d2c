@@ -75,6 +75,15 @@ modao-d2c slice --url "$url" --board-id 1:2 --layer-id 1:3 \
   --format png --scale 3 --out ./out/search@3x.png
 ```
 
+检查图标透明边缘，或从画板 PNG 裁出局部（坐标和宽高均为实际像素，左上角从 0 开始）：
+
+```fish
+modao-d2c image inspect --src ./out/search@3x.png
+modao-d2c image crop --in ./out/board.png --roi 20,30,48,48 --out ./out/detail.png
+```
+
+`inkBounds` 是透明度通道值大于 0 的最小包围框，全透明时为 `null`。同尺寸图可用 `alpha8SHA256` 比较逐行排列的 8 位透明度，颜色另查；`sha256` 对应完整文件。裁剪拒绝越界、覆盖源图和 16 位输入，输出重新编码，不保留颜色配置等附加信息。
+
 ## 接入 AI 助手
 
 能运行终端命令的助手可以直接使用 CLI。也可以在完成登录后，选择对应客户端注册 MCP 服务：

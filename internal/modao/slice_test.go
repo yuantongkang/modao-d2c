@@ -262,8 +262,8 @@ func TestPublishSliceDownloadReportsActualDimensionsAndValidation(t *testing.T) 
 		Width: 5, Height: 3, ExpectedWidth: 5, ExpectedHeight: 3,
 		Known: true, Source: SliceSizeSourceLayer,
 	}
-	if _, err := publishSliceDownload(source, mismatchTarget, "png", mismatch); err == nil {
-		t.Fatal("dimension mismatch was published")
+	if _, err := publishSliceDownload(source, mismatchTarget, "png", mismatch); err == nil || !strings.Contains(err.Error(), "--layer-size") {
+		t.Fatalf("子图层尺寸不符应拒绝发布并提示复核：%v", err)
 	}
 	if raw, err := os.ReadFile(mismatchTarget); err != nil || string(raw) != "old-mismatch" {
 		t.Fatalf("old target was not preserved after dimension mismatch: raw=%q err=%v", raw, err)
