@@ -63,8 +63,11 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	seen := make(map[string]bool)
 	set.Visit(func(value *flag.Flag) { seen[value.Name] = true })
 	if modao.IsProtoEditor(*shareURL) {
-		if err := validateWebFlags(set, "board-id", "format", "scale", "out", "no-daemon"); err != nil {
+		if err := validateWebFlags(set, "board-id", "format", "scale", "out", "browser", "go-only", "no-daemon"); err != nil {
 			return err
+		}
+		if *browserMode && *goOnly {
+			return cli.Exit(2, "--go-only 与 --browser 互斥")
 		}
 		if seen["format"] && *format != "png" {
 			return cli.Exit(2, "原型编辑器仅支持画布 PNG")
@@ -75,11 +78,34 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 		}
 		runCtx, cancel := context.WithTimeout(ctx, *timeout)
 		defer cancel()
-		result, err := modao.EditorPNG(runCtx, config, *shareURL, *boardID, *out, *scale)
+		if *browserMode {
+			result, err := modao.EditorPNG(runCtx, config, *shareURL, *boardID, *out, *scale)
+			if err != nil {
+				return err
+			}
+			return writeEnvelope(app, "slice", result)
+		}
+		if *boardID == "" || *out == "" || *scale <= 0 || *scale > 8 || math.IsNaN(*scale) {
+			return cli.Exit(2, "请提供 --board-id、--out 和有效倍率（大于 0 且不超过 8）")
+		}
+		project, err := modao.LoadProtoEditorProject(runCtx, config, *shareURL)
 		if err != nil {
 			return err
 		}
-		return writeEnvelope(app, "slice", result)
+		result, err := project.ExportPNG(runCtx, modao.SliceOptions{
+			Board:  modao.Target{ID: *boardID},
+			Out:    *out,
+			Format: "png",
+			Scale:  *scale,
+			GoOnly: true,
+		})
+		if err != nil {
+			return err
+		}
+		return writeEnvelope(app, "slice", struct {
+			modao.SliceResult
+			Warnings []string `json:"warnings"`
+		}{result, []string{"原型纯 Go 静态预览，动态组件、交互状态和部分矢量字体效果可能缺失；如需编辑器原样渲染可加 --browser。"}})
 	}
 	if input.resolve(*shareURL) {
 		if err := input.validate(set, *shareURL, "board-id", "layer-id", "scale", "out", "format", "go-only", "reuse-offline"); err != nil {

@@ -181,25 +181,62 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 		return err
 	}
 	if modao.IsProtoEditor(*shareURL) {
-		if err := validateWebFlags(set, "filter", "find", "no-daemon"); err != nil {
+		if *browserMode {
+			if err := validateWebFlags(set, "filter", "find", "browser", "no-daemon"); err != nil {
+				return err
+			}
+			runCtx, cancel := context.WithTimeout(ctx, *timeout)
+			defer cancel()
+			boards, err := modao.EditorBoards(runCtx, config, *shareURL)
+			if err != nil {
+				return err
+			}
+			matched := boards[:0]
+			for _, b := range boards {
+				if (len(ids) == 0 || slices.Contains(ids, b.ID)) && strings.Contains(b.PageName+" "+b.Name+" "+b.ID, *filter) {
+					matched = append(matched, b)
+				}
+			}
+			if len(ids) > 0 && len(matched) != len(ids) {
+				return cli.Exit(2, "指定画布不在当前已加载的原型画布中")
+			}
+			return writeEnvelope(app, "boards", map[string]any{"boards": matched, "sourcePath": "proto-editor", "zeroBrowser": false, "scope": "mounted", "warnings": []string{"只枚举编辑器当前加载的画布，不保证覆盖全部页面。"}})
+		}
+		if err := validateWebFlags(set, "filter", "all-pages", "page", "find", "no-daemon"); err != nil {
 			return err
 		}
 		runCtx, cancel := context.WithTimeout(ctx, *timeout)
 		defer cancel()
-		boards, err := modao.EditorBoards(runCtx, config, *shareURL)
+		inv, err := modao.FetchProtoEditorBoardsZeroBrowser(runCtx, config, *shareURL)
 		if err != nil {
 			return err
 		}
-		matched := boards[:0]
-		for _, b := range boards {
-			if (len(ids) == 0 || slices.Contains(ids, b.ID)) && strings.Contains(b.PageName+" "+b.Name+" "+b.ID, *filter) {
-				matched = append(matched, b)
+		matched := make([]modao.PrototypePage, 0, len(inv.Boards))
+		for _, b := range inv.Boards {
+			if *page != "" && b.PageName != *page && b.PageID != *page && b.PagePath != *page {
+				continue
 			}
+			if len(ids) > 0 && !slices.Contains(ids, b.ID) {
+				continue
+			}
+			if *filter != "" && !strings.Contains(b.PagePath+" "+b.PageName+" "+b.Name+" "+b.ID, *filter) {
+				continue
+			}
+			matched = append(matched, b)
 		}
 		if len(ids) > 0 && len(matched) != len(ids) {
-			return cli.Exit(2, "指定画布不在当前已加载的原型画布中")
+			return cli.Exit(2, "指定画布不在原型目录中")
 		}
-		return writeEnvelope(app, "boards", map[string]any{"boards": matched, "sourcePath": "proto-editor", "zeroBrowser": false, "scope": "mounted", "warnings": []string{"只枚举编辑器当前加载的画布，不保证覆盖全部页面。"}})
+		return writeEnvelope(app, "boards", map[string]any{
+			"projectId":   inv.ProjectID,
+			"projectName": inv.ProjectName,
+			"metaCid":     inv.MetaCID,
+			"pages":       inv.Pages,
+			"boards":      matched,
+			"sourcePath":  "proto2:ww-p2meta",
+			"zeroBrowser": true,
+			"scope":       "all",
+		})
 	}
 	if input.resolve(*shareURL) {
 		if err := input.validate(set, *shareURL, "filter", "all-pages", "page", "find", "children", "text", "expand-id", "expand-path"); err != nil {

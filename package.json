@@ -1,6 +1,6 @@
 {
   "name": "@yuantongkang/modao-d2c",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "墨刀设计稿、墨刀原型及 Pixso 图层采集 CLI，提供 MCP 服务（stdio / Streamable HTTP）与 HTTPS 服务端，支持 Kiwi、PNG、JSX/CSS、SVG、设计规范与历史差异。",
   "keywords": [
     "modao",

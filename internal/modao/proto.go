@@ -35,12 +35,46 @@ type PrototypePage struct {
 	Height   int    `json:"height"`
 	PageID   string `json:"pageId,omitempty"`
 	PageName string `json:"pageName,omitempty"`
+	PagePath string `json:"pagePath,omitempty"`
+}
+
+// PrototypeLayer describes one decoded layer inside a prototype canvas.
+type PrototypeLayer struct {
+	ID       string  `json:"id"`
+	ParentID string  `json:"parentId,omitempty"`
+	Type     string  `json:"type,omitempty"`
+	Name     string  `json:"name,omitempty"`
+	X        float64 `json:"x"`
+	Y        float64 `json:"y"`
+	Width    float64 `json:"width"`
+	Height   float64 `json:"height"`
+	Text     string  `json:"text,omitempty"`
+	Fill     string  `json:"fill,omitempty"`
+	Opacity  float64 `json:"opacity,omitempty"`
+	ImageURL string  `json:"imageUrl,omitempty"`
+}
+
+// PrototypeInspect is the zero-browser inspection result for one prototype canvas.
+type PrototypeInspect struct {
+	SourcePath  string           `json:"sourcePath"`
+	ZeroBrowser bool             `json:"zeroBrowser"`
+	BoardID     string           `json:"boardId"`
+	Name        string           `json:"name"`
+	Title       string           `json:"title,omitempty"`
+	PageID      string           `json:"pageId,omitempty"`
+	PageName    string           `json:"pageName,omitempty"`
+	PagePath    string           `json:"pagePath,omitempty"`
+	Width       int              `json:"width"`
+	Height      int              `json:"height"`
+	Text        string           `json:"text"`
+	Layers      []PrototypeLayer `json:"layers"`
 }
 
 // Prototype is the decoded form of a Modao proto2 flpak archive. It exposes
 // page metadata and renders the primary embedded/page bitmap without a browser.
 type Prototype struct {
 	Source     string
+	Title      string
 	Pages      []PrototypePage
 	nodes      map[string]map[string]any
 	parents    map[string]string
@@ -220,42 +254,96 @@ func parsePrototypeArchive(raw []byte) (*Prototype, error) {
 func (p *Prototype) parsePrototypeChunk(chunk []byte) {
 	s := string(chunk)
 	// Non-gzip chunks begin with a short binary prefix followed by CR-delimited
-	// records. Gzip chunks use LF records. Values are JSON and never contain raw newlines.
+	// records. Gzip chunks use LF records (either compact tree snapshots or I/A/D ops).
+	// Values are JSON and never contain raw newlines.
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
+	type stackFrame struct {
+		id  string
+		rem uint64
+	}
+	var stack []stackFrame
 	for _, line := range strings.Split(s, "\n") {
 		if len(p.nodes)+len(p.parents) > maxPrototypeNodes {
 			return
 		}
 		line = strings.TrimSpace(line)
-		if len(line) < 3 || (line[0] != 'I' && line[0] != 'A' && line[0] != 'D') || line[1] != ' ' {
+		if line == "" {
 			continue
 		}
-		body := line[2:]
-		tab := strings.IndexByte(body, '\t')
+		if len(line) >= 3 && (line[0] == 'I' || line[0] == 'A' || line[0] == 'D') && line[1] == ' ' {
+			body := line[2:]
+			tab := strings.IndexByte(body, '\t')
+			if tab <= 0 {
+				continue
+			}
+			key, value := body[:tab], body[tab+1:]
+			if key == "" {
+				continue
+			}
+			switch line[0] {
+			case 'I':
+				parent := strings.TrimSpace(value)
+				p.parents[key] = parent
+				p.nodes[key] = p.ensureProtoNode(key)
+				p.children[parent] = appendUnique(p.children[parent], key)
+			case 'D':
+				delete(p.nodes, key)
+				delete(p.parents, key)
+			case 'A':
+				var attrs map[string]any
+				if json.Unmarshal([]byte(value), &attrs) == nil {
+					node := p.ensureProtoNode(key)
+					for k, v := range attrs {
+						node[k] = v
+					}
+				}
+			}
+			continue
+		}
+		// Compact pre-order tree snapshot format: "<key>[ <base86ChildCount>]\t<json>"
+		tab := strings.IndexByte(line, '\t')
 		if tab <= 0 {
 			continue
 		}
-		key, value := body[:tab], body[tab+1:]
+		head, value := strings.TrimSpace(line[:tab]), line[tab+1:]
+		if head == "" || !strings.HasPrefix(value, "{") {
+			continue
+		}
+		key := head
+		var childCount uint64
+		if sp := strings.IndexByte(head, ' '); sp > 0 {
+			key = head[:sp]
+			countToken := strings.TrimSpace(head[sp+1:])
+			n, ok := protoNumber(countToken)
+			if !ok {
+				continue
+			}
+			childCount = n
+		}
 		if key == "" {
 			continue
 		}
-		switch line[0] {
-		case 'I':
-			p.parents[key] = strings.TrimSpace(value)
-			p.nodes[key] = p.ensureProtoNode(key)
-			p.children[strings.TrimSpace(value)] = appendUnique(p.children[strings.TrimSpace(value)], key)
-		case 'D':
-			delete(p.nodes, key)
-			delete(p.parents, key)
-		case 'A':
-			var attrs map[string]any
-			if json.Unmarshal([]byte(value), &attrs) == nil {
-				node := p.ensureProtoNode(key)
-				for k, v := range attrs {
-					node[k] = v
-				}
+		if len(stack) > 0 {
+			parent := stack[len(stack)-1].id
+			p.parents[key] = parent
+			p.children[parent] = appendUnique(p.children[parent], key)
+			stack[len(stack)-1].rem--
+			for len(stack) > 0 && stack[len(stack)-1].rem == 0 {
+				stack = stack[:len(stack)-1]
 			}
+		}
+		var attrs map[string]any
+		if json.Unmarshal([]byte(value), &attrs) == nil {
+			node := p.ensureProtoNode(key)
+			for k, v := range attrs {
+				node[k] = v
+			}
+		} else {
+			p.ensureProtoNode(key)
+		}
+		if childCount > 0 {
+			stack = append(stack, stackFrame{id: key, rem: childCount})
 		}
 	}
 }
@@ -278,17 +366,32 @@ func appendUnique(list []string, item string) []string {
 	return append(list, item)
 }
 
+func (p *Prototype) isUnderMain(id string) bool {
+	cur := p.parents[id]
+	for depth := 0; cur != "" && depth < maxPrototypeDepth; depth++ {
+		if cur == "B@main" {
+			return true
+		}
+		if cur == "B@trash" {
+			return false
+		}
+		cur = p.parents[cur]
+	}
+	return false
+}
+
 func (p *Prototype) buildPages() error {
 	var pages []PrototypePage
 	for id, n := range p.nodes {
 		if str(n, "T") != "*" {
 			continue
 		}
-		owner := p.nodes[p.parents[id]]
-		if owner == nil || str(owner, "B") != ")" || p.parents[p.parents[id]] != "B@main" {
+		parentID := p.parents[id]
+		owner := p.nodes[parentID]
+		if owner == nil || str(owner, "B") != ")" || !p.isUnderMain(id) {
 			continue
 		}
-		w, h := protoCanvasSize(n, p.nodes)
+		w, h := protoCanvasSize(n, owner)
 		if w <= 0 || h <= 0 {
 			continue
 		}
@@ -296,11 +399,14 @@ func (p *Prototype) buildPages() error {
 		if name == "" {
 			name = id
 		}
-		pageID, pageName := p.pageOwner(id)
-		pages = append(pages, PrototypePage{ID: id, Name: name, Width: w, Height: h, PageID: pageID, PageName: pageName})
+		pageID, pageName, pagePath := p.pageOwner(id)
+		pages = append(pages, PrototypePage{ID: id, Name: name, Width: w, Height: h, PageID: pageID, PageName: pageName, PagePath: pagePath})
 	}
 	sort.Slice(pages, func(i, j int) bool {
 		pi, pj := pages[i], pages[j]
+		if pi.PagePath != pj.PagePath {
+			return pi.PagePath < pj.PagePath
+		}
 		if pi.PageName != pj.PageName {
 			return pi.PageName < pj.PageName
 		}
@@ -313,20 +419,172 @@ func (p *Prototype) buildPages() error {
 	return nil
 }
 
-func (p *Prototype) pageOwner(canvasID string) (string, string) {
+func (p *Prototype) pageOwner(canvasID string) (string, string, string) {
 	parent := p.parents[canvasID]
 	if parent == "" {
-		return "", ""
+		return "", "", ""
 	}
-	return parent, str(p.nodes[parent], "N")
+	pageName := str(p.nodes[parent], "N")
+	var segments []string
+	cur := parent
+	for depth := 0; cur != "" && cur != "B@main" && depth < maxPrototypeDepth; depth++ {
+		if n := p.nodes[cur]; n != nil {
+			if seg := strings.TrimSpace(str(n, "N")); seg != "" {
+				segments = append(segments, seg)
+			}
+		}
+		cur = p.parents[cur]
+	}
+	for i, j := 0, len(segments)-1; i < j; i, j = i+1, j-1 {
+		segments[i], segments[j] = segments[j], segments[i]
+	}
+	return parent, pageName, strings.Join(segments, "/")
 }
 
-func protoCanvasSize(n map[string]any, nodes map[string]map[string]any) (int, int) {
+func protoCanvasSize(n, owner map[string]any) (int, int) {
 	if w, h := numPair(str(n, "wh")); w > 0 && h > 0 {
 		return w, h
 	}
-	_ = nodes
+	if owner != nil {
+		if w, h := numPair(str(owner, "wh")); w > 0 && h > 0 {
+			return w, h
+		}
+		if w, h := numPair(str(owner, "dWH")); w > 0 && h > 0 {
+			return w, h
+		}
+	}
 	return 0, 0
+}
+
+func protoTypeLabel(code string) string {
+	switch code {
+	case "*":
+		return "canvas"
+	case "P":
+		return "group"
+	case "M":
+		return "rect"
+	case "Q":
+		return "ellipse"
+	case "x":
+		return "text"
+	case "y":
+		return "icon"
+	case "S":
+		return "image"
+	case "~":
+		return "widget"
+	default:
+		return code
+	}
+}
+
+func formatProtoColorHex(c color.NRGBA) string {
+	if c.A == 255 {
+		return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
+	}
+	return fmt.Sprintf("#%02X%02X%02X%02X", c.R, c.G, c.B, c.A)
+}
+
+// Inspect extracts canvas metadata, text and layer geometry directly from the
+// decoded flpak tree without starting a browser.
+func (p *Prototype) Inspect(id string) (PrototypeInspect, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return PrototypeInspect{}, fmt.Errorf("原型请先用 boards 查询画布，再指定 --board-id")
+	}
+	page, ok := p.findPage(id)
+	if !ok {
+		return PrototypeInspect{}, fmt.Errorf("未找到原型画布 %s，请用 boards 查询画布 ID", id)
+	}
+	var layers []PrototypeLayer
+	var texts []string
+	var walk func(string, string, int, int, bool, int, map[string]bool)
+	walk = func(nodeID, parentID string, baseX, baseY int, isCanvas bool, depth int, stack map[string]bool) {
+		if depth > maxPrototypeDepth || stack[nodeID] || len(layers) >= maxPrototypeNodes {
+			return
+		}
+		stack[nodeID] = true
+		defer delete(stack, nodeID)
+		n := p.nodes[nodeID]
+		centerX, centerY := baseX, baseY
+		if n != nil {
+			x, y := numPair(str(n, "xy"))
+			if isCanvas {
+				centerX, centerY = x, y
+			} else {
+				centerX, centerY = baseX+x, baseY+y
+			}
+			if !isCanvas {
+				w, h := numPair(str(n, "wh"))
+				opacity := 1.0
+				if encoded := str(n, "o"); encoded != "" {
+					if value, valid := protoNumber(encoded); valid {
+						opacity = min(1, float64(value)/1000)
+					}
+				}
+				layer := PrototypeLayer{
+					ID:       nodeID,
+					ParentID: parentID,
+					Type:     protoTypeLabel(str(n, "T")),
+					Name:     str(n, "N"),
+					X:        float64(centerX) - float64(w)/2,
+					Y:        float64(centerY) - float64(h)/2,
+					Width:    float64(w),
+					Height:   float64(h),
+					Opacity:  opacity,
+				}
+				if fill, ok := decodeProtoFill(n["fill"]); ok {
+					layer.Fill = formatProtoColorHex(fill)
+				}
+				if text, _, _, ok := decodeProtoText(n); ok {
+					layer.Text = text
+					if trimmed := strings.TrimSpace(text); trimmed != "" {
+						texts = append(texts, trimmed)
+					}
+				}
+				ref := str(n, "imgR")
+				if ref == "" {
+					ref = nodeID
+				}
+				if rn := p.nodes[ref]; rn != nil {
+					if u := str(rn, "eD"); u != "" && isProtoImageURL(u) {
+						layer.ImageURL = p.resolveProtoURL(u)
+					}
+				}
+				layers = append(layers, layer)
+			}
+		}
+		nextBaseX, nextBaseY := centerX, centerY
+		if isCanvas {
+			nextBaseX, nextBaseY = 0, 0
+		}
+		for _, child := range p.children[nodeID] {
+			if p.parents[child] != nodeID {
+				continue
+			}
+			walk(child, nodeID, nextBaseX, nextBaseY, false, depth+1, stack)
+		}
+	}
+	walk(page.ID, "", 0, 0, true, 0, map[string]bool{})
+	title := p.Title
+	if title == "" {
+		title = page.PageName
+	}
+	return PrototypeInspect{
+		SourcePath:  "proto2:flpak",
+		ZeroBrowser: true,
+		BoardID:     page.ID,
+		Name:        page.Name,
+		Title:       title,
+		PageID:      page.PageID,
+		PageName:    page.PageName,
+		PagePath:    page.PagePath,
+		Width:       page.Width,
+		Height:      page.Height,
+		Text:        strings.Join(texts, "\n"),
+		Layers:      layers,
+	}, nil
 }
 
 func str(n map[string]any, key string) string { v, _ := n[key].(string); return v }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -60,7 +61,7 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 		return runPixso(ctx, app, set, "inspect", *shareURL, *timeout)
 	}
 	if modao.IsProtoEditor(*shareURL) {
-		if err := validateWebFlags(set, "board-id", "out", "no-daemon"); err != nil {
+		if err := validateWebFlags(set, "board-id", "out", "browser", "no-daemon"); err != nil {
 			return err
 		}
 		config, err := loadConfig(*configPath)
@@ -69,16 +70,36 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 		}
 		runCtx, cancel := context.WithTimeout(ctx, *timeout)
 		defer cancel()
-		data, err := modao.InspectPrototype(runCtx, config, *shareURL, *boardID)
+		if *browserMode {
+			data, err := modao.InspectPrototype(runCtx, config, *shareURL, *boardID)
+			if err != nil {
+				return err
+			}
+			if *outDir != "" {
+				if err := modao.WritePrivateOutputFile(filepath.Join(*outDir, "prototype.json"), data); err != nil {
+					return err
+				}
+			}
+			return writeEnvelope(app, "inspect", data)
+		}
+		project, err := modao.LoadProtoEditorProject(runCtx, config, *shareURL)
+		if err != nil {
+			return err
+		}
+		inspected, err := project.Inspect(*boardID)
 		if err != nil {
 			return err
 		}
 		if *outDir != "" {
-			if err := modao.WritePrivateOutputFile(filepath.Join(*outDir, "prototype.json"), data); err != nil {
+			raw, err := json.MarshalIndent(inspected, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := modao.WritePrivateOutputFile(filepath.Join(*outDir, "prototype.json"), raw); err != nil {
 				return err
 			}
 		}
-		return writeEnvelope(app, "inspect", data)
+		return writeEnvelope(app, "inspect", inspected)
 	}
 	writeResult := func(resp modao.DaemonInspectResponse) error {
 		return writeInspectResult(app, resp, *summary, layerIDs...)

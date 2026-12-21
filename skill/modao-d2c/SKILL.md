@@ -63,7 +63,7 @@ modao-d2c comments --url "$url" --out "$HOME/.modao-d2c-cli/out/comments.md"
 ## 编辑链接（0.17.0 起）
 
 - `pixso.cn/app/design/`：先按原链接运行 `boards --url`。无 `PIXSO_TOKEN` 时独立 Chrome 初次登录用 `--headed`，核对页面及选中节点。官方 MCP 模式可用 `inspect` 读 DSL、`slice` 取 PNG 预览。预览倍率未经验证。
-- `modao.cc/proto/design/`：用 `boards` 枚举已加载画布，按实际 ID 运行 `inspect` 或 `slice --format png`。保留编辑链接，不用 `mt` 模板代替项目。仅验当前画布状态。
+- `modao.cc/proto/design/`：默认零浏览器纯 Go 读取完整项目。用 `boards --all-pages` 枚举全量页面和画布（支持 `--page`、`--filter`、`--find`），按实际 ID 运行 `inspect` 读图层或 `slice --format png` 导出静态预览；如需编辑器原样渲染可加 `--browser`。保留编辑链接，不用 `mt` 模板代替项目。
 
 ## 本地 PNG 核验（0.16.0 起）
 

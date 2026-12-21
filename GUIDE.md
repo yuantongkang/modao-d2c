@@ -109,15 +109,15 @@ modao-d2c inspect --url "$pixso" --browser --out ./out/node
 
 如果已在本地环境设置 [Pixso 个人访问令牌](https://pixso.cn/developer/zh/mcp/remote-mcp.html) `PIXSO_TOKEN`，默认使用 `https://pixso.cn/mcp`。`boards` 查询链接节点的 `get_metadata`，`inspect` 调用 `get_node_dsl`，`--out` 目录下生成 `pixso.json`。远程查询依据文件标识与节点 ID，页面参数仅作来源记录。`slice --url "$pixso" --out ./out/preview.png` 调用 `get_screenshot`，只接受内嵌 PNG，最长边请求上限 2048，不能作为原始倍率切图。需要原尺寸渲染时可用下方 `.pix` 导入。请勿将令牌放入链接、命令参数或项目文件。
 
-**墨刀原型编辑器**：使用原始 `https://modao.cc/proto/design/<项目标识>` 链接和已有墨刀会话。即使含 `mt` 参数也读取当前项目。`boards` 只列出编辑器已加载的画布，未加载页面不在结果中。
+**墨刀原型编辑器**：使用原始 `https://modao.cc/proto/design/<项目标识>` 链接和已有墨刀会话。即使含 `mt` 参数也始终读取当前真实项目。默认零浏览器纯 Go 执行：
 
 ```fish
-modao-d2c boards --url "$proto"
+modao-d2c boards --url "$proto" --all-pages
 modao-d2c inspect --url "$proto" --board-id "$canvas" --out ./out/proto
 modao-d2c slice --url "$proto" --board-id "$canvas" --scale 2 --out ./out/proto.png
 ```
 
-`inspect` 返回当前画布文字、尺寸和带 ID 的 DOM 图层相对坐标，写入 `prototype.json`。`slice` 在独立 Chrome 中隐藏编辑辅助标记，按 1–4 倍截取整张画布，核对连续三帧和 PNG 尺寸。动画持续变化时可能超时。两种网页链接均不支持墨刀设计稿的 `capture` 代码包。
+`boards` 直连项目元数据与 `ww-p2meta`，一次枚举全部页面目录和画布（含多级文件夹路径 `pagePath`，支持 `--page`、`--filter`、`--find`）。`inspect` 拉取并解析完整 `flpak`，返回画布文字、尺寸和全部图层相对坐标、填充与图片地址，写入 `prototype.json`。`slice` 默认走纯 Go 静态渲染（动态组件与部分矢量字体效果可能与编辑器有差异）；如需编辑器原样渲染，可显式追加 `--browser` 走独立 Chrome 截图（隐藏交互标记，校验连续三帧和 PNG 尺寸）。两种网页链接均不支持墨刀设计稿的 `capture` 代码包。
 
 ### Pixso、墨刀设计快照和原型预览
 

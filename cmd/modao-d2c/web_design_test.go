@@ -47,7 +47,7 @@ func TestWebDesignRejectsUnsupportedOptions(t *testing.T) {
 	app.Stderr = io.Discard
 	const pix = "https://pixso.cn/app/design/abc?item-id=1:2"
 	const proto = "https://modao.cc/proto/design/abc?mt=def"
-	for _, args := range [][]string{{"boards", "--url", pix, "--find", "3:4"}, {"slice", "--url", pix, "--out", "x.png", "--scale", "3"}, {"inspect", "--url", pix, "--offline"}, {"boards", "--url", proto, "--all-pages"}, {"inspect", "--url", proto, "--code"}, {"slice", "--url", proto, "--format", "svg"}, {"slice", "--url", pix, "--out", "preview.png"}} {
+	for _, args := range [][]string{{"boards", "--url", pix, "--find", "3:4"}, {"slice", "--url", pix, "--out", "x.png", "--scale", "3"}, {"inspect", "--url", pix, "--offline"}, {"boards", "--url", proto, "--offline"}, {"boards", "--url", proto, "--browser", "--all-pages"}, {"inspect", "--url", proto, "--code"}, {"slice", "--url", proto, "--format", "svg"}, {"slice", "--url", proto, "--go-only", "--browser", "--board-id", "c1", "--out", "x.png"}, {"slice", "--url", pix, "--out", "preview.png"}} {
 		if got := app.Run(args); got != 2 {
 			t.Errorf("%v 退出码 %d", args, got)
 		}
