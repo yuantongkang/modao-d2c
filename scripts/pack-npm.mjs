@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -73,31 +73,43 @@ function sha256File(filePath) {
 }
 
 function runNpmPack(cwd, destDir) {
-  const output = execFileSync(
-    'npm',
-    ['pack', '--ignore-scripts', '--pack-destination', destDir],
-    { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'inherit'] },
-  );
-  const filename = output
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .pop();
-  if (!filename) {
-    throw new Error(`npm pack 未返回产物文件名（cwd=${cwd}）`);
-  }
-  return filename;
+  return new Promise((resolve, reject) => {
+    execFile(
+      'npm',
+      ['pack', '--ignore-scripts', '--pack-destination', destDir],
+      { cwd, encoding: 'utf-8', maxBuffer: 16 << 20 },
+      (error, stdout, stderr) => {
+        if (error) {
+          if (stderr) {
+            process.stderr.write(stderr);
+          }
+          reject(error);
+          return;
+        }
+        const filename = String(stdout)
+          .trim()
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .pop();
+        if (!filename) {
+          reject(new Error(`npm pack 未返回产物文件名（cwd=${cwd}）`));
+          return;
+        }
+        resolve(filename);
+      },
+    );
+  });
 }
 
-export function packAll({ repoRoot, outDir }) {
+export async function packAll({ repoRoot, outDir }) {
   const rootPkgPath = path.join(repoRoot, 'package.json');
   const rootPkg = JSON.parse(readFileSync(rootPkgPath, 'utf-8'));
   validateRootManifest(rootPkg);
 
   mkdirSync(outDir, { recursive: true });
   const stageRoot = mkdtempSync(path.join(os.tmpdir(), 'modao-d2c-pack-'));
-  const packedFiles = [];
+  const stageDirs = [];
 
   try {
     for (const spec of PLATFORMS) {
@@ -141,13 +153,13 @@ export function packAll({ repoRoot, outDir }) {
         path.join(stageDir, 'package.json'),
         `${JSON.stringify(buildPlatformManifest(rootPkg, spec), null, 2)}\n`,
       );
-
-      const tgzName = runNpmPack(stageDir, outDir);
-      packedFiles.push(tgzName);
+      stageDirs.push(stageDir);
     }
 
-    const mainTgz = runNpmPack(repoRoot, outDir);
-    packedFiles.push(mainTgz);
+    const packedFiles = await Promise.all([
+      ...stageDirs.map((stageDir) => runNpmPack(stageDir, outDir)),
+      runNpmPack(repoRoot, outDir),
+    ]);
 
     const checksumLines = packedFiles.map((name) => `${sha256File(path.join(outDir, name))}  ${name}`);
     writeFileSync(path.join(outDir, 'SHA256SUMS'), `${checksumLines.join('\n')}\n`);
@@ -165,6 +177,6 @@ if (isMain) {
     outArgIndex >= 0 && process.argv[outArgIndex + 1]
       ? path.resolve(process.argv[outArgIndex + 1])
       : path.join(repoRoot, 'dist', 'npm-tarballs');
-  const result = packAll({ repoRoot, outDir });
+  const result = await packAll({ repoRoot, outDir });
   console.log(JSON.stringify({ outDir, ...result }, null, 2));
 }

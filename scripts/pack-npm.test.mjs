@@ -30,7 +30,7 @@ test('root package.json conforms to platform-split optionalDependencies contract
   }
 });
 
-test('packAll builds 5 platform tarballs, 1 thin main tarball, and SHA256SUMS', () => {
+test('packAll builds 5 platform tarballs, 1 thin main tarball, and SHA256SUMS', async () => {
   const workDir = mkdtempSync(path.join(os.tmpdir(), 'modao-d2c-pack-test-'));
   try {
     const fakeRepo = path.join(workDir, 'repo');
@@ -60,7 +60,7 @@ test('packAll builds 5 platform tarballs, 1 thin main tarball, and SHA256SUMS', 
       }
     }
 
-    const result = packAll({ repoRoot: fakeRepo, outDir });
+    const result = await packAll({ repoRoot: fakeRepo, outDir });
     assert.equal(result.files.length, PLATFORMS.length + 1);
     assert.ok(existsSync(path.join(outDir, 'SHA256SUMS')));
 
