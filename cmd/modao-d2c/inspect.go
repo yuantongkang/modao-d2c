@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,15 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 	shareURL := set.String("url", "", "墨刀分享链接")
 	page := set.String("page", "", "精确页面名称")
 	boardID := set.String("board-id", "", "目标画板/组件 node id（可从 --url item-id 自动提取）")
+	var layerIDs []string
+	set.Func("layer-id", "终端只返回指定图层的规范；可重复，按传入顺序量距", func(value string) error {
+		id := strings.TrimSpace(value)
+		if id == "" {
+			return errors.New("--layer-id 不能为空")
+		}
+		layerIDs = append(layerIDs, id)
+		return nil
+	})
 	name := set.String("name", "", "目标名称")
 	expandID := set.String("expand-id", "", "单个需展开的父图层 id")
 	var expandPath expandPathFlag
@@ -47,7 +57,7 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 		return err
 	}
 	writeResult := func(resp modao.DaemonInspectResponse) error {
-		return writeInspectResult(app, resp, *summary)
+		return writeInspectResult(app, resp, *summary, layerIDs...)
 	}
 	config, err := loadConfig(*configPath)
 	if err != nil {
@@ -232,11 +242,26 @@ func inspectBoard(ctx context.Context, app *cli.App, args []string, persistTarge
 	})
 }
 
-func writeInspectResult(app *cli.App, resp modao.DaemonInspectResponse, summary bool) error {
-	if !summary || resp.Spec == nil {
+func writeInspectResult(app *cli.App, resp modao.DaemonInspectResponse, summary bool, layerIDs ...string) error {
+	if len(layerIDs) == 0 && (!summary || resp.Spec == nil) {
 		return writeEnvelope(app, "inspect", resp)
 	}
 	spec := resp.Spec
+	var layers []inspectLayer
+	if len(layerIDs) > 0 {
+		if resp.Error != "" {
+			resp.Spec = nil
+			return writeEnvelope(app, "inspect", resp)
+		}
+		if spec == nil || spec.Tree == nil {
+			return cli.Exit(1, "画板 %s 不含可核验的图层树", resp.BoardID)
+		}
+		var err error
+		layers, err = selectInspectLayers(spec.Tree, layerIDs)
+		if err != nil {
+			return err
+		}
+	}
 	resp.Spec = nil
 	var files map[string]string
 	if resp.OutDir != "" {
@@ -257,5 +282,72 @@ func writeInspectResult(app *cli.App, resp modao.DaemonInspectResponse, summary 
 		Board     modao.SpecBoard   `json:"board"`
 		Summary   modao.SpecSummary `json:"summary"`
 		SpecFiles map[string]string `json:"specFiles,omitempty"`
-	}{resp, spec.Board, spec.Summary, files})
+		Layers    []inspectLayer    `json:"layers,omitempty"`
+	}{resp, spec.Board, spec.Summary, files, layers})
+}
+
+type inspectLayer struct {
+	modao.SpecNode
+	Fills    []string             `json:"fills"`
+	Strokes  []string             `json:"strokes"`
+	Relative *inspectLayerSpacing `json:"relativeToPrevious,omitempty"`
+}
+
+type inspectLayerSpacing struct {
+	LayerID       string  `json:"layerId"`
+	LeftDelta     float64 `json:"leftDelta"`
+	TopDelta      float64 `json:"topDelta"`
+	HorizontalGap float64 `json:"horizontalGap"`
+	VerticalGap   float64 `json:"verticalGap"`
+}
+
+func selectInspectLayers(root *modao.SpecNode, ids []string) ([]inspectLayer, error) {
+	matches := make(map[string][]*modao.SpecNode, len(ids))
+	for _, id := range ids {
+		matches[id] = nil
+	}
+	var visit func(*modao.SpecNode)
+	visit = func(node *modao.SpecNode) {
+		if found, ok := matches[node.ID]; ok {
+			matches[node.ID] = append(found, node)
+		}
+		for _, child := range node.Children {
+			visit(child)
+		}
+	}
+	visit(root)
+	layers := make([]inspectLayer, 0, len(ids))
+	for _, id := range ids {
+		found := matches[id]
+		if len(found) == 0 {
+			return nil, cli.Exit(1, "画板 %s 的规范中找不到图层 %s", root.ID, id)
+		}
+		if len(found) > 1 {
+			return nil, cli.Exit(1, "画板 %s 的规范中有 %d 个图层匹配 %s，请核对实例中的节点 ID", root.ID, len(found), id)
+		}
+		node := *found[0]
+		node.Children = nil
+		layer := inspectLayer{
+			SpecNode: node,
+			Fills:    append([]string{}, node.Fills...),
+			Strokes:  append([]string{}, node.Strokes...),
+		}
+		if len(layers) > 0 {
+			previous := layers[len(layers)-1]
+			leftDelta, topDelta := node.X-previous.X, node.Y-previous.Y
+			layer.Relative = &inspectLayerSpacing{
+				LayerID:       previous.ID,
+				LeftDelta:     roundLayerDistance(leftDelta),
+				TopDelta:      roundLayerDistance(topDelta),
+				HorizontalGap: roundLayerDistance(leftDelta - previous.W),
+				VerticalGap:   roundLayerDistance(topDelta - previous.H),
+			}
+		}
+		layers = append(layers, layer)
+	}
+	return layers, nil
+}
+
+func roundLayerDistance(value float64) float64 {
+	return math.Round(value*100) / 100
 }

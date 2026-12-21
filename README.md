@@ -49,7 +49,7 @@ modao-d2c capture --url "$url" --pack-dir ./out/home
 
 ## 读取全部评论（含无桌面环境）
 
-先执行 `modao-d2c comments --help`。已发布的 0.14.2 没有该命令，登录时可用 `auth import-chrome --url`。使用源码版时，在仓库根目录运行 `go build -o ./modao-d2c ./cmd/modao-d2c`（Go 1.26），将下面的 `modao-d2c` 替换为 `./modao-d2c`。无桌面环境的会话挂载和 `MT_NOT_FOUND` 排查步骤见[公开技能说明](skill/modao-d2c/SKILL.md)。
+先执行 `modao-d2c comments --help`。该命令从 0.15.0 起可用。无桌面环境的会话挂载和 `MT_NOT_FOUND` 排查步骤见[公开技能说明](skill/modao-d2c/SKILL.md)。
 
 ```fish
 modao-d2c auth verify --fast --url "$url"
@@ -63,10 +63,10 @@ modao-d2c comments --url "$url" --out ~/.modao-d2c-cli/out/comments.md
 以搜索框为例，先确认当前画板是默认态还是聚焦态。只需要设计参数时，用 `inspect` 跳过整板渲染和代码生成：
 
 ```fish
-modao-d2c inspect --url "$url" --board-id 1:2 --summary --out ./out/spec
+modao-d2c inspect --url "$url" --board-id 1:2 --layer-id 1:3 --layer-id 1:4 --out ./out/spec
 ```
 
-1. **算间距。** 在 `design-spec.json` 中找到图标和文字。若两者在同一坐标系下，图标左边距为 12 px、宽 24 px，文字从 44 px 开始，则间距为 `44 − 12 − 24 = 8 px`。
+1. **算间距。** 将图标和文字的图层 ID 从左到右传给 `--layer-id`，读取第二个图层的 `relativeToPrevious.horizontalGap`。例如图标左边距为 12 px、宽 24 px，文字从 44 px 开始，则间距为 `44 − 12 − 24 = 8 px`。
 2. **取素材。** 用图标实例的 ID 导出整个图层，保留透明边缘。3× 图片在页面上仍按设计逻辑尺寸显示。带阴影的素材还要核对 [renderBounds 的偏移和外扩](GUIDE.md#导出图标插图和-svg)。
 3. **验实现。** 在浏览器里复现同一状态，比较组件尺寸、文字位置和截图。默认态、聚焦态分别核对，最后再看整页。`modao-d2c` 提供设计侧数据；网页截图和像素差异需要另行测量。
 
