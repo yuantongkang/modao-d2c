@@ -19,6 +19,19 @@ type designInput struct {
 	noCache, reuse bool
 }
 
+func validateWebFlags(set *flag.FlagSet, allowed ...string) error {
+	var invalid string
+	set.Visit(func(f *flag.Flag) {
+		if !slices.Contains([]string{"url", "config", "timeout"}, f.Name) && !slices.Contains(allowed, f.Name) {
+			invalid = f.Name
+		}
+	})
+	if invalid != "" {
+		return cli.Exit(2, "此网页链接不支持 --%s", invalid)
+	}
+	return nil
+}
+
 func registerDesignInput(set *flag.FlagSet) *designInput {
 	input := new(designInput)
 	set.StringVar(&input.source, "input", "", "Pixso .pix/.pixkw 文件或直链，或墨刀原型 .pak/.flpak 文件")

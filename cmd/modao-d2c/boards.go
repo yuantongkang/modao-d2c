@@ -152,6 +152,9 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	if err := cli.RejectArgs(set); err != nil {
 		return err
 	}
+	if isPixso(*shareURL) {
+		return runPixso(ctx, app, set, "boards", *shareURL, *timeout)
+	}
 	var ids []string
 	set.Visit(func(value *flag.Flag) {
 		if value.Name == "find" {
@@ -176,6 +179,27 @@ func runBoards(ctx context.Context, app *cli.App, args []string) error {
 	config, err := loadConfig(*configPath)
 	if err != nil {
 		return err
+	}
+	if modao.IsProtoEditor(*shareURL) {
+		if err := validateWebFlags(set, "filter", "find", "no-daemon"); err != nil {
+			return err
+		}
+		runCtx, cancel := context.WithTimeout(ctx, *timeout)
+		defer cancel()
+		boards, err := modao.EditorBoards(runCtx, config, *shareURL)
+		if err != nil {
+			return err
+		}
+		matched := boards[:0]
+		for _, b := range boards {
+			if (len(ids) == 0 || slices.Contains(ids, b.ID)) && strings.Contains(b.PageName+" "+b.Name+" "+b.ID, *filter) {
+				matched = append(matched, b)
+			}
+		}
+		if len(ids) > 0 && len(matched) != len(ids) {
+			return cli.Exit(2, "指定画布不在当前已加载的原型画布中")
+		}
+		return writeEnvelope(app, "boards", map[string]any{"boards": matched, "sourcePath": "proto-editor", "zeroBrowser": false, "scope": "mounted", "warnings": []string{"只枚举编辑器当前加载的画布，不保证覆盖全部页面。"}})
 	}
 	if input.resolve(*shareURL) {
 		if err := input.validate(set, *shareURL, "filter", "all-pages", "page", "find", "children", "text", "expand-id", "expand-path"); err != nil {

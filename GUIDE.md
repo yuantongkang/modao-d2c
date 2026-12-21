@@ -96,6 +96,29 @@ modao-d2c capture --url "$url" --board-id 1:1 --expand-section --pack-dir ./out/
 
 用 `boards --find 1:1 --children --text` 核对批注位置。单独的文字层和截图也要逐项查看，避免只采集画板而遗漏旁边的说明。
 
+### 网页编辑链接
+
+**Pixso**：复制 `https://pixso.cn/app/design/<文件标识>?page-id=1%3A2&item-id=1%3A3` 形式的图层链接。`item-id` 和显式节点必须一致。
+
+```fish
+modao-d2c boards --url "$pixso" --headed
+modao-d2c inspect --url "$pixso" --browser --out ./out/node
+```
+
+首次在独立 Chrome 中登录。浏览器模式核对文件、页面参数和实际选中行，返回节点、页面名称和属性面板中按顺序可见的 `geometryFields` 原值。未选中、未加载或无权限会失败。登录数据留在工具目录下的 `pixso-profile`，与墨刀和日常浏览器分开。
+
+如果已在本地环境设置 [Pixso 个人访问令牌](https://pixso.cn/developer/zh/mcp/remote-mcp.html) `PIXSO_TOKEN`，默认使用 `https://pixso.cn/mcp`。`boards` 查询链接节点的 `get_metadata`，`inspect` 调用 `get_node_dsl`，`--out` 目录下生成 `pixso.json`。远程查询依据文件标识与节点 ID，页面参数仅作来源记录。`slice --url "$pixso" --out ./out/preview.png` 调用 `get_screenshot`，只接受内嵌 PNG，最长边请求上限 2048，不能作为原始倍率切图。需要原尺寸渲染时可用下方 `.pix` 导入。请勿将令牌放入链接、命令参数或项目文件。
+
+**墨刀原型编辑器**：使用原始 `https://modao.cc/proto/design/<项目标识>` 链接和已有墨刀会话。即使含 `mt` 参数也读取当前项目。`boards` 只列出编辑器已加载的画布，未加载页面不在结果中。
+
+```fish
+modao-d2c boards --url "$proto"
+modao-d2c inspect --url "$proto" --board-id "$canvas" --out ./out/proto
+modao-d2c slice --url "$proto" --board-id "$canvas" --scale 2 --out ./out/proto.png
+```
+
+`inspect` 返回当前画布文字、尺寸和带 ID 的 DOM 图层相对坐标，写入 `prototype.json`。`slice` 在独立 Chrome 中隐藏编辑辅助标记，按 1–4 倍截取整张画布，核对连续三帧和 PNG 尺寸。动画持续变化时可能超时。两种网页链接均不支持墨刀设计稿的 `capture` 代码包。
+
 ### Pixso、墨刀设计快照和原型预览
 
 `boards` 和 `slice` 可读取本地 `.pix` 归档、`.pixkw` 快照或公开的 Pixso 文件直链。`.pix` 使用归档内的 schema。裸快照可用 `--schema` 指定对应版本，图片与字体需要本机已有缓存。墨刀设计分享链接继续使用 `--url`。

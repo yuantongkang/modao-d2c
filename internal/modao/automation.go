@@ -118,6 +118,24 @@ type Rect struct {
 }
 
 func Open(ctx context.Context, config Config, auth *session.Document, options OpenOptions) (*Automation, error) {
+	automation, err := openSessionPage(ctx, config, auth, options)
+	if err != nil {
+		return nil, err
+	}
+	editor, err := automation.attachEditor(ctx, 90*time.Second)
+	if err != nil {
+		automation.Close()
+		return nil, err
+	}
+	automation.Editor = editor
+	if err := automation.waitEditorReady(ctx, 180*time.Second); err != nil {
+		automation.Close()
+		return nil, err
+	}
+	return automation, nil
+}
+
+func openSessionPage(ctx context.Context, config Config, auth *session.Document, options OpenOptions) (*Automation, error) {
 	if auth == nil {
 		loaded, err := LoadAuth(config)
 		if err != nil {
@@ -201,16 +219,6 @@ func Open(ctx context.Context, config Config, auth *session.Document, options Op
 		return nil, err
 	}
 	if err := page.Navigate(ctx, config.Browser.ShareURL); err != nil {
-		automation.Close()
-		return nil, err
-	}
-	editor, err := automation.attachEditor(ctx, 90*time.Second)
-	if err != nil {
-		automation.Close()
-		return nil, err
-	}
-	automation.Editor = editor
-	if err := automation.waitEditorReady(ctx, 180*time.Second); err != nil {
 		automation.Close()
 		return nil, err
 	}

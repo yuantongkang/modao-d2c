@@ -57,8 +57,30 @@ func runSlice(ctx context.Context, app *cli.App, args []string) error {
 	if err := cli.RejectArgs(set); err != nil {
 		return err
 	}
+	if isPixso(*shareURL) {
+		return runPixso(ctx, app, set, "slice", *shareURL, *timeout)
+	}
 	seen := make(map[string]bool)
 	set.Visit(func(value *flag.Flag) { seen[value.Name] = true })
+	if modao.IsProtoEditor(*shareURL) {
+		if err := validateWebFlags(set, "board-id", "format", "scale", "out", "no-daemon"); err != nil {
+			return err
+		}
+		if seen["format"] && *format != "png" {
+			return cli.Exit(2, "原型编辑器仅支持画布 PNG")
+		}
+		config, err := loadConfig(*configPath)
+		if err != nil {
+			return err
+		}
+		runCtx, cancel := context.WithTimeout(ctx, *timeout)
+		defer cancel()
+		result, err := modao.EditorPNG(runCtx, config, *shareURL, *boardID, *out, *scale)
+		if err != nil {
+			return err
+		}
+		return writeEnvelope(app, "slice", result)
+	}
 	if input.resolve(*shareURL) {
 		if err := input.validate(set, *shareURL, "board-id", "layer-id", "scale", "out", "format", "go-only", "reuse-offline"); err != nil {
 			return err
