@@ -14,9 +14,9 @@ import (
 	"github.com/yuantongkang/modao-d2c/internal/session"
 )
 
-const GoPNGRenderer = "go:kiwi-v7"
+const GoPNGRenderer = "go:kiwi-v8"
 const GoSVGRenderer = "go:svg-v1"
-const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v7"
+const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v8"
 
 func canExportVector(doc *KiwiDoc, id string, depth int) bool {
 	node := doc.ByID[id]
@@ -270,14 +270,30 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 			return nil, 0, 0, fmt.Errorf("%w：实例缺少组件信息", ErrGoRenderUnsupported)
 		}
 		master := scene.doc.ByID[node.SymbolData.SymbolID.String()]
-		if master == nil || master.Size == nil || node.Size == nil || !isFinitePositive(master.Size.X) || !isFinitePositive(master.Size.Y) {
+		if master == nil || master.Size == nil || !isFinitePositive(master.Size.X) || !isFinitePositive(master.Size.Y) {
 			return nil, 0, 0, fmt.Errorf("%w：找不到组件母版或尺寸", ErrGoRenderUnsupported)
 		}
-		overrides = append(append([]*KiwiNode(nil), node.SymbolData.SymbolOverrides...), overrides...)
-		childScaleX, childScaleY = node.Size.X/master.Size.X, node.Size.Y/master.Size.Y
+		instanceSize := node.Size
+		if instanceSize == nil || !isFinitePositive(instanceSize.X) || !isFinitePositive(instanceSize.Y) {
+			instanceSize = master.Size
+			local.Size = master.Size
+		}
+		// 合并顺序：内层 symbolOverrides -> 内层 derivedSymbolData -> 外层 overrides（含外层 derivedSymbolData）。
+		// 派生数据已将子图层几何、尺寸、描边与圆角换算到实例坐标系，此时不再额外乘以实例缩放比。
+		merged := make([]*KiwiNode, 0, len(node.SymbolData.SymbolOverrides)+len(node.DerivedSymbolData)+len(overrides))
+		merged = append(merged, node.SymbolData.SymbolOverrides...)
+		merged = append(merged, node.DerivedSymbolData...)
+		merged = append(merged, overrides...)
+		overrides = merged
+		if len(node.DerivedSymbolData) > 0 || window.derivedInstance {
+			childScaleX, childScaleY = 1, 1
+			window.derivedInstance = true
+		} else {
+			childScaleX, childScaleY = instanceSize.X/master.Size.X, instanceSize.Y/master.Size.Y
+		}
 		master, overrides = instanceChild(master, overrides)
 		if !master.IsVisible() || master.EffectiveOpacity() == 0 {
-			mask, err := shapeMask(ctx, node, scene.scale)
+			mask, err := shapeMask(ctx, &local, scene.scale)
 			if err != nil {
 				return nil, 0, 0, err
 			}

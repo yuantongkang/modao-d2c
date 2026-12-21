@@ -920,8 +920,9 @@ type KiwiNode struct {
 	LineHeight          *KiwiNumber
 	TextData            *KiwiTextData
 
-	SymbolData       *KiwiSymbolData
-	ExportSettings   []KiwiExportSettings
+	SymbolData        *KiwiSymbolData
+	DerivedSymbolData []*KiwiNode
+	ExportSettings    []KiwiExportSettings
 	InheritFillStyle KiwiGUID
 	InheritTextStyle KiwiGUID
 }
@@ -2500,6 +2501,19 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 			node.StarInnerScale, err = float64(fv), e
 		case "symbolData":
 			node.SymbolData, err = s.decodeSymbolData(bb)
+		case "derivedSymbolData":
+			n, e := bb.ReadVarUint()
+			if e != nil {
+				return nil, e
+			}
+			node.DerivedSymbolData = make([]*KiwiNode, 0, n)
+			for i := uint32(0); i < n; i++ {
+				d, e2 := s.decodeNode(bb)
+				if e2 != nil {
+					return nil, e2
+				}
+				node.DerivedSymbolData = append(node.DerivedSymbolData, d)
+			}
 		case "exportSettings":
 			n, e := bb.ReadVarUint()
 			if e != nil {

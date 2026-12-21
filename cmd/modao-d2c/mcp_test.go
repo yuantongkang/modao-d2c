@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/yuantongkang/modao-d2c/internal/mcp"
+	"github.com/yuantongkang/modao-d2c/internal/modao"
 )
 
 func TestMCPFlagValidation(t *testing.T) {
@@ -108,7 +109,7 @@ func TestMCPStdioToolsListStatusAndCaptureDryRun(t *testing.T) {
 		t.Fatalf("未设置默认链接时 modao_boards 应声明 url 为必填参数：%v", listResp.Result.Tools[2].InputSchema)
 	}
 
-	if !strings.Contains(lines[2], `"goRenderer"`) || !strings.Contains(lines[2], `go:kiwi-v7`) {
+	if !strings.Contains(lines[2], `"goRenderer"`) || !strings.Contains(lines[2], modao.GoPNGRenderer) {
 		t.Fatalf("modao_status 缺少纯 Go 渲染器信息：%s", lines[2])
 	}
 	if !strings.Contains(lines[3], `"goOnly":true`) || !strings.Contains(lines[3], `"1:2"`) {

@@ -104,8 +104,51 @@ func instanceChild(base *KiwiNode, overrides []*KiwiNode) (*KiwiNode, []*KiwiNod
 		if override.HasCornerRadius {
 			child.CornerRadius, child.HasCornerRadius = override.CornerRadius, true
 		}
+		if override.HasCornerTopLeft {
+			child.CornerTopLeft, child.HasCornerTopLeft = override.CornerTopLeft, true
+		}
+		if override.HasCornerTopRight {
+			child.CornerTopRight, child.HasCornerTopRight = override.CornerTopRight, true
+		}
+		if override.HasCornerBottomLeft {
+			child.CornerBottomLeft, child.HasCornerBottomLeft = override.CornerBottomLeft, true
+		}
+		if override.HasCornerBottomRight {
+			child.CornerBottomRight, child.HasCornerBottomRight = override.CornerBottomRight, true
+		}
+		if override.CornerIndependent {
+			child.CornerIndependent = true
+		}
+		if override.CornerToolIndependent {
+			child.CornerToolIndependent = true
+		}
 		if override.HasStrokeWeight {
 			child.StrokeWeight, child.HasStrokeWeight = override.StrokeWeight, true
+		}
+		if override.BorderIndep {
+			child.BorderIndep = true
+		}
+		if override.BorderTop != 0 || override.BorderBottom != 0 || override.BorderLeft != 0 || override.BorderRight != 0 {
+			child.BorderTop, child.BorderBottom = override.BorderTop, override.BorderBottom
+			child.BorderLeft, child.BorderRight = override.BorderLeft, override.BorderRight
+		}
+		if override.StrokeAlign != "" {
+			child.StrokeAlign = override.StrokeAlign
+		}
+		if override.StrokeCap != "" {
+			child.StrokeCap = override.StrokeCap
+		}
+		if override.StrokeJoin != "" {
+			child.StrokeJoin = override.StrokeJoin
+		}
+		if len(override.DashPattern) > 0 {
+			child.DashPattern = override.DashPattern
+		}
+		if len(override.FillGeometry) > 0 {
+			child.FillGeometry = override.FillGeometry
+		}
+		if len(override.StrokeGeometry) > 0 {
+			child.StrokeGeometry = override.StrokeGeometry
 		}
 		if override.Effects != nil {
 			child.Effects = override.Effects
@@ -374,23 +417,24 @@ func layerMask(part *image.NRGBA, kind string) *image.Alpha {
 
 // 在当前图层的像素坐标系中记录导出画布和最近的裁剪画框。
 type renderWindow struct {
-	canvas, clip   image.Rectangle
-	offset         pathPoint
-	textInk        bool
-	supersampled   bool
-	backdrop       *image.NRGBA
-	backdropOrigin image.Point
+	canvas, clip    image.Rectangle
+	offset          pathPoint
+	textInk         bool
+	supersampled    bool
+	derivedInstance bool
+	backdrop        *image.NRGBA
+	backdropOrigin  image.Point
 }
 
 func (w renderWindow) child(m KiwiMatrix, sx, sy, scale float64) renderWindow {
 	tx, ty := m.M02*scale, m.M12*scale
 	if sx != 1 || sy != 1 || m.M00 != 1 || m.M11 != 1 || m.M01 != 0 || m.M10 != 0 ||
 		math.Abs(tx) > 1e8 || math.Abs(ty) > 1e8 {
-		return renderWindow{}
+		return renderWindow{derivedInstance: w.derivedInstance}
 	}
 	// 即使子层位于半像素位置，也必须在卷积前裁掉画框外的源像素。
 	origin := image.Pt(int(math.Round(tx)), int(math.Round(ty)))
-	return renderWindow{canvas: w.canvas.Sub(origin), clip: w.clip.Sub(origin), supersampled: w.supersampled}
+	return renderWindow{canvas: w.canvas.Sub(origin), clip: w.clip.Sub(origin), supersampled: w.supersampled, derivedInstance: w.derivedInstance}
 }
 
 func childClippedOut(scene *kiwiScene, child *KiwiNode, matrix KiwiMatrix, sx, sy float64, clip image.Rectangle) bool {

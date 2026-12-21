@@ -142,7 +142,7 @@ func TestScopedDecodeIntegrityAndBypass(t *testing.T) {
 	}
 	check("原稿", 2)
 	check("原稿", 1)
-	paths, err := filepath.Glob(filepath.Join(docBinaryCacheDir(config), "subsets-v1", "*.bin"))
+	paths, err := filepath.Glob(filepath.Join(docBinaryCacheDir(config), "subsets-v2", "*.bin"))
 	if err != nil || len(paths) != 1 {
 		t.Fatalf("缓存文件数量错误：%v %v", paths, err)
 	}
@@ -169,6 +169,29 @@ func TestScopedDecodeIntegrityAndBypass(t *testing.T) {
 			}
 			doc.ByID["1:1"].Name = "脏数据"
 		}
+	}
+}
+
+func TestKiwiScopeRetainsDerivedSymbolDataBlobs(t *testing.T) {
+	master := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 32, Y: 32}}
+	inst := &KiwiNode{
+		GUID:       KiwiGUID{2, 1},
+		Type:       "INSTANCE",
+		Size:       &KiwiVec2{X: 14, Y: 14},
+		SymbolData: &KiwiSymbolData{SymbolID: master.GUID},
+		DerivedSymbolData: []*KiwiNode{{
+			GUIDPath:       []KiwiGUID{{1, 2}},
+			FillGeometry:   []KiwiPathRef{{BlobIndex: 1, WindingRule: "ODD"}},
+			StrokeGeometry: []KiwiPathRef{{BlobIndex: 2, WindingRule: "ODD"}},
+		}},
+	}
+	doc := BuildKiwiDoc("test", &KiwiMsg{
+		Nodes: []*KiwiNode{master, inst},
+		Blobs: [][]byte{{0}, {1, 2, 3}, {4, 5, 6}},
+	})
+	_, blobs := (KiwiScope{Roots: []string{inst.ID()}}).selectNodes(doc)
+	if !blobs[1] || !blobs[2] || blobs[0] {
+		t.Fatalf("子集提取未保留 derivedSymbolData 引用的路径 blob：%v", blobs)
 	}
 }
 

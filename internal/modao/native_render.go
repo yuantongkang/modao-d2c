@@ -1457,9 +1457,15 @@ func resolveSliceDimensionsFromDoc(doc *KiwiDoc, options SliceOptions) (sliceDim
 		return sliceDimensions{Width: width, Height: height, Source: "layer-size"}, nil
 	}
 	if doc != nil {
-		if node := doc.ByID[strings.TrimSpace(options.LayerID)]; node != nil && node.Size != nil {
-			if node.Size.X > 0 && node.Size.Y > 0 {
-				return sliceDimensions{Width: node.Size.X, Height: node.Size.Y, Source: "kiwi-node"}, nil
+		if node := doc.ByID[strings.TrimSpace(options.LayerID)]; node != nil {
+			size := node.Size
+			if (size == nil || size.X <= 0 || size.Y <= 0) && node.Type == "INSTANCE" && node.SymbolData != nil {
+				if master := doc.ByID[node.SymbolData.SymbolID.String()]; master != nil {
+					size = master.Size
+				}
+			}
+			if size != nil && size.X > 0 && size.Y > 0 {
+				return sliceDimensions{Width: size.X, Height: size.Y, Source: "kiwi-node"}, nil
 			}
 		}
 	}

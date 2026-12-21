@@ -109,6 +109,107 @@ func TestGoInstanceOverrideAndGroupOpacity(t *testing.T) {
 	}
 }
 
+func TestGoInstanceDerivedSymbolDataStrokeAndGeometry(t *testing.T) {
+	// 母版 32x32，内部矩形描边 2.3；实例缩放到 16x16 并携带 derivedSymbolData，
+	// 描边不应被实例缩放比再次缩小，且 derivedSymbolData 的 StrokeWeight/FillGeometry 应生效。
+	master := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 32, Y: 32}}
+	rect := &KiwiNode{
+		GUID: KiwiGUID{1, 2}, Type: "RECTANGLE", Size: &KiwiVec2{X: 20, Y: 20},
+		HasParent: true, ParentGUID: master.GUID, ParentPosition: "a",
+		Transform:       &KiwiMatrix{M00: 1, M11: 1, M02: 4, M12: 4},
+		StrokeWeight:    2.3,
+		HasStrokeWeight: true,
+		StrokePaints:    []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 0, G: 0, B: 0, A: 1}}},
+	}
+	instKeepOverride := &KiwiNode{
+		GUID: KiwiGUID{2, 1}, Type: "INSTANCE", Size: &KiwiVec2{X: 16, Y: 16},
+		SymbolData: &KiwiSymbolData{
+			SymbolID: master.GUID,
+			SymbolOverrides: []*KiwiNode{{
+				GUIDPath:        []KiwiGUID{rect.GUID},
+				StrokeWeight:    2,
+				HasStrokeWeight: true,
+			}},
+		},
+		DerivedSymbolData: []*KiwiNode{{
+			GUIDPath:  []KiwiGUID{rect.GUID},
+			Size:      &KiwiVec2{X: 10, Y: 10},
+			Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 2, M12: 2},
+		}},
+	}
+	instDerivedWeight := &KiwiNode{
+		GUID: KiwiGUID{2, 2}, Type: "INSTANCE", Size: &KiwiVec2{X: 16, Y: 16},
+		SymbolData: &KiwiSymbolData{
+			SymbolID: master.GUID,
+			SymbolOverrides: []*KiwiNode{{
+				GUIDPath:        []KiwiGUID{rect.GUID},
+				StrokeWeight:    1,
+				HasStrokeWeight: true,
+			}},
+		},
+		DerivedSymbolData: []*KiwiNode{{
+			GUIDPath:        []KiwiGUID{rect.GUID},
+			Size:            &KiwiVec2{X: 10, Y: 10},
+			Transform:       &KiwiMatrix{M00: 1, M11: 1, M02: 2, M12: 2},
+			StrokeWeight:    3,
+			HasStrokeWeight: true,
+		}},
+	}
+	doc := BuildKiwiDoc("test", &KiwiMsg{Nodes: []*KiwiNode{master, rect, instKeepOverride, instDerivedWeight}})
+	scene := kiwiScene{doc: doc, scale: 1, remaining: 100000}
+
+	countLeftStroke := func(inst *KiwiNode) int {
+		pixels, _, _, err := scene.render(t.Context(), inst, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for x := 2; x < 7; x++ {
+			if pixels.NRGBAAt(x, 7).A > 0 {
+				n++
+			}
+		}
+		return n
+	}
+	// 实例坐标系内描边宽 2px（不被 16/32 再缩成 1px）
+	if got := countLeftStroke(instKeepOverride); got != 2 {
+		t.Fatalf("derivedSymbolData 未覆盖描边时应保留 symbolOverrides 宽度 2px，实际 %dpx", got)
+	}
+	// derivedSymbolData 含 StrokeWeight=3 时覆盖 symbolOverrides 的 1px
+	if got := countLeftStroke(instDerivedWeight); got != 3 {
+		t.Fatalf("derivedSymbolData 描边宽度应优先于 symbolOverrides（期望 3px），实际 %dpx", got)
+	}
+}
+
+func TestGoInstanceInheritsMasterSizeWhenOmitted(t *testing.T) {
+	master := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 16, Y: 16}}
+	child := &KiwiNode{
+		GUID: KiwiGUID{1, 2}, Type: "RECTANGLE", Size: &KiwiVec2{X: 10, Y: 10},
+		HasParent: true, ParentGUID: master.GUID, ParentPosition: "a",
+		Transform:  &KiwiMatrix{M00: 1, M11: 1, M02: 3, M12: 3},
+		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, A: 1}}},
+	}
+	inst := &KiwiNode{
+		GUID:       KiwiGUID{2, 1},
+		Type:       "INSTANCE",
+		Size:       nil,
+		SymbolData: &KiwiSymbolData{SymbolID: master.GUID},
+	}
+	doc := BuildKiwiDoc("test", &KiwiMsg{Nodes: []*KiwiNode{master, child, inst}})
+	dim, err := resolveSliceDimensionsFromDoc(doc, SliceOptions{LayerID: inst.ID(), Format: "png", Scale: 2})
+	if err != nil || dim.Width != 16 || dim.Height != 16 || dim.Source != "kiwi-node" {
+		t.Fatalf("省略尺寸的实例应回退母版尺寸，实际 %+v err=%v", dim, err)
+	}
+	scene := kiwiScene{doc: doc, scale: 1, remaining: 100000}
+	pixels, _, _, err := scene.render(t.Context(), inst, 0, nil)
+	if err != nil {
+		t.Fatalf("省略尺寸的实例渲染失败：%v", err)
+	}
+	if pixels.Bounds() != image.Rect(0, 0, 16, 16) || pixels.NRGBAAt(5, 5) != (color.NRGBA{R: 255, A: 255}) {
+		t.Fatalf("省略尺寸的实例渲染结果错误：bounds=%v pixel=%+v", pixels.Bounds(), pixels.NRGBAAt(5, 5))
+	}
+}
+
 func TestGoOverflowAndClipping(t *testing.T) {
 	doc := goSceneFixture()
 	parent := doc.ByID["1:1"]

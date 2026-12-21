@@ -62,6 +62,22 @@ func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]
 			}
 		}
 		visitSymbol(node.SymbolData)
+		for _, derived := range node.DerivedSymbolData {
+			if derived == nil {
+				continue
+			}
+			if derived.VectorNetwork != nil {
+				blobs[*derived.VectorNetwork] = true
+			}
+			for _, refs := range [][]KiwiPathRef{derived.FillGeometry, derived.StrokeGeometry} {
+				for _, ref := range refs {
+					if ref.BlobIndex >= 0 && int(ref.BlobIndex) < len(doc.Blobs) {
+						blobs[ref.BlobIndex] = true
+					}
+				}
+			}
+			visitSymbol(derived.SymbolData)
+		}
 		for _, style := range []KiwiGUID{node.InheritTextStyle, node.InheritFillStyle} {
 			if !style.IsZero() {
 				visit(doc.ByID[style.String()])
@@ -278,7 +294,7 @@ func decodeScopedDoc(config Config, schema *KiwiSchema, raw []byte, rev Document
 		digest = SHA256Bytes(raw)
 	}
 	key := SHA256Bytes([]byte("scene-v2"), []byte(rev.FileKey), []byte(digest), []byte(schema.fingerprint), identity)
-	path := filepath.Join(docBinaryCacheDir(config), "subsets-v1", key[:2]+".bin")
+	path := filepath.Join(docBinaryCacheDir(config), "subsets-v2", key[:2]+".bin")
 	if cached, err := securefs.ReadPrivateFile(path, maxSubsetBytes+sha256.Size); err == nil && len(cached) > sha256.Size {
 		payload := cached[sha256.Size:]
 		if bytes.Equal(cached[:sha256.Size], subsetHash(key, payload)) {
