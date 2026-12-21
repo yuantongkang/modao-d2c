@@ -37,6 +37,14 @@ modao-d2c inspect --url "$url" --board-id 1:2 --out ./out/spec
 modao-d2c inspect --url "$url" --board-id 1:2 --summary --code --out ./out/spec
 ```
 
+只核对几个红框目标时，重复传入 `--layer-id`。`result.layers` 只返回选定图层，不展开子树；`fills: []`、`strokes: []` 表示该图层没有提取到填充或描边。完整设计规范和源码仍写入 `--out`。
+
+```fish
+modao-d2c inspect --url "$url" --board-id 1:2 --layer-id 1:3 --layer-id 1:4 --out ./out/spec
+```
+
+从第二个图层开始，`relativeToPrevious` 报告相对于前一个指定图层的左边和顶边差，以及从前一图层右／下边到当前左／上边的带符号距离，单位为画板逻辑 px。负值表示当前左／上边位于参照右／下边之前。要查水平间距，按从左到右的顺序传入；要查垂直间距，按从上到下。这里量的是设计图层框，不是阴影外缘、网页实际换行或未绘制的 hover 状态。
+
 ### 导出图标、插图和 SVG
 
 `slice` 按图层 ID 导出指定倍率的 PNG，无需预设切图规格。`assets --svg` 批量提取画板内的位图原图与矢量图标，`svg` 可单独导出单个矢量节点或整板全部图标。示例中 `1:2` 为画板 ID，`1:3` 为图标 ID。

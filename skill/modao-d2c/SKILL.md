@@ -1,7 +1,7 @@
 ---
 name: modao-d2c
 slug: modao-d2c
-version: 0.14.3
+version: 0.15.0
 display_name: 墨刀设计源采集
 display_name_en: Modao Design Source Capture
 description: 读取墨刀分享稿全部评论和回复，定位批注节点与坐标，查询画板和图层、导出设计规范、前端参考代码与 PNG/SVG 切图。
@@ -22,7 +22,7 @@ modao-d2c version
 modao-d2c comments --help
 ```
 
-读取评论前必须确认帮助包含 `-url` 和 `-out`。技能版本不代表已安装的 CLI 版本。0.14.2 没有 `comments`，也不支持 `auth login --url`。未安装或命令不兼容时，在 WorkBuddy 技能包 `SKILL.md` 所在目录执行下列命令。需要 Git、Go 1.26 和下载公开源码及 go.mod 依赖的网络权限；缺少 Go 时请用户从 https://go.dev/dl/ 安装对应系统版本或提供已构建的 CLI。构建只使用新建的临时目录，将包内六个 Go 文件应用到固定版本的公开源码，不改动现有项目。后续步骤在同一 shell 运行或使用生成的绝对路径。
+读取评论前必须确认帮助包含 `-url` 和 `-out`。技能版本不代表已安装的 CLI 版本。0.15.0 起可直接使用 npm 包中的 `comments` 和 `auth login --url`。未安装或命令不兼容时，也可在 WorkBuddy 技能包 `SKILL.md` 所在目录执行下列命令。需要 Git、Go 1.26 和下载公开源码及 go.mod 依赖的网络权限；缺少 Go 时请用户从 https://go.dev/dl/ 安装对应系统版本或提供已构建的 CLI。构建只使用新建的临时目录，将包内六个 Go 文件应用到固定版本的公开源码，不改动现有项目。后续步骤在同一 shell 运行或使用生成的绝对路径。
 
 从 GitHub 克隆时，在仓库的 `skill/modao-d2c` 目录执行同样的命令，脚本会直接构建当前仓库里的 CLI。
 
@@ -38,7 +38,7 @@ modao-d2c comments --help
 
 先运行 `modao-d2c auth path` 查看实际路径，`modao-d2c auth status` 检查本地文件。已有会话直接运行 `modao-d2c auth verify --fast --url "$url"`，成功后无需再次登录。
 
-1. **首次授权**：在用户控制的有桌面设备安装独立 Chrome 和官方 CLI。仅为登录也可使用 Node.js 22+ 执行 `npx --registry=https://registry.npmmirror.com --package=@yuantongkang/modao-d2c@0.14.2 -- modao-d2c auth import-chrome --url "$url"`。已有 CLI 时直接 `modao-d2c auth import-chrome --url "$url"`，由用户在独立 Chrome 完成登录。用相同入口的 `auth path` 定位文件。
+1. **首次授权**：在用户控制的有桌面设备安装独立 Chrome 和官方 CLI。仅为登录也可使用 Node.js 22+ 执行 `npx --registry=https://registry.npmmirror.com --package=@yuantongkang/modao-d2c@0.15.0 -- modao-d2c auth import-chrome --url "$url"`。已有 CLI 时直接 `modao-d2c auth import-chrome --url "$url"`，由用户在独立 Chrome 完成登录。用相同入口的 `auth path` 定位文件。
 2. **无桌面运行**：仅在用户信任并明确授权的沙箱，通过平台密钥文件挂载提供该 CLI 生成的 `session.json`，如 `/run/secrets/modao/session.json`。须为当前用户可读的普通文件，权限 0400 或 0600，不能是符号链接。不要把内容发到聊天、日志、仓库或技能包。无法安全提供时请用户在有权限的设备执行导出，只交付授权范围内的结果。
 3. 沙箱保留独立可写的私有 HOME 用于缓存。在 `$HOME/.modao-d2c-cli/config.yaml` 新建以下配置（已有配置仅核对 `paths.session`，目录 0700，文件 0600），或用 `MODAO_D2C_CONFIG` 指向独立 YAML：
 
@@ -71,3 +71,5 @@ modao-d2c slice --url "$url" --board-id "$board" --layer-id "$node" --format png
 ```
 
 批量提取画板内矢量图标用 `svg --url "$url" --board-id "$board" --out "$HOME/.modao-d2c-cli/out/svg"`。历史与差异先核对 `history --help`、`diff --help`。交付前检查实际 ID、文件非空和尺寸，采集包核对 `pack.json` 的 `status` 及绑定结果。不能把导出成功当作视觉验收通过。
+
+走查红框范围时，先区分红框圈的是控件还是控件之间的留白。`inspect --help` 支持 `--layer-id` 时，按从左到右或从上到下的顺序重复传入参照和目标图层 ID，读取 `result.layers[].relativeToPrevious` 的边对边距离，并核对实际填充与描边。以不同画板或产品页面为参照时，分别测量两边。只从对应画板判断其所呈现的状态；默认态不能替代 hover、焦点或实际网页换行的验收。
