@@ -62,6 +62,12 @@ func TestDetectMethodPriority(t *testing.T) {
 	if got := DetectMethod("/usr/local/lib/node_modules/@yuantongkang/modao-d2c/dist/darwin-arm64/modao-d2c", envMap(nil), noLook, "0.9.0"); got != MethodNPM {
 		t.Fatalf("node_modules 路径应识别为 npm，得到 %s", got)
 	}
+	if got := DetectMethod("/usr/local/lib/node_modules/@yuantongkang/modao-d2c-darwin-arm64/bin/modao-d2c", envMap(nil), noLook, "0.19.0"); got != MethodNPM {
+		t.Fatalf("平台可选依赖包路径应识别为 npm，得到 %s", got)
+	}
+	if got := DetectMethod("/Users/demo/.local/share/pnpm/global/5/.pnpm/@yuantongkang+modao-d2c-darwin-arm64@0.19.0/node_modules/@yuantongkang/modao-d2c-darwin-arm64/bin/modao-d2c", envMap(nil), noLook, "0.19.0"); got != MethodPNPM {
+		t.Fatalf("pnpm 平台包路径应识别为 pnpm，得到 %s", got)
+	}
 	if got := DetectMethod("/Users/demo/go/bin/modao-d2c", envMap(map[string]string{"GOPATH": "/Users/demo/go"}), noLook, "0.9.0"); got != MethodGo {
 		t.Fatalf("GOPATH/bin 应识别为 go，得到 %s", got)
 	}
@@ -282,5 +288,63 @@ func TestApplyGitHubVerifiesSHA256AndReplacesBinary(t *testing.T) {
 	replaced, err := os.ReadFile(exePath)
 	if err != nil || !bytes.Equal(replaced, newBinary) {
 		t.Fatalf("替换后的二进制内容不符：%q err=%v", replaced, err)
+	}
+}
+
+func TestApplyGitHubPrefersPlatformTarball(t *testing.T) {
+	newBinary := []byte("#!/bin/sh\necho v0.19.0-platform\n")
+	tgz := makeTestTarball(t, "package/bin/modao-d2c", newBinary)
+	sum := sha256.Sum256(tgz)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/yuantongkang/modao-d2c/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.19.0",
+				"html_url": "https://github.com/yuantongkang/modao-d2c/releases/tag/v0.19.0",
+				"assets": []map[string]any{
+					{"name": "yuantongkang-modao-d2c-0.19.0.tgz", "browser_download_url": srv.URL + "/download/main.tgz"},
+					{"name": "yuantongkang-modao-d2c-darwin-arm64-0.19.0.tgz", "browser_download_url": srv.URL + "/download/darwin-arm64.tgz"},
+					{"name": "SHA256SUMS", "browser_download_url": srv.URL + "/download/SHA256SUMS"},
+				},
+			})
+		case "/download/SHA256SUMS":
+			_, _ = fmt.Fprintf(w, "%s  yuantongkang-modao-d2c-darwin-arm64-0.19.0.tgz\n", sumHex)
+		case "/download/darwin-arm64.tgz":
+			_, _ = w.Write(tgz)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	exePath := filepath.Join(t.TempDir(), "modao-d2c")
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Apply(context.Background(), ApplyOptions{
+		CheckOptions: CheckOptions{
+			CurrentVersion: "0.18.0",
+			HomeDir:        t.TempDir(),
+			Method:         MethodGitHub,
+			GitHubAPIURL:   srv.URL,
+			ExecutablePath: exePath,
+			HTTPClient:     srv.Client(),
+		},
+		GOOS:   "darwin",
+		GOARCH: "arm64",
+	})
+	if err != nil {
+		t.Fatalf("GitHub 平台包自替换失败：%v", err)
+	}
+	if !res.Updated || res.SHA256 != sumHex {
+		t.Fatalf("GitHub 平台包自替换回执异常：%+v", res)
+	}
+	replaced, err := os.ReadFile(exePath)
+	if err != nil || !bytes.Equal(replaced, newBinary) {
+		t.Fatalf("替换后的平台二进制内容不符：%q err=%v", replaced, err)
 	}
 }

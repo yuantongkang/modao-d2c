@@ -68,6 +68,8 @@ type CheckOptions struct {
 	RegistryURL    string
 	GitHubAPIURL   string
 	ExecutablePath string
+	GOOS           string
+	GOARCH         string
 	HTTPClient     *http.Client
 	Now            func() time.Time
 	Getenv         func(string) string
@@ -85,6 +87,7 @@ type CheckResult struct {
 	CommandArgs      []string `json:"commandArgs,omitempty"`
 	ReleaseURL       string   `json:"releaseUrl,omitempty"`
 	TarballURL       string   `json:"tarballUrl,omitempty"`
+	TarballName      string   `json:"tarballName,omitempty"`
 	ChecksumsURL     string   `json:"checksumsUrl,omitempty"`
 	DismissedVersion string   `json:"dismissedVersion,omitempty"`
 	CheckedAt        string   `json:"checkedAt"`
@@ -195,7 +198,7 @@ func DetectMethod(exePath string, getenv func(string) string, lookPath func(stri
 	}
 
 	slashPath := filepath.ToSlash(strings.ToLower(strings.TrimSpace(exePath)))
-	if strings.Contains(slashPath, "/node_modules/@yuantongkang/modao-d2c/") || strings.Contains(slashPath, "/@yuantongkang+modao-d2c@") {
+	if strings.Contains(slashPath, "/node_modules/@yuantongkang/modao-d2c") || strings.Contains(slashPath, "/@yuantongkang+modao-d2c") {
 		switch {
 		case strings.Contains(slashPath, "/.pnpm/"):
 			return MethodPNPM
@@ -428,7 +431,7 @@ func fetchNPMVersion(ctx context.Context, client *http.Client, registryURL strin
 	return latest, tarball, nil
 }
 
-func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, targetVersion string) (ver, releaseURL, tarballURL, checksumsURL string, err error) {
+func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, targetVersion, goos, goarch string) (ver, releaseURL, tarballURL, tarballName, checksumsURL string, err error) {
 	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
 	if base == "" {
 		base = DefaultGitHubAPI
@@ -439,40 +442,55 @@ func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, ta
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", "", "", "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "modao-d2c-updater")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", "", "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", "", "", "", fmt.Errorf("GitHub Release 查询失败：HTTP %d", resp.StatusCode)
+		return "", "", "", "", "", fmt.Errorf("GitHub Release 查询失败：HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMetaBytes))
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", "", "", "", err
 	}
 	var release githubRelease
 	if err := json.Unmarshal(raw, &release); err != nil {
-		return "", "", "", "", fmt.Errorf("解析 GitHub Release 失败：%w", err)
+		return "", "", "", "", "", fmt.Errorf("解析 GitHub Release 失败：%w", err)
 	}
 	ver = strings.TrimPrefix(strings.TrimSpace(release.TagName), "v")
 	if _, ok := ParseSemver(ver); !ok {
-		return "", "", "", "", fmt.Errorf("GitHub Release 标签格式无效：%q", release.TagName)
+		return "", "", "", "", "", fmt.Errorf("GitHub Release 标签格式无效：%q", release.TagName)
 	}
-	expectedTarball := fmt.Sprintf("yuantongkang-modao-d2c-%s.tgz", ver)
+	target, _ := platformTarget(goos, goarch)
+	platformTarball := ""
+	if target != "" {
+		platformTarball = fmt.Sprintf("yuantongkang-modao-d2c-%s-%s.tgz", target, ver)
+	}
+	legacyTarball := fmt.Sprintf("yuantongkang-modao-d2c-%s.tgz", ver)
+	var legacyURL string
 	for _, asset := range release.Assets {
 		switch asset.Name {
-		case expectedTarball:
-			tarballURL = asset.BrowserDownloadURL
+		case platformTarball:
+			if platformTarball != "" {
+				tarballURL = asset.BrowserDownloadURL
+				tarballName = asset.Name
+			}
+		case legacyTarball:
+			legacyURL = asset.BrowserDownloadURL
 		case "SHA256SUMS":
 			checksumsURL = asset.BrowserDownloadURL
 		}
 	}
-	return ver, release.HTMLURL, tarballURL, checksumsURL, nil
+	if tarballURL == "" && legacyURL != "" {
+		tarballURL = legacyURL
+		tarballName = legacyTarball
+	}
+	return ver, release.HTMLURL, tarballURL, tarballName, checksumsURL, nil
 }
 
 func isPackageManagerMethod(method Method) bool {
@@ -498,9 +516,16 @@ func CheckLatest(ctx context.Context, opts CheckOptions) (CheckResult, error) {
 		method = DetectMethod(exePath, opts.Getenv, opts.LookPath, opts.CurrentVersion)
 	}
 
-	var latest, source, releaseURL, tarballURL, checksumsURL string
+	var latest, source, releaseURL, tarballURL, tarballName, checksumsURL string
 	npmReady := false
 	var firstErr error
+	goos, goarch := opts.GOOS, opts.GOARCH
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
 
 	if isPackageManagerMethod(method) {
 		if ver, tb, err := fetchNPMVersion(ctx, client, opts.RegistryURL); err == nil {
@@ -508,15 +533,15 @@ func CheckLatest(ctx context.Context, opts CheckOptions) (CheckResult, error) {
 			releaseURL = "https://www.npmjs.com/package/" + PackageName
 		} else {
 			firstErr = err
-			if ghVer, ghURL, ghTB, ghSums, ghErr := fetchGitHubRelease(ctx, client, opts.GitHubAPIURL, ""); ghErr == nil {
-				latest, releaseURL, tarballURL, checksumsURL, source = ghVer, ghURL, ghTB, ghSums, "github"
+			if ghVer, ghURL, ghTB, ghTBName, ghSums, ghErr := fetchGitHubRelease(ctx, client, opts.GitHubAPIURL, "", goos, goarch); ghErr == nil {
+				latest, releaseURL, tarballURL, tarballName, checksumsURL, source = ghVer, ghURL, ghTB, ghTBName, ghSums, "github"
 			} else {
 				return CheckResult{}, fmt.Errorf("检查最新版本失败（npm：%v；GitHub：%v）", firstErr, ghErr)
 			}
 		}
 	} else {
-		if ghVer, ghURL, ghTB, ghSums, ghErr := fetchGitHubRelease(ctx, client, opts.GitHubAPIURL, ""); ghErr == nil {
-			latest, releaseURL, tarballURL, checksumsURL, source = ghVer, ghURL, ghTB, ghSums, "github"
+		if ghVer, ghURL, ghTB, ghTBName, ghSums, ghErr := fetchGitHubRelease(ctx, client, opts.GitHubAPIURL, "", goos, goarch); ghErr == nil {
+			latest, releaseURL, tarballURL, tarballName, checksumsURL, source = ghVer, ghURL, ghTB, ghTBName, ghSums, "github"
 		} else {
 			firstErr = ghErr
 			if ver, tb, err := fetchNPMVersion(ctx, client, opts.RegistryURL); err == nil {
@@ -552,6 +577,7 @@ func CheckLatest(ctx context.Context, opts CheckOptions) (CheckResult, error) {
 		CommandArgs:      cmdArgs,
 		ReleaseURL:       releaseURL,
 		TarballURL:       tarballURL,
+		TarballName:      tarballName,
 		ChecksumsURL:     checksumsURL,
 		DismissedVersion: prev.DismissedVersion,
 		CheckedAt:        now.Format(time.RFC3339),
@@ -576,18 +602,33 @@ func Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 		method = DetectMethod(exePath, opts.Getenv, opts.LookPath, opts.CurrentVersion)
 	}
 
+	goos := opts.GOOS
+	if goos == "" {
+		goos = opts.CheckOptions.GOOS
+	}
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := opts.GOARCH
+	if goarch == "" {
+		goarch = opts.CheckOptions.GOARCH
+	}
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+
 	targetVersion := strings.TrimPrefix(strings.TrimSpace(opts.TargetVersion), "v")
-	var source, releaseURL, tarballURL, checksumsURL string
+	var source, releaseURL, tarballURL, tarballName, checksumsURL string
 	if targetVersion != "" {
 		if _, ok := ParseSemver(targetVersion); !ok {
 			return ApplyResult{}, fmt.Errorf("目标版本号无效：%q", opts.TargetVersion)
 		}
 		if method == MethodGitHub {
-			ver, ghURL, ghTB, ghSums, err := fetchGitHubRelease(ctx, client, opts.GitHubAPIURL, targetVersion)
+			ver, ghURL, ghTB, ghTBName, ghSums, err := fetchGitHubRelease(ctx, client, opts.GitHubAPIURL, targetVersion, goos, goarch)
 			if err != nil {
 				return ApplyResult{}, err
 			}
-			targetVersion, releaseURL, tarballURL, checksumsURL, source = ver, ghURL, ghTB, ghSums, "github"
+			targetVersion, releaseURL, tarballURL, tarballName, checksumsURL, source = ver, ghURL, ghTB, ghTBName, ghSums, "github"
 		} else if isPackageManagerMethod(method) {
 			source = "npm"
 			releaseURL = "https://www.npmjs.com/package/" + PackageName
@@ -602,6 +643,8 @@ func Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 			RegistryURL:    opts.RegistryURL,
 			GitHubAPIURL:   opts.GitHubAPIURL,
 			ExecutablePath: opts.ExecutablePath,
+			GOOS:           goos,
+			GOARCH:         goarch,
 			HTTPClient:     client,
 			Now:            nowFn,
 			Getenv:         opts.Getenv,
@@ -617,6 +660,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 		source = checked.Source
 		releaseURL = checked.ReleaseURL
 		tarballURL = checked.TarballURL
+		tarballName = checked.TarballName
 		checksumsURL = checked.ChecksumsURL
 		if !opts.Force && !checked.UpdateAvailable {
 			return ApplyResult{
@@ -711,15 +755,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 			ReleaseURL:     releaseURL,
 		}, nil
 	}
-	goos := opts.GOOS
-	if goos == "" {
-		goos = runtime.GOOS
-	}
-	goarch := opts.GOARCH
-	if goarch == "" {
-		goarch = runtime.GOARCH
-	}
-	sum, err := downloadAndReplaceBinary(ctx, client, tarballURL, checksumsURL, targetVersion, exePath, goos, goarch)
+	sum, err := downloadAndReplaceBinary(ctx, client, tarballURL, tarballName, checksumsURL, targetVersion, exePath, goos, goarch)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -748,7 +784,7 @@ func defaultCommandRunner(ctx context.Context, name string, args []string) error
 	return cmd.Run()
 }
 
-func distBinaryEntry(goos, goarch string) (string, error) {
+func platformTarget(goos, goarch string) (string, error) {
 	var platform string
 	switch goos {
 	case "darwin":
@@ -769,15 +805,26 @@ func distBinaryEntry(goos, goarch string) (string, error) {
 	default:
 		return "", fmt.Errorf("暂不支持 %s/%s 的独立二进制自动更新", goos, goarch)
 	}
-	name := "modao-d2c"
-	if goos == "windows" {
-		name = "modao-d2c.exe"
-	}
 	target := platform + "-" + arch
 	if target == "win32-arm64" {
 		return "", fmt.Errorf("暂不支持 %s/%s 的独立二进制自动更新", goos, goarch)
 	}
-	return "package/dist/" + target + "/" + name, nil
+	return target, nil
+}
+
+func distBinaryEntries(goos, goarch string) ([]string, error) {
+	target, err := platformTarget(goos, goarch)
+	if err != nil {
+		return nil, err
+	}
+	name := "modao-d2c"
+	if goos == "windows" {
+		name = "modao-d2c.exe"
+	}
+	return []string{
+		"package/bin/" + name,
+		"package/dist/" + target + "/" + name,
+	}, nil
 }
 
 func downloadBytes(ctx context.Context, client *http.Client, rawURL string, limit int64) ([]byte, error) {
@@ -862,8 +909,8 @@ func extractTarballEntry(tgz []byte, entryPath string) ([]byte, error) {
 	return nil, fmt.Errorf("安装包中未找到 %s", entryPath)
 }
 
-func downloadAndReplaceBinary(ctx context.Context, client *http.Client, tarballURL, checksumsURL, targetVersion, exePath, goos, goarch string) (string, error) {
-	entryPath, err := distBinaryEntry(goos, goarch)
+func downloadAndReplaceBinary(ctx context.Context, client *http.Client, tarballURL, tarballName, checksumsURL, targetVersion, exePath, goos, goarch string) (string, error) {
+	entries, err := distBinaryEntries(goos, goarch)
 	if err != nil {
 		return "", err
 	}
@@ -871,7 +918,10 @@ func downloadAndReplaceBinary(ctx context.Context, client *http.Client, tarballU
 	if err != nil {
 		return "", fmt.Errorf("下载 SHA256SUMS 失败：%w", err)
 	}
-	archiveName := fmt.Sprintf("yuantongkang-modao-d2c-%s.tgz", targetVersion)
+	archiveName := strings.TrimSpace(tarballName)
+	if archiveName == "" {
+		archiveName = fmt.Sprintf("yuantongkang-modao-d2c-%s.tgz", targetVersion)
+	}
 	expectedSum, err := lookupExpectedSHA256(sumsRaw, archiveName)
 	if err != nil {
 		return "", err
@@ -885,9 +935,16 @@ func downloadAndReplaceBinary(ctx context.Context, client *http.Client, tarballU
 	if actualSum != expectedSum {
 		return "", fmt.Errorf("安装包 SHA-256 校验不匹配（预期 %s，实际 %s）", expectedSum, actualSum)
 	}
-	binaryBytes, err := extractTarballEntry(tgzRaw, entryPath)
-	if err != nil {
-		return "", err
+	var binaryBytes []byte
+	var extractErr error
+	for _, entryPath := range entries {
+		binaryBytes, extractErr = extractTarballEntry(tgzRaw, entryPath)
+		if extractErr == nil {
+			break
+		}
+	}
+	if extractErr != nil {
+		return "", extractErr
 	}
 	if err := replaceExecutable(exePath, binaryBytes, goos); err != nil {
 		return "", err

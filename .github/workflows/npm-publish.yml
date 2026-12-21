@@ -83,7 +83,7 @@ jobs:
           name: native-gl-darwin
           path: dist
       - run: SKIP_EXISTING_BINS=1 bash scripts/build-npm.sh
-      - name: Verify npm tarball installation
+      - name: Pack platform packages and verify installation
         run: |
           for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
             test -x "dist/$target/modao-d2c"
@@ -93,18 +93,27 @@ jobs:
           test -s dist/darwin-x64/native-gl/modao_gl.node
           test -s dist/darwin-x64/native-gl/render_worker.mjs
           mkdir -p "$RUNNER_TEMP/npm-package"
-          npm pack --pack-destination "$RUNNER_TEMP/npm-package"
-          tgz=$(printf '%s\n' "$RUNNER_TEMP"/npm-package/*.tgz)
-          test -f "$tgz"
+          node scripts/pack-npm.mjs --out-dir "$RUNNER_TEMP/npm-package"
+          version=$(node -p 'require("./package.json").version')
           for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
-            tar -tvzf "$tgz" "package/dist/$target/modao-d2c" | grep -q '^-rwx'
+            tgz="$RUNNER_TEMP/npm-package/yuantongkang-modao-d2c-${target}-${version}.tgz"
+            test -f "$tgz"
+            tar -tvzf "$tgz" "package/bin/modao-d2c" | grep -q '^-rwx'
           done
-          npm install --prefix "$RUNNER_TEMP/npm-smoke" --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/npm-package/*.tgz
+          test -f "$RUNNER_TEMP/npm-package/yuantongkang-modao-d2c-win32-x64-${version}.tgz"
+          main_tgz="$RUNNER_TEMP/npm-package/yuantongkang-modao-d2c-${version}.tgz"
+          test -f "$main_tgz"
+          (cd "$RUNNER_TEMP/npm-package" && sha256sum -c SHA256SUMS)
+          npm install --prefix "$RUNNER_TEMP/npm-smoke" --ignore-scripts --no-audit --no-fund --no-optional \
+            "$RUNNER_TEMP/npm-package/yuantongkang-modao-d2c-linux-x64-${version}.tgz" \
+            "$main_tgz"
           "$RUNNER_TEMP/npm-smoke/node_modules/.bin/modao-d2c" version
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: modao-d2c-npm
-          path: ${{ runner.temp }}/npm-package/*.tgz
+          path: |
+            ${{ runner.temp }}/npm-package/*.tgz
+            ${{ runner.temp }}/npm-package/SHA256SUMS
           if-no-files-found: error
 
   publish:
@@ -125,38 +134,43 @@ jobs:
         with:
           name: modao-d2c-npm
           path: ${{ runner.temp }}/npm-package
-      - name: 发布到 npm
+      - name: 发布平台包与主包到 npm
         run: |
-          tarballs=("$RUNNER_TEMP"/npm-package/*.tgz)
-          if [[ ${#tarballs[@]} -ne 1 || ! -f "${tarballs[0]}" ]]; then
-            echo '::error::发布目录必须恰好包含一个 npm tarball。'
+          shopt -s nullglob
+          platform_tarballs=("$RUNNER_TEMP"/npm-package/yuantongkang-modao-d2c-*-*.tgz)
+          if [[ ${#platform_tarballs[@]} -ne 5 ]]; then
+            echo "::error::预期 5 个平台包 tarball，实际 ${#platform_tarballs[@]} 个。"
             exit 1
           fi
-          npm publish "${tarballs[0]}" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+          for tgz in "${platform_tarballs[@]}"; do
+            npm publish "$tgz" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+          done
+          main_tarballs=("$RUNNER_TEMP"/npm-package/yuantongkang-modao-d2c-[0-9]*.tgz)
+          if [[ ${#main_tarballs[@]} -ne 1 || ! -f "${main_tarballs[0]}" ]]; then
+            echo '::error::发布目录必须恰好包含一个主包 npm tarball。'
+            exit 1
+          fi
+          npm publish "${main_tarballs[0]}" --access public --ignore-scripts --registry=https://registry.npmjs.org/
       - name: 触发 npmmirror 镜像同步
         continue-on-error: true
         run: |
-          pkg='@yuantongkang/modao-d2c'
-          tarballs=("$RUNNER_TEMP"/npm-package/*.tgz)
-          target_version=$(tar -xOzf "${tarballs[0]}" package/package.json | node -e 'const fs=require("node:fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).version)')
-          echo "Waiting for registry.npmjs.org to expose ${pkg}@${target_version} ..."
-          npm_ready=0
-          for i in $(seq 1 30); do
-            npm_ver=$(curl -fsS --max-time 15 -H 'Cache-Control: no-cache' "https://registry.npmjs.org/${pkg}/latest?t=$(date +%s)" | node -e 'const fs=require("node:fs"); try { console.log(JSON.parse(fs.readFileSync(0,"utf8")).version || ""); } catch {}' || true)
-            if [[ "$npm_ver" == "$target_version" ]]; then
-              echo "registry.npmjs.org ready: ${pkg}@${npm_ver}"
-              npm_ready=1
-              break
-            fi
-            sleep 10
+          main_tarballs=("$RUNNER_TEMP"/npm-package/yuantongkang-modao-d2c-[0-9]*.tgz)
+          target_version=$(tar -xOzf "${main_tarballs[0]}" package/package.json | node -e 'const fs=require("node:fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).version)')
+          pkgs=(
+            '@yuantongkang/modao-d2c-darwin-arm64'
+            '@yuantongkang/modao-d2c-darwin-x64'
+            '@yuantongkang/modao-d2c-linux-arm64'
+            '@yuantongkang/modao-d2c-linux-x64'
+            '@yuantongkang/modao-d2c-win32-x64'
+            '@yuantongkang/modao-d2c'
+          )
+          for pkg in "${pkgs[@]}"; do
+            sync_url="https://registry-direct.npmmirror.com/${pkg}/sync?sync_upstream=true"
+            echo "Triggering npmmirror sync for ${pkg}@${target_version} ..."
+            curl -fsS -X PUT "$sync_url" --max-time 20 || true
+            echo
           done
-          if [[ "$npm_ready" != "1" ]]; then
-            echo "::warning::registry.npmjs.org 在 300s 内尚未暴露 ${target_version}，仍尝试触发 npmmirror 同步"
-          fi
-          sync_url="https://registry-direct.npmmirror.com/${pkg}/sync?sync_upstream=true"
-          echo "Triggering npmmirror sync for ${pkg}@${target_version} ..."
-          resp=$(curl -fsS -X PUT "$sync_url" --max-time 20 || true)
-          echo "npmmirror sync response: ${resp}"
+          pkg='@yuantongkang/modao-d2c'
           for i in $(seq 1 20); do
             sleep 3
             mirror_ver=$(curl -fsS --max-time 10 -H 'Cache-Control: no-cache' "https://registry.npmmirror.com/${pkg}/latest?t=$(date +%s)" | node -e 'const fs=require("node:fs"); try { console.log(JSON.parse(fs.readFileSync(0,"utf8")).version || ""); } catch {}' || true)

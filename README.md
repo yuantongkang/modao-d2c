@@ -21,11 +21,18 @@
 
 ## 快速开始
 
-支持 macOS、Windows 和 Linux。可以下载独立程序放到 `PATH`，也可以通过 npm 安装（Node.js 22+）：
+支持 macOS、Windows 和 Linux。采用按平台拆分的分发方式（与 Bun 一致）：npm 主包仅包含轻量启动器，通过 `optionalDependencies`（`os`/`cpu` 过滤）只下载当前平台二进制；也可通过一键脚本零 Node 直接安装：
 
 ```sh
+# npm / pnpm / bun（推荐，Node.js 22+，按当前平台按需下载二进制）
 npm install -g @yuantongkang/modao-d2c
 modao-d2c version
+
+# macOS / Linux 一键安装（零 Node 依赖，自动校验 SHA-256）
+curl -fsSL https://raw.githubusercontent.com/yuantongkang/modao-d2c/main/scripts/install.sh | bash
+
+# Windows PowerShell 一键安装（零 Node 依赖，自动校验 SHA-256）
+irm https://raw.githubusercontent.com/yuantongkang/modao-d2c/main/scripts/install.ps1 | iex
 ```
 
 在墨刀中选中目标画板，复制有权访问的分享链接。以下示例使用 fish；Bash 或 Zsh 请把第一行改成 `url='…'`。
