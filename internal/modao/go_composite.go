@@ -34,11 +34,35 @@ func multiplyAlpha(img *image.NRGBA, mask *image.Alpha, opacity float64) {
 		}
 	}
 	for y := 0; y < img.Rect.Dy(); y++ {
-		if opacity == 1 && mask != nil && mask.Rect.Min == (image.Point{}) && img.Rect.Dx() == mask.Rect.Dx() && y < mask.Rect.Dy() {
-			row := mask.Pix[y*mask.Stride:][:mask.Rect.Dx()]
-			if len(row) > 0 && row[0] == 255 && bytes.Equal(row[1:], row[:len(row)-1]) {
+		if mask != nil && mask.Rect.Min == (image.Point{}) && img.Rect.Dx() == mask.Rect.Dx() && y < mask.Rect.Dy() {
+			mRow := mask.Pix[y*mask.Stride : y*mask.Stride+mask.Rect.Dx()]
+			if opacity == 1 && len(mRow) > 0 && mRow[0] == 255 && bytes.Equal(mRow[1:], mRow[:len(mRow)-1]) {
 				continue
 			}
+			dRow := img.Pix[y*img.Stride : y*img.Stride+4*img.Rect.Dx()]
+			if opacity == 1 {
+				for x, m := range mRow {
+					if m == 255 {
+						continue
+					}
+					idx := 4*x + 3
+					if m == 0 {
+						dRow[idx] = 0
+						continue
+					}
+					dRow[idx] = byte(div255Round(int(dRow[idx]) * int(m)))
+				}
+			} else {
+				for x, m := range mRow {
+					idx := 4*x + 3
+					if m == 0 {
+						dRow[idx] = 0
+						continue
+					}
+					dRow[idx] = paintClampByte((float64(dRow[idx]) * opacity) * (float64(m) / 255))
+				}
+			}
+			continue
 		}
 		for x := 0; x < img.Rect.Dx(); x++ {
 			index := y*img.Stride + 4*x + 3
@@ -152,6 +176,9 @@ func instanceChild(base *KiwiNode, overrides []*KiwiNode) (*KiwiNode, []*KiwiNod
 		}
 		if override.Effects != nil {
 			child.Effects = override.Effects
+		}
+		if override.ArcData != nil {
+			child.ArcData = override.ArcData
 		}
 	}
 	return child, nested
@@ -764,7 +791,7 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 		// 矩阵已对齐整数落点，分数偏移由子层在栅格化时消化。
 		textBackdrop := child.Type == "TEXT" && len(child.Effects) == 0
 		gradientBackdrop := child.Type == "FRAME" && child.FrameMaskDisabled && len(child.FillPaints) == 1 && child.FillPaints[0].Type == "GRADIENT_LINEAR" && !hasForegroundEffect(child.Effects)
-		if (child.Type == "GROUP" || textBackdrop || gradientBackdrop) && active == nil && !child.Mask && child.EffectiveOpacity() == 1 && !childWindow.canvas.Empty() {
+		if (child.Type == "GROUP" || textBackdrop || gradientBackdrop) && active == nil && !child.Mask && isNormalBlendMode(child.BlendMode) && child.EffectiveOpacity() == 1 && !childWindow.canvas.Empty() {
 			childWindow.backdrop = dst
 			childWindow.backdropOrigin = window.canvas.Min.Sub(childWindow.canvas.Min)
 		}
@@ -850,7 +877,7 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 				return err
 			}
 		}
-		drawLayerClipped(dst, part, transform, active, window.clip)
+		drawLayerBlended(dst, part, transform, active, window.clip, child.BlendMode, scene.pool)
 		scene.pool.releaseNRGBA(part)
 	}
 	return nil

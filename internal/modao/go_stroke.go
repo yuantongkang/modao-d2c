@@ -81,8 +81,11 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 	if len(node.StrokeGeometry) == 1 {
 		return scene.pathMask(ctx, node, node.StrokeGeometry[0])
 	}
-	if len(node.StrokeGeometry) > 1 || (mask != nil && len(node.DashPattern) > 0) {
-		return nil, 0, 0, fmt.Errorf("%w：多路径或闭合形状虚线描边", ErrGoRenderUnsupported)
+	if len(node.StrokeGeometry) > 1 {
+		return scene.combinePathMasks(ctx, node, node.StrokeGeometry)
+	}
+	if mask != nil && len(node.DashPattern) > 0 {
+		return nil, 0, 0, fmt.Errorf("%w：闭合形状虚线描边", ErrGoRenderUnsupported)
 	}
 	weight := node.StrokeWeight
 	if !node.HasStrokeWeight && weight == 0 {
@@ -92,9 +95,9 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 		return nil, 0, 0, errors.New("描边宽度无效")
 	}
 	if mask != nil {
-		border := scene.pool.allocAlpha(mask.Bounds())
 		w, h := mask.Rect.Dx(), mask.Rect.Dy()
 		if node.BorderLeft != node.BorderRight || node.BorderTop != node.BorderBottom || node.BorderTop != node.BorderLeft {
+			border := scene.pool.allocAlpha(mask.Bounds())
 			for row := 0; row < h; row++ {
 				if err := ctx.Err(); err != nil {
 					scene.pool.releaseAlpha(border)
@@ -113,21 +116,35 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 			}
 			return border, left, top, nil
 		}
+		if border, sx, sy, ok, err := scene.analyticStrokeMask(ctx, node, mask, left, top, weight); err != nil {
+			return nil, 0, 0, err
+		} else if ok {
+			return border, sx, sy, nil
+		}
+		border := scene.pool.allocAlpha(mask.Bounds())
 		distance := max(1, int(math.Round(weight*scene.scale)))
 		if node.StrokeAlign == "CENTER" {
 			distance = max(1, int(math.Round(weight*scene.scale/2)))
 		}
-		for y := 0; y < mask.Rect.Dy(); y++ {
+		stride := mask.Stride
+		for y := 0; y < h; y++ {
 			if err := ctx.Err(); err != nil {
+				scene.pool.releaseAlpha(border)
 				return nil, 0, 0, err
 			}
-			for x := 0; x < mask.Rect.Dx(); x++ {
-				coverage := mask.AlphaAt(x, y).A
+			mRow := mask.Pix[y*stride : y*stride+w]
+			bRow := border.Pix[y*border.Stride : y*border.Stride+w]
+			topRow := y - distance
+			botRow := y + distance
+			for x, coverage := range mRow {
 				if coverage == 0 {
 					continue
 				}
-				inner := min(mask.AlphaAt(x-distance, y).A, mask.AlphaAt(x+distance, y).A, mask.AlphaAt(x, y-distance).A, mask.AlphaAt(x, y+distance).A)
-				border.Pix[y*border.Stride+x] = coverage - min(coverage, inner)
+				var inner byte
+				if x >= distance && x+distance < w && topRow >= 0 && botRow < h {
+					inner = min(mRow[x-distance], mRow[x+distance], mask.Pix[topRow*stride+x], mask.Pix[botRow*stride+x])
+				}
+				bRow[x] = coverage - min(coverage, inner)
 			}
 		}
 		return border, left, top, nil
@@ -242,4 +259,162 @@ func dashedEdges(ctx context.Context, edges []pathEdge, pattern []float64) ([]pa
 		}
 	}
 	return result, nil
+}
+
+func isAnalyticStrokeShape(node *KiwiNode) bool {
+	if node == nil || node.Size == nil {
+		return false
+	}
+	switch node.Type {
+	case "RECTANGLE", "ROUNDED_RECTANGLE":
+		return len(node.FillGeometry) == 0
+	case "FRAME", "INSTANCE", "SYMBOL", "COMPONENT", "SECTION":
+		return true
+	case "ELLIPSE":
+		return len(node.FillGeometry) == 0 && !hasActiveArcData(node.ArcData)
+	default:
+		return false
+	}
+}
+
+func offsetCornerRadius(r, delta float64) float64 {
+	if delta > 0 {
+		if r > 0 {
+			return r + delta
+		}
+		return 0
+	}
+	return max(0.0, r+delta)
+}
+
+func buildOffsetShapeMask(ctx context.Context, node *KiwiNode, expandLogical, scale float64, pool *pixelPool) (*image.Alpha, error) {
+	newW := node.Size.X + 2*expandLogical
+	newH := node.Size.Y + 2*expandLogical
+	if newW <= 1e-6 || newH <= 1e-6 {
+		return nil, nil
+	}
+	shifted := *node
+	shifted.Size = &KiwiVec2{X: newW, Y: newH}
+	if node.Type != "ELLIPSE" {
+		shifted.CornerRadius = offsetCornerRadius(node.CornerRadius, expandLogical)
+		if node.HasCornerTopLeft {
+			shifted.CornerTopLeft = offsetCornerRadius(node.CornerTopLeft, expandLogical)
+		}
+		if node.HasCornerTopRight {
+			shifted.CornerTopRight = offsetCornerRadius(node.CornerTopRight, expandLogical)
+		}
+		if node.HasCornerBottomLeft {
+			shifted.CornerBottomLeft = offsetCornerRadius(node.CornerBottomLeft, expandLogical)
+		}
+		if node.HasCornerBottomRight {
+			shifted.CornerBottomRight = offsetCornerRadius(node.CornerBottomRight, expandLogical)
+		}
+	}
+	return shapeMaskPool(ctx, &shifted, scale, pool)
+}
+
+// analyticStrokeMask 对矩形、圆角矩形、画框与椭圆按解析几何计算精确的 INSIDE/CENTER/OUTSIDE 描边蒙版，
+// 避免四邻域腐蚀在圆角和椭圆上产生八边形切角，并支持向外扩展的 CENTER 与 OUTSIDE 描边。
+func (scene *kiwiScene) analyticStrokeMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top, weight float64) (*image.Alpha, float64, float64, bool, error) {
+	if !isAnalyticStrokeShape(node) {
+		return nil, 0, 0, false, nil
+	}
+	align := node.StrokeAlign
+	if align == "" {
+		align = "INSIDE"
+	}
+	if align != "INSIDE" && align != "CENTER" && align != "OUTSIDE" {
+		return nil, 0, 0, false, nil
+	}
+	var outer, inner *image.Alpha
+	var releaseOuter, releaseInner bool
+	var outLeft, outTop float64
+	var err error
+	switch align {
+	case "INSIDE":
+		outer = mask
+		outLeft, outTop = left, top
+		inner, err = buildOffsetShapeMask(ctx, node, -weight, scene.scale, scene.pool)
+		if err != nil {
+			return nil, 0, 0, false, err
+		}
+		releaseInner = inner != nil
+	case "CENTER":
+		hw := weight / 2
+		outLeft, outTop = left-hw, top-hw
+		outer, err = buildOffsetShapeMask(ctx, node, hw, scene.scale, scene.pool)
+		if err != nil {
+			return nil, 0, 0, false, err
+		}
+		if outer == nil {
+			return nil, 0, 0, false, nil
+		}
+		releaseOuter = true
+		inner, err = buildOffsetShapeMask(ctx, node, -hw, scene.scale, scene.pool)
+		if err != nil {
+			scene.pool.releaseAlpha(outer)
+			return nil, 0, 0, false, err
+		}
+		releaseInner = inner != nil
+	case "OUTSIDE":
+		outLeft, outTop = left-weight, top-weight
+		outer, err = buildOffsetShapeMask(ctx, node, weight, scene.scale, scene.pool)
+		if err != nil {
+			return nil, 0, 0, false, err
+		}
+		if outer == nil {
+			return nil, 0, 0, false, nil
+		}
+		releaseOuter = true
+		inner = mask
+	}
+	defer func() {
+		if releaseOuter {
+			scene.pool.releaseAlpha(outer)
+		}
+		if releaseInner {
+			scene.pool.releaseAlpha(inner)
+		}
+	}()
+	border := scene.pool.allocAlpha(outer.Bounds())
+	if inner == nil {
+		copy(border.Pix, outer.Pix)
+		return border, outLeft, outTop, true, nil
+	}
+	offX := int(math.Round(weight * scene.scale))
+	offY := offX
+	ow, oh := outer.Rect.Dx(), outer.Rect.Dy()
+	iw, ih := inner.Rect.Dx(), inner.Rect.Dy()
+	for y := 0; y < oh; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				scene.pool.releaseAlpha(border)
+				return nil, 0, 0, false, err
+			}
+		}
+		oRow := outer.Pix[y*outer.Stride : y*outer.Stride+ow]
+		bRow := border.Pix[y*border.Stride : y*border.Stride+ow]
+		iy := y - offY
+		if iy < 0 || iy >= ih {
+			copy(bRow, oRow)
+			continue
+		}
+		iRow := inner.Pix[iy*inner.Stride : iy*inner.Stride+iw]
+		for x, oa := range oRow {
+			if oa == 0 {
+				continue
+			}
+			ix := x - offX
+			if ix >= 0 && ix < iw {
+				ia := iRow[ix]
+				if ia >= oa {
+					continue
+				}
+				bRow[x] = oa - ia
+			} else {
+				bRow[x] = oa
+			}
+		}
+	}
+	return border, outLeft, outTop, true, nil
 }

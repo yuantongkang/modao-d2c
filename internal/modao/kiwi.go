@@ -93,6 +93,7 @@ type KiwiSchema struct {
 	tTextData       *kiwiTypeDef
 	tSymbolData     *kiwiTypeDef
 	tExportSettings *kiwiTypeDef
+	tArcData        *kiwiTypeDef
 	tBlob           *kiwiTypeDef
 }
 
@@ -433,6 +434,7 @@ func ParseKiwiBinarySchema(raw []byte) (*KiwiSchema, error) {
 		tTextData:       byName["TextData"],
 		tSymbolData:     byName["SymbolData"],
 		tExportSettings: byName["ExportSettings"],
+		tArcData:        byName["ArcData"],
 		tBlob:           byName["Blob"],
 	}
 	return schema, nil
@@ -798,6 +800,12 @@ type KiwiSymbolData struct {
 	UniformScaleFactor float64     `json:"uniformScaleFactor,omitempty"`
 }
 
+type KiwiArcData struct {
+	StartingAngle float64 `json:"startingAngle"`
+	EndingAngle   float64 `json:"endingAngle"`
+	InnerRadius   float64 `json:"innerRadius"`
+}
+
 type KiwiExportSettings struct {
 	Suffix          string  `json:"suffix,omitempty"`
 	ImageType       string  `json:"imageType,omitempty"`
@@ -838,23 +846,25 @@ type KiwiNode struct {
 	Count             int32
 	StarInnerScale    float64
 	BooleanOperation  string
+	ArcData           *KiwiArcData
 
-	CornerRadius             float64
-	HasCornerRadius          bool
-	CornerTopLeft            float64
-	HasCornerTopLeft         bool
-	CornerTopRight           float64
-	HasCornerTopRight        bool
-	CornerBottomLeft         float64
-	HasCornerBottomLeft      bool
-	CornerBottomRight        float64
-	HasCornerBottomRight     bool
-	CornerIndependent        bool
-	CornerToolIndependent    bool
-	HorizontalConstraint     string
-	VerticalConstraint       string
-	ScrollBehavior           string
-	ScrollDirection          string
+	CornerRadius          float64
+	CornerSmoothing       float64
+	HasCornerRadius       bool
+	CornerTopLeft         float64
+	HasCornerTopLeft      bool
+	CornerTopRight        float64
+	HasCornerTopRight     bool
+	CornerBottomLeft      float64
+	HasCornerBottomLeft   bool
+	CornerBottomRight     float64
+	HasCornerBottomRight  bool
+	CornerIndependent     bool
+	CornerToolIndependent bool
+	HorizontalConstraint  string
+	VerticalConstraint    string
+	ScrollBehavior        string
+	ScrollDirection       string
 
 	FillPaints       []KiwiPaint
 	StrokePaints     []KiwiPaint
@@ -923,8 +933,8 @@ type KiwiNode struct {
 	SymbolData        *KiwiSymbolData
 	DerivedSymbolData []*KiwiNode
 	ExportSettings    []KiwiExportSettings
-	InheritFillStyle KiwiGUID
-	InheritTextStyle KiwiGUID
+	InheritFillStyle  KiwiGUID
+	InheritTextStyle  KiwiGUID
 }
 
 func (n *KiwiNode) ID() string {
@@ -2129,6 +2139,54 @@ func (s *KiwiSchema) decodeExportSettings(bb *KiwiByteBuffer) (KiwiExportSetting
 	}
 }
 
+func (s *KiwiSchema) decodeArcData(bb *KiwiByteBuffer) (KiwiArcData, error) {
+	def := s.tArcData
+	var arc KiwiArcData
+	if def != nil && def.Kind == kiwiKindStruct {
+		for i := range def.Fields {
+			fv, err := bb.ReadVarFloat()
+			if err != nil {
+				return arc, err
+			}
+			switch def.Fields[i].Name {
+			case "startingAngle":
+				arc.StartingAngle = float64(fv)
+			case "endingAngle":
+				arc.EndingAngle = float64(fv)
+			case "innerRadius":
+				arc.InnerRadius = float64(fv)
+			}
+		}
+		return arc, nil
+	}
+	for {
+		id, err := bb.ReadVarUint()
+		if err != nil || id == 0 {
+			return arc, err
+		}
+		f := def.fieldByVal(id)
+		if f == nil {
+			return arc, fmt.Errorf("ArcData 未知字段 %d", id)
+		}
+		switch f.Name {
+		case "startingAngle":
+			fv, e := bb.ReadVarFloat()
+			arc.StartingAngle, err = float64(fv), e
+		case "endingAngle":
+			fv, e := bb.ReadVarFloat()
+			arc.EndingAngle, err = float64(fv), e
+		case "innerRadius":
+			fv, e := bb.ReadVarFloat()
+			arc.InnerRadius, err = float64(fv), e
+		default:
+			err = s.skipField(bb, f)
+		}
+		if err != nil {
+			return arc, err
+		}
+	}
+}
+
 func (s *KiwiSchema) decodeGUIDPath(bb *KiwiByteBuffer) ([]KiwiGUID, error) {
 	def := s.ByName["GUIDPath"]
 	var out []KiwiGUID
@@ -2206,11 +2264,17 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 			node.Size, err = &v, e
 		case "booleanOperation":
 			node.BooleanOperation, err = s.readEnum(bb, f.Type)
+		case "arcData":
+			arc, e := s.decodeArcData(bb)
+			node.ArcData, err = &arc, e
 		case "blendMode":
 			node.BlendMode, err = s.readEnum(bb, f.Type)
 		case "cornerRadius":
 			fv, e := bb.ReadVarFloat()
 			node.CornerRadius, node.HasCornerRadius, err = float64(fv), true, e
+		case "cornerSmoothing":
+			fv, e := bb.ReadVarFloat()
+			node.CornerSmoothing, err = float64(fv), e
 		case "rectangleTopLeftCornerRadius":
 			fv, e := bb.ReadVarFloat()
 			node.CornerTopLeft, node.HasCornerTopLeft, err = float64(fv), true, e

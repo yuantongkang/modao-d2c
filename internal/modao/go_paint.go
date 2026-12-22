@@ -255,41 +255,55 @@ func paintKiwiMaskPool(ctx context.Context, node *KiwiNode, mask *image.Alpha, l
 		}
 		return result, nil
 	}
-	for y := 0; y < height; y++ {
-		if y&63 == 0 {
-			if err := ctx.Err(); err != nil {
-				pool.releaseNRGBA(result)
-				return nil, err
+	renderMultiRows := func(start, end int) error {
+		for y := start; y < end; y++ {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
-		}
-		localY := (float64(y)+0.5)/scale + top
-		maskRow := mask.Pix[y*mask.Stride : y*mask.Stride+width]
-		dstRow := result.Pix[y*result.Stride : y*result.Stride+4*width]
-		for x, cov := range maskRow {
-			if cov == 0 {
-				continue
-			}
-			maskAlpha := float64(cov) / 255
-			localX := (float64(x)+0.5)/scale + left
-			for _, source := range paints {
-				red, green, blue, alpha := source.sample(localX, localY)
-				if alpha <= 0 {
+			localY := (float64(y)+0.5)/scale + top
+			maskRow := mask.Pix[y*mask.Stride : y*mask.Stride+width]
+			dstRow := result.Pix[y*result.Stride : y*result.Stride+4*width]
+			for x, cov := range maskRow {
+				if cov == 0 {
 					continue
 				}
-				blendNRGBA(result, x, y, red, green, blue, alpha)
+				maskAlpha := float64(cov) / 255
+				localX := (float64(x)+0.5)/scale + left
+				i := 4 * x
+				dstPixel := dstRow[i : i+4]
+				for _, source := range paints {
+					red, green, blue, alpha := source.sample(localX, localY)
+					if alpha <= 0 {
+						continue
+					}
+					blendNRGBAMode(dstPixel, red, green, blue, alpha, source.blendMode)
+				}
+				dstRow[i+3] = paintClampByte(float64(dstRow[i+3]) * maskAlpha * layerOpacity)
 			}
-			i := 4 * x
-			dstRow[i+3] = paintClampByte(float64(dstRow[i+3]) * maskAlpha * layerOpacity)
 		}
+		return nil
+	}
+	var err error
+	if width*height >= 64<<10 {
+		err = parallelRanges(height, renderMultiRows)
+	} else {
+		err = renderMultiRows(0, height)
+	}
+	if err != nil {
+		pool.releaseNRGBA(result)
+		return nil, err
 	}
 	return result, nil
 }
 
 type fillSource struct {
-	kind  string
-	color color.NRGBA
-	ramp  *paintRamp
-	alpha float64
+	kind      string
+	blendMode string
+	color     color.NRGBA
+	ramp      *paintRamp
+	alpha     float64
 }
 
 func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
@@ -301,7 +315,7 @@ func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
 	if blendMode == "" {
 		blendMode = "NORMAL"
 	}
-	if blendMode != "NORMAL" {
+	if !isSupportedBlendMode(blendMode) {
 		return fillSource{}, fmt.Errorf("%w：暂不支持混合模式 %s", ErrGoRenderUnsupported, blendMode)
 	}
 	opacity := 1.0
@@ -312,8 +326,9 @@ func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
 		return fillSource{}, errors.New("填充透明度必须在 0 到 1 之间")
 	}
 	source := fillSource{
-		kind:  kind,
-		alpha: opacity,
+		kind:      kind,
+		blendMode: blendMode,
+		alpha:     opacity,
 	}
 	switch kind {
 	case "SOLID":
@@ -331,7 +346,7 @@ func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
 			}
 		}
 		return source, nil
-	case "GRADIENT_LINEAR", "GRADIENT_RADIAL":
+	case "GRADIENT_LINEAR", "GRADIENT_RADIAL", "GRADIENT_ANGULAR", "GRADIENT_DIAMOND":
 		if node.Size == nil || !paintFinite(node.Size.X) || !paintFinite(node.Size.Y) || node.Size.X <= 0 || node.Size.Y <= 0 {
 			return fillSource{}, errors.New("渐变填充需要有效图层尺寸")
 		}
@@ -401,9 +416,20 @@ func (source fillSource) sample(x, y float64) (float64, float64, float64, float6
 	}
 	matrix := source.ramp.matrix
 	position := x*matrix.M00 + y*matrix.M01 + matrix.M02
-	if source.kind == "GRADIENT_RADIAL" {
+	switch source.kind {
+	case "GRADIENT_RADIAL":
 		vertical := x*matrix.M10 + y*matrix.M11 + matrix.M12
 		position = 2 * math.Hypot(position-0.5, vertical-0.5)
+	case "GRADIENT_ANGULAR":
+		vertical := x*matrix.M10 + y*matrix.M11 + matrix.M12
+		angle := math.Atan2(vertical-0.5, position-0.5)
+		if angle < 0 {
+			angle += 2 * math.Pi
+		}
+		position = angle / (2 * math.Pi)
+	case "GRADIENT_DIAMOND":
+		vertical := x*matrix.M10 + y*matrix.M11 + matrix.M12
+		position = 2 * (math.Abs(position-0.5) + math.Abs(vertical-0.5))
 	}
 	red, green, blue, alpha := interpolateStops(source.ramp.stops, position)
 	return red, green, blue, alpha * source.alpha

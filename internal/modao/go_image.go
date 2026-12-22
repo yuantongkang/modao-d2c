@@ -190,7 +190,7 @@ func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint Kiw
 	if blendMode == "" {
 		blendMode = "NORMAL"
 	}
-	if blendMode != "NORMAL" {
+	if !isSupportedBlendMode(blendMode) {
 		return nil, fmt.Errorf("%w：图片填充混合模式 %s", ErrGoRenderUnsupported, blendMode)
 	}
 	if paint.Image == nil {

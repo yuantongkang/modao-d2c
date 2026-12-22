@@ -161,7 +161,7 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 	defer func() { scene.pool.releaseNRGBA(pixels) }()
 	if window.supersampled {
 		down := downsampleText2(pixels)
-		releaseNRGBA(pixels)
+		scene.pool.releaseNRGBA(pixels)
 		pixels = down
 	}
 	if matrix := root.Transform; matrix != nil && (matrix.M00 != 1 || matrix.M01 != 0 || matrix.M10 != 0 || matrix.M11 != 1) {
@@ -170,7 +170,7 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		if rotErr != nil {
 			return rotErr
 		}
-		releaseNRGBA(pixels)
+		scene.pool.releaseNRGBA(pixels)
 		pixels, minX, minY = rotated, rx, ry
 		left, top = matrix.M00*left+matrix.M01*top+minX/scale, matrix.M10*left+matrix.M11*top+minY/scale
 	}
@@ -254,7 +254,7 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 	if depth > 64 || scene.incNodes(1) > 16384 || !node.IsVisible() || node.InternalOnly || node.IsStateGroup {
 		return nil, 0, 0, fmt.Errorf("%w：图层结构、可见性或嵌套深度", ErrGoRenderUnsupported)
 	}
-	if node.BlendMode != "" && node.BlendMode != "NORMAL" && node.BlendMode != "PASS_THROUGH" {
+	if !isSupportedBlendMode(node.BlendMode) {
 		return nil, 0, 0, fmt.Errorf("%w：混合模式 %s", ErrGoRenderUnsupported, node.BlendMode)
 	}
 	// 热守护进程中的文档由多个请求共享，样式合并只在副本上执行。
@@ -306,8 +306,45 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 		if len(local.BackgroundPaints) == 0 {
 			local.BackgroundPaints = master.BackgroundPaints
 		}
+		if len(local.StrokePaints) == 0 {
+			local.StrokePaints = master.StrokePaints
+		}
+		if !local.HasStrokeWeight && master.HasStrokeWeight {
+			local.StrokeWeight, local.HasStrokeWeight = master.StrokeWeight, true
+		}
+		if local.StrokeAlign == "" {
+			local.StrokeAlign = master.StrokeAlign
+		}
+		if local.StrokeCap == "" {
+			local.StrokeCap = master.StrokeCap
+		}
+		if local.StrokeJoin == "" {
+			local.StrokeJoin = master.StrokeJoin
+		}
+		if len(local.DashPattern) == 0 {
+			local.DashPattern = master.DashPattern
+		}
+		if !local.BorderIndep && local.BorderTop == 0 && local.BorderBottom == 0 && local.BorderLeft == 0 && local.BorderRight == 0 {
+			local.BorderIndep = master.BorderIndep
+			local.BorderTop, local.BorderBottom = master.BorderTop, master.BorderBottom
+			local.BorderLeft, local.BorderRight = master.BorderLeft, master.BorderRight
+		}
 		if !local.HasCornerRadius {
 			local.CornerRadius = master.CornerRadius
+		}
+		if !local.CornerIndependent && !local.CornerToolIndependent && !local.HasCornerTopLeft && !local.HasCornerTopRight && !local.HasCornerBottomLeft && !local.HasCornerBottomRight {
+			local.CornerIndependent = master.CornerIndependent
+			local.CornerToolIndependent = master.CornerToolIndependent
+			local.CornerTopLeft, local.HasCornerTopLeft = master.CornerTopLeft, master.HasCornerTopLeft
+			local.CornerTopRight, local.HasCornerTopRight = master.CornerTopRight, master.HasCornerTopRight
+			local.CornerBottomLeft, local.HasCornerBottomLeft = master.CornerBottomLeft, master.HasCornerBottomLeft
+			local.CornerBottomRight, local.HasCornerBottomRight = master.CornerBottomRight, master.HasCornerBottomRight
+		}
+		if local.ArcData == nil {
+			local.ArcData = master.ArcData
+		}
+		if len(local.Effects) == 0 {
+			local.Effects = master.Effects
 		}
 		if !local.HasFrameMask {
 			local.FrameMaskDisabled = master.FrameMaskDisabled
@@ -421,7 +458,23 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 				pixels, left, top = stroke, sx, sy
 			} else {
 				pos := image.Pt(int(math.Round((sx-left)*scene.scale)), int(math.Round((sy-top)*scene.scale)))
-				compositePixels(pixels, stroke, stroke.Rect.Add(pos))
+				strokeRect := stroke.Rect.Add(pos)
+				union := pixels.Rect.Union(strokeRect)
+				if union != pixels.Rect {
+					if union.Dx() > 32768 || union.Dy() > 32768 || union.Dx()*union.Dy() > maxRasterPixels {
+						scene.pool.releaseNRGBA(stroke)
+						scene.pool.releaseNRGBA(pixels)
+						return nil, 0, 0, fmt.Errorf("%w：描边外扩画布过大", ErrGoRenderUnsupported)
+					}
+					expanded := scene.pool.allocNRGBA(image.Rect(0, 0, union.Dx(), union.Dy()))
+					copyNRGBARect(expanded, pixels, pixels.Rect.Sub(union.Min), pixels.Rect.Min)
+					scene.pool.releaseNRGBA(pixels)
+					pixels = expanded
+					left += float64(union.Min.X) / scene.scale
+					top += float64(union.Min.Y) / scene.scale
+					strokeRect = strokeRect.Sub(union.Min)
+				}
+				compositePixels(pixels, stroke, strokeRect)
 				scene.pool.releaseNRGBA(stroke)
 			}
 		}
@@ -433,7 +486,7 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 	if pixels == nil {
 		return nil, 0, 0, fmt.Errorf("%w：没有可绘制的内容", ErrGoRenderUnsupported)
 	}
-	if hasForegroundEffect(node.Effects) {
+	if hasForegroundEffect(local.Effects) {
 		prevPixels := pixels
 		if innerShadow {
 			if groupOutline != nil {
@@ -446,7 +499,7 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 			window.canvas = window.canvas.Sub(origin)
 			pixels, err = scene.blurForeground(ctx, pixels, &local, window)
 		} else {
-			pixels, err = applyGoEffects(ctx, pixels, node.Effects, scene.scale)
+			pixels, err = applyGoEffects(ctx, pixels, local.Effects, scene.scale)
 		}
 		if pixels != prevPixels {
 			scene.pool.releaseNRGBA(prevPixels)
@@ -534,8 +587,11 @@ func (scene *kiwiScene) fill(ctx context.Context, node *KiwiNode, mask *image.Al
 		}
 		if result == nil {
 			result = part
-		} else {
+		} else if isNormalBlendMode(paint.BlendMode) {
 			compositePixels(result, part, result.Rect)
+			scene.pool.releaseNRGBA(part)
+		} else {
+			compositeBlendedPixelsClipped(result, part, nil, result.Rect, image.Rectangle{}, paint.BlendMode)
 			scene.pool.releaseNRGBA(part)
 		}
 	}
@@ -553,6 +609,60 @@ func (scene *kiwiScene) pathMask(ctx context.Context, node *KiwiNode, ref KiwiPa
 	return rasterPathAt(ctx, scene.doc.Blobs[ref.BlobIndex], ref.WindingRule, scene.scale, pathPoint{x, y})
 }
 
+func (scene *kiwiScene) combinePathMasks(ctx context.Context, node *KiwiNode, refs []KiwiPathRef) (*image.Alpha, float64, float64, error) {
+	if len(refs) == 1 {
+		return scene.pathMask(ctx, node, refs[0])
+	}
+	if len(refs) > 128 {
+		return nil, 0, 0, fmt.Errorf("%w：路径数量过多", ErrGoRenderUnsupported)
+	}
+	type partMask struct {
+		mask *image.Alpha
+		x    float64
+		y    float64
+	}
+	parts := make([]partMask, 0, len(refs))
+	releaseParts := func() {
+		for _, p := range parts {
+			scene.pool.releaseAlpha(p.mask)
+		}
+	}
+	var minX, minY, maxX, maxY float64
+	for i, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			releaseParts()
+			return nil, 0, 0, err
+		}
+		m, lx, ly, err := scene.pathMask(ctx, node, ref)
+		if err != nil {
+			releaseParts()
+			return nil, 0, 0, err
+		}
+		parts = append(parts, partMask{mask: m, x: lx, y: ly})
+		rx := lx + float64(m.Rect.Dx())/scene.scale
+		ry := ly + float64(m.Rect.Dy())/scene.scale
+		if i == 0 {
+			minX, minY, maxX, maxY = lx, ly, rx, ry
+		} else {
+			minX, minY = min(minX, lx), min(minY, ly)
+			maxX, maxY = max(maxX, rx), max(maxY, ry)
+		}
+	}
+	width := int(math.Ceil((maxX - minX) * scene.scale))
+	height := int(math.Ceil((maxY - minY) * scene.scale))
+	if width <= 0 || height <= 0 || width > 32768 || height > 32768 || width*height > maxRasterPixels {
+		releaseParts()
+		return nil, 0, 0, fmt.Errorf("%w：组合路径画布超出限制", ErrGoRenderUnsupported)
+	}
+	combined := scene.pool.allocAlpha(image.Rect(0, 0, width, height))
+	for _, p := range parts {
+		off := image.Pt(int(math.Round((p.x-minX)*scene.scale)), int(math.Round((p.y-minY)*scene.scale)))
+		compositeAlphaOver(combined, p.mask, p.mask.Rect.Add(off))
+	}
+	releaseParts()
+	return combined, minX, minY, nil
+}
+
 func (scene *kiwiScene) mask(ctx context.Context, node *KiwiNode) (*image.Alpha, float64, float64, error) {
 	paths := node.FillGeometry
 	if node.Type == "FRAME" || node.Type == "INSTANCE" || node.Type == "SYMBOL" || node.Type == "GROUP" {
@@ -561,8 +671,11 @@ func (scene *kiwiScene) mask(ctx context.Context, node *KiwiNode) (*image.Alpha,
 	if len(paths) == 1 {
 		return scene.pathMask(ctx, node, paths[0])
 	}
-	if len(paths) > 1 || node.Size == nil {
-		return nil, 0, 0, fmt.Errorf("%w：多条路径或缺少尺寸", ErrGoRenderUnsupported)
+	if len(paths) > 1 {
+		return scene.combinePathMasks(ctx, node, paths)
+	}
+	if node.Size == nil {
+		return nil, 0, 0, fmt.Errorf("%w：缺少尺寸", ErrGoRenderUnsupported)
 	}
 	switch node.Type {
 	case "REGULAR_POLYGON", "STAR":
@@ -700,12 +813,28 @@ func shapeMaskPool(ctx context.Context, node *KiwiNode, scale float64, pool *pix
 	}
 	mask := pool.allocAlpha(image.Rect(0, 0, int(math.Ceil(width)), int(math.Ceil(height))))
 	if node.Type == "ELLIPSE" {
+		if hasActiveArcData(node.ArcData) {
+			rx, ry := width/2, height/2
+			for y := range mask.Rect.Dy() {
+				if err := ctx.Err(); err != nil {
+					pool.releaseAlpha(mask)
+					return nil, err
+				}
+				row := mask.Pix[y*mask.Stride : y*mask.Stride+mask.Rect.Dx()]
+				for x := range row {
+					row[x] = paintClampByte(255 * ellipseArcCoverage(rx, ry, x, y, *node.ArcData))
+				}
+			}
+			return mask, nil
+		}
 		for y := range mask.Rect.Dy() {
 			if err := ctx.Err(); err != nil {
+				pool.releaseAlpha(mask)
 				return nil, err
 			}
-			for x := range mask.Rect.Dx() {
-				mask.Pix[y*mask.Stride+x] = paintClampByte(255 * ellipseCoverage(width/2, height/2, x, y, image.Point{}))
+			row := mask.Pix[y*mask.Stride : y*mask.Stride+mask.Rect.Dx()]
+			for x := range row {
+				row[x] = paintClampByte(255 * ellipseCoverage(width/2, height/2, x, y, image.Point{}))
 			}
 		}
 		return mask, nil
@@ -776,4 +905,61 @@ func shapeMaskPool(ctx context.Context, node *KiwiNode, scale float64, pool *pix
 		}
 	}
 	return mask, nil
+}
+
+func hasActiveArcData(arc *KiwiArcData) bool {
+	if arc == nil {
+		return false
+	}
+	if !paintFinite(arc.StartingAngle) || !paintFinite(arc.EndingAngle) || !paintFinite(arc.InnerRadius) {
+		return false
+	}
+	if arc.InnerRadius > 1e-6 {
+		return true
+	}
+	sweep := arc.EndingAngle - arc.StartingAngle
+	return sweep > 1e-6 && sweep < 2*math.Pi-1e-4
+}
+
+// ellipseArcCoverage 用 4×4 子像素采样计算带圆环内径与起止角度的椭圆/圆环/扇形像素覆盖率。
+func ellipseArcCoverage(rx, ry float64, x, y int, arc KiwiArcData) float64 {
+	if rx <= 0 || ry <= 0 {
+		return 0
+	}
+	inner := paintClamp01(arc.InnerRadius)
+	innerSq := inner * inner
+	sweep := arc.EndingAngle - arc.StartingAngle
+	fullCircle := sweep <= 0 || sweep >= 2*math.Pi-1e-4
+	start := math.Mod(arc.StartingAngle, 2*math.Pi)
+	if start < 0 {
+		start += 2 * math.Pi
+	}
+	const samples = 4
+	hits := 0
+	for sy := range samples {
+		ny := (float64(y) + (float64(sy)+0.5)/samples - ry) / ry
+		nySq := ny * ny
+		for sx := range samples {
+			nx := (float64(x) + (float64(sx)+0.5)/samples - rx) / rx
+			distSq := nx*nx + nySq
+			if distSq > 1 || distSq < innerSq {
+				continue
+			}
+			if !fullCircle {
+				angle := math.Atan2(ny, nx)
+				if angle < 0 {
+					angle += 2 * math.Pi
+				}
+				rel := angle - start
+				if rel < 0 {
+					rel += 2 * math.Pi
+				}
+				if rel > sweep {
+					continue
+				}
+			}
+			hits++
+		}
+	}
+	return float64(hits) / (samples * samples)
 }
