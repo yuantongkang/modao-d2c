@@ -1,6 +1,6 @@
 {
   "name": "@yuantongkang/modao-d2c",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "墨刀设计稿、墨刀原型及 Pixso 图层采集 CLI，提供 MCP 服务（stdio / Streamable HTTP）与 HTTPS 服务端，支持 Kiwi、PNG、JSX/CSS、SVG、设计规范与历史差异。",
   "keywords": [
     "modao",
@@ -49,11 +49,11 @@
     "bin/modao-d2c.cjs"
   ],
   "optionalDependencies": {
-    "@yuantongkang/modao-d2c-darwin-arm64": "0.20.0",
-    "@yuantongkang/modao-d2c-darwin-x64": "0.20.0",
-    "@yuantongkang/modao-d2c-linux-arm64": "0.20.0",
-    "@yuantongkang/modao-d2c-linux-x64": "0.20.0",
-    "@yuantongkang/modao-d2c-win32-x64": "0.20.0"
+    "@yuantongkang/modao-d2c-darwin-arm64": "0.21.0",
+    "@yuantongkang/modao-d2c-darwin-x64": "0.21.0",
+    "@yuantongkang/modao-d2c-linux-arm64": "0.21.0",
+    "@yuantongkang/modao-d2c-linux-x64": "0.21.0",
+    "@yuantongkang/modao-d2c-win32-x64": "0.21.0"
   },
   "engines": { "node": ">=22" },
   "publishConfig": {

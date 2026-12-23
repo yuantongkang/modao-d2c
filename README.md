@@ -93,6 +93,16 @@ modao-d2c image crop --in ./out/board.png --roi 20,30,48,48 --out ./out/detail.p
 
 `inkBounds` 是透明度通道值大于 0 的最小包围框，全透明时为 `null`。同尺寸图可用 `alpha8SHA256` 比较逐行排列的 8 位透明度，颜色另查；`sha256` 对应完整文件。裁剪拒绝越界、覆盖源图和 16 位输入，输出重新编码，不保留颜色配置等附加信息。
 
+## 离线生成 HTML、React 和 Vue
+
+已有 `inspect` 导出的 `design-spec.json` 时，可直接生成整板或单个组件，无需再访问墨刀或配置模型密钥：
+
+```fish
+modao-d2c codegen --input ./out/spec/design-spec.json --out ./out/web --asset 1:3=./out/search@3x.png
+```
+
+打开 `out/web/index.html` 看静态预览，或将 `Design.jsx`、`Design.vue` 中所需的组件连同 `styles.css` 和 PNG 复制到项目。`tokens.json` 列出每个 CSS 变量的值和来源图层。只生成搜索框时，追加 `--layer-id` 和搜索框容器的 ID。详见[布局与素材限制](GUIDE.md#离线生成组件)。
+
 ## 接入 AI 助手
 
 能运行终端命令的助手可以直接使用 CLI。也可以在完成登录后，选择对应客户端注册 MCP 服务：

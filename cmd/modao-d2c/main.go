@@ -45,6 +45,7 @@ func newApp() *cli.App {
 		"comments": {Summary: "零浏览器读取分享稿全部评论与回复，导出 Markdown 或 JSON", Run: func(ctx context.Context, args []string) error { return runComments(ctx, app, args) }},
 
 		"inspect": {Summary: "零浏览器提取量化设计规范（含可选 React/Vue/HTML 代码）", Run: func(ctx context.Context, args []string) error { return runInspect(ctx, app, args) }},
+		"codegen": {Summary: "从本地 design-spec.json 离线生成 HTML、CSS 和样式变量", Run: func(ctx context.Context, args []string) error { return runCodegen(ctx, app, args) }},
 		"capture": {Summary: "采集画板 JSX/CSS、纯 Go 渲染的 PNG 与证据包", Run: func(ctx context.Context, args []string) error { return runCapture(ctx, app, args) }},
 		"slice":   {Summary: "零浏览器任意倍率 1×/2×/3× PNG 或矢量 SVG 切图（免预设）", Run: func(ctx context.Context, args []string) error { return runSlice(ctx, app, args) }},
 		"image":   {Summary: "检查本地 PNG 的透明边界、哈希或按像素裁剪", Run: func(_ context.Context, args []string) error { return runImage(app, args) }},

@@ -218,6 +218,7 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				InputSchema: urlSchema(map[string]any{
 					"url":         map[string]any{"type": "string", "description": "墨刀分享链接（含 item-id 时可省略 boardId）"},
 					"boardId":     map[string]any{"type": "string", "description": "画板或组件节点 ID"},
+					"layerIds":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 128, "description": "仅返回指定图层和相邻图层间距，按输入顺序量距，与 includeTree=true 互斥"},
 					"name":        map[string]any{"type": "string", "description": "目标名称"},
 					"page":        map[string]any{"type": "string", "description": "精确页面名称"},
 					"code":        map[string]any{"type": "boolean", "description": "是否同时调用墨刀服务生成 JSX/Vue/HTML + CSS 代码"},
@@ -482,6 +483,20 @@ func (r *mcpRuntime) handleBoards(ctx context.Context, args map[string]any) (any
 }
 
 func (r *mcpRuntime) handleInspect(ctx context.Context, args map[string]any) (any, error) {
+	includeTree, hasIncludeTree, err := argOptionalBool(args, "includeTree")
+	if err != nil {
+		return nil, err
+	}
+	ids, err := argStringSlice(args, "layerIds")
+	if err != nil {
+		return nil, err
+	}
+	if raw, ok := args["layerIds"]; ok {
+		items, _ := raw.([]any)
+		if len(ids) == 0 || len(ids) > 128 || len(items) != len(ids) || includeTree {
+			return nil, fmt.Errorf("layerIds 需包含 1 至 128 个非空 ID，且不能同时指定 includeTree=true")
+		}
+	}
 	targetURL := r.resolveURL(args)
 	boardID := argString(args, "boardId")
 	if boardID == "" {
@@ -524,11 +539,10 @@ func (r *mcpRuntime) handleInspect(ctx context.Context, args map[string]any) (an
 	if outDir != "" {
 		cliArgs = append(cliArgs, "--out="+outDir)
 	}
-	result, err := r.invokeCLI(ctx, "inspect", cliArgs)
-	if err != nil {
-		return nil, err
+	for _, id := range ids {
+		cliArgs = append(cliArgs, "--layer-id="+id)
 	}
-	includeTree, hasIncludeTree, err := argOptionalBool(args, "includeTree")
+	result, err := r.invokeCLI(ctx, "inspect", cliArgs)
 	if err != nil {
 		return nil, err
 	}

@@ -45,6 +45,21 @@ modao-d2c inspect --url "$url" --board-id 1:2 --layer-id 1:3 --layer-id 1:4 --ou
 
 从第二个图层开始，`relativeToPrevious` 报告相对于前一个指定图层的左边和顶边差，以及从前一图层右／下边到当前左／上边的带符号距离，单位为画板逻辑 px。负值表示当前左／上边位于参照右／下边之前。要查水平间距，按从左到右的顺序传入；要查垂直间距，按从上到下。这里量的是设计图层框，不是阴影外缘、网页实际换行或未绘制的 hover 状态。
 
+MCP 的 `modao_inspect` 可传 `"layerIds": ["1:3", "1:4"]`，按输入顺序返回 `layers` 和间距。支持 1 至 128 个非空 ID，与 `includeTree: true` 互斥。
+
+### 离线生成组件
+
+```fish
+modao-d2c codegen --input ./out/spec/design-spec.json --out ./out/page
+modao-d2c codegen --input ./out/spec/design-spec.json --layer-id 1:5 --asset 1:3=./out/icon@3x.png --out ./out/component
+```
+
+输入为 `inspect` 或 `capture` 生成的 v1 规范文件，输出目录必须尚不存在。示例中 `1:5` 是容器，`1:3` 是其中的图标。选择图层会保留整棵子树，遇到重名 ID 会报错。输出包括静态 `index.html`、`Design.jsx`、`Design.vue`、共享 `styles.css` 和 `tokens.json`。变量按类别和值去重，名称按本次遍历顺序编号，`layers` 记录来源 ID。
+
+- 横排和竖排会核对图层位置、间距、内边距和对齐方式。单轴 Flexbox 无法复现时，使用相对父层的绝对定位。尺寸沿用设计稿逻辑像素，未推断响应式断点或交互。
+- 可重复传 `--asset 图层ID=路径`。完整 PNG 替代对应子树，按图层框显示。请用无外扩的切图，带阴影外扩的图片需要另行处理偏移。缺失素材和复杂样式见回执 `warnings`。单层描边按内描边近似，字体需本机可用。
+- 仅处理本地文件，规范与全部 PNG 各限 64 MiB。需要墨刀官方参考代码时仍用 `inspect --code`。
+
 ### 导出图标、插图和 SVG
 
 `slice` 按图层 ID 导出指定倍率的 PNG，无需预设切图规格。`assets --svg` 批量提取画板内的位图原图与矢量图标，`svg` 可单独导出单个矢量节点或整板全部图标。示例中 `1:2` 为画板 ID，`1:3` 为图标 ID。
