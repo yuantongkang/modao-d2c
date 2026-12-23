@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/sysctl.h>
 #include "gpu_metal_darwin.h"
 
 static const char* kModaoMetalSource =
@@ -528,6 +529,19 @@ static id<MTLComputePipelineState> make_pipeline_cached(
 
 ModaoMetalCtx* modao_metal_create(char* device_name_buf, size_t device_name_len, char* err_buf, size_t err_len) {
     @autoreleasepool {
+#if defined(__x86_64__)
+        // Intel 虚拟机的 Metal 加载器可能在设备初始化期间直接 abort。
+        // 在调用 Metal 前检测虚拟化，保留实体 Intel Mac 和 Rosetta 的硬件路径。
+        int vm = 0, translated = 0;
+        size_t len = sizeof(vm);
+        if (sysctlbyname("kern.hv_vmm_present", &vm, &len, NULL, 0) == 0 && vm) {
+            len = sizeof(translated);
+            if (sysctlbyname("sysctl.proc_translated", &translated, &len, NULL, 0) != 0 || !translated) {
+                write_err(err_buf, err_len, "Intel 虚拟机使用 CPU 渲染，避免 Metal 加载器异常退出");
+                return NULL;
+            }
+        }
+#endif
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             write_err(err_buf, err_len, "MTLCreateSystemDefaultDevice returned nil");
