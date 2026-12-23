@@ -54,8 +54,10 @@ func TestMCPStdioToolsListStatusAndCaptureDryRun(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("MODAO_D2C_HOME", "")
 	t.Setenv("MODAO_D2C_CONFIG", "")
 	t.Setenv("MODAO_SHARE_URL", "")
+	t.Setenv("MODAO_GO_GPU", "0")
 
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
@@ -124,6 +126,7 @@ func TestMCPHTTPEndToEnd(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("MODAO_D2C_HOME", "")
 	t.Setenv("MODAO_D2C_CONFIG", "")
 	t.Setenv("MODAO_SHARE_URL", "")
 

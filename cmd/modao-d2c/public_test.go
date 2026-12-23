@@ -10,6 +10,7 @@ func TestCaptureShareFromEnvironment(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("MODAO_D2C_HOME", "")
 	t.Setenv("MODAO_D2C_CONFIG", "")
 	t.Setenv("MODAO_SHARE_URL", "https://modao.cc/design/share/example?node-id=7%3A8")
 	app := newApp()
@@ -40,6 +41,7 @@ func TestSliceShareTargets(t *testing.T) {
 
 func TestPublicCLIRequiresShareAndSupportsDryRun(t *testing.T) {
 	t.Setenv("MODAO_D2C_CONFIG", "")
+	t.Setenv("MODAO_D2C_HOME", "")
 	t.Setenv("MODAO_SHARE_URL", "")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())

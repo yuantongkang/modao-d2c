@@ -16,6 +16,7 @@ func TestUpdateCommandFlagsCheckDismissAndDryRun(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("MODAO_D2C_HOME", "")
 	t.Setenv("MODAO_D2C_CONFIG", "")
 	t.Setenv("MODAO_MANAGED_BY_NPM", "1")
 

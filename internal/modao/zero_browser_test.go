@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -507,8 +508,8 @@ func TestZeroBrowserHTTPProtocolsAndSecurity(t *testing.T) {
 	}
 	// Verify token cache file permissions are 0600
 	tokPath := pixsoTokenCachePath(cfg)
-	if info, statErr := os.Stat(tokPath); statErr != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 token cache at %s, got err=%v mode=%v", tokPath, statErr, info.Mode().Perm())
+	if info, statErr := os.Stat(tokPath); statErr != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
+		t.Fatalf("expected private token cache at %s, got err=%v", tokPath, statErr)
 	}
 
 	// 3. Zero-browser version listing & matching
