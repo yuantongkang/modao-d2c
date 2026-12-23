@@ -533,6 +533,14 @@ ModaoMetalCtx* modao_metal_create(char* device_name_buf, size_t device_name_len,
             write_err(err_buf, err_len, "MTLCreateSystemDefaultDevice returned nil");
             return NULL;
         }
+        // 部分虚拟机能枚举设备，但缺少架构信息。MTLLoader 此时会直接中止进程。
+        if (@available(macOS 14.0, *)) {
+            if (![dev respondsToSelector:@selector(architecture)] || !dev.architecture.name.length) {
+                [dev release];
+                write_err(err_buf, err_len, "Metal 设备未提供架构信息，回退到 CPU");
+                return NULL;
+            }
+        }
         if (device_name_buf && device_name_len > 0) {
             snprintf(device_name_buf, device_name_len, "%s", [[dev name] UTF8String]);
         }

@@ -114,7 +114,15 @@ jobs:
           done
           host="dist/darwin-$(node -p process.arch)"
           "$host/modao-d2c" version
-          "$host/modao-d2c" doctor --gpu || echo '::warning::当前运行器未通过 GPU 自检'
+          probe="$RUNNER_TEMP/gpu-probe.json"
+          if "$host/modao-d2c" doctor --gpu > "$probe"; then
+            jq -e '.ok == true' "$probe" >/dev/null
+          else
+            test "$?" -eq 1
+            test -s "$probe"
+            jq -e '.info.available == false and .info.backend == "cpu"' "$probe" >/dev/null
+            echo '::notice::当前运行器无可用 Metal，已确认回退 CPU'
+          fi
           MODAO_NATIVE_GL_ADDON="$PWD/$host/native-gl/modao_gl.node" \
             node "$host/native-gl/render_worker.mjs" --probe
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
