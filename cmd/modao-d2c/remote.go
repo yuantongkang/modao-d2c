@@ -184,7 +184,7 @@ func (server *designServer) execute(ctx context.Context, app *cli.App, operation
 	default:
 		return errors.New("未允许的远程操作")
 	}
-	return app.Commands[operation].Run(ctx, args)
+	return app.Invoke(ctx, operation, args)
 }
 
 func runRemote(ctx context.Context, app *cli.App, args []string) error {

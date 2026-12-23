@@ -95,7 +95,7 @@ func TestGoInstanceOverrideAndGroupOpacity(t *testing.T) {
 	doc := goSceneFixture()
 	master := doc.ByID["1:1"]
 	master.Type = "SYMBOL"
-	instance := &KiwiNode{GUID: KiwiGUID{2, 1}, Type: "INSTANCE", Size: master.Size, HasOpacity: true, Opacity: 0.5, SymbolData: &KiwiSymbolData{SymbolID: master.GUID, SymbolOverrides: []*KiwiNode{{GUIDPath: []KiwiGUID{master.GUID, {1, 2}}, FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{G: 1, A: 1}}}}}}}
+	instance := &KiwiNode{GUID: KiwiGUID{SessionID: 2, LocalID: 1}, Type: "INSTANCE", Size: master.Size, HasOpacity: true, Opacity: 0.5, SymbolData: &KiwiSymbolData{SymbolID: master.GUID, SymbolOverrides: []*KiwiNode{{GUIDPath: []KiwiGUID{master.GUID, {SessionID: 1, LocalID: 2}}, FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{G: 1, A: 1}}}}}}}
 	scene := kiwiScene{doc: doc, scale: 1, remaining: 10000}
 	pixels, _, _, err := scene.render(t.Context(), instance, 0, nil)
 	if err != nil {
@@ -112,9 +112,9 @@ func TestGoInstanceOverrideAndGroupOpacity(t *testing.T) {
 func TestGoInstanceDerivedSymbolDataStrokeAndGeometry(t *testing.T) {
 	// 母版 32x32，内部矩形描边 2.3；实例缩放到 16x16 并携带 derivedSymbolData，
 	// 描边不应被实例缩放比再次缩小，且 derivedSymbolData 的 StrokeWeight/FillGeometry 应生效。
-	master := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 32, Y: 32}}
+	master := &KiwiNode{GUID: KiwiGUID{SessionID: 1, LocalID: 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 32, Y: 32}}
 	rect := &KiwiNode{
-		GUID: KiwiGUID{1, 2}, Type: "RECTANGLE", Size: &KiwiVec2{X: 20, Y: 20},
+		GUID: KiwiGUID{SessionID: 1, LocalID: 2}, Type: "RECTANGLE", Size: &KiwiVec2{X: 20, Y: 20},
 		HasParent: true, ParentGUID: master.GUID, ParentPosition: "a",
 		Transform:       &KiwiMatrix{M00: 1, M11: 1, M02: 4, M12: 4},
 		StrokeWeight:    2.3,
@@ -122,7 +122,7 @@ func TestGoInstanceDerivedSymbolDataStrokeAndGeometry(t *testing.T) {
 		StrokePaints:    []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 0, G: 0, B: 0, A: 1}}},
 	}
 	instKeepOverride := &KiwiNode{
-		GUID: KiwiGUID{2, 1}, Type: "INSTANCE", Size: &KiwiVec2{X: 16, Y: 16},
+		GUID: KiwiGUID{SessionID: 2, LocalID: 1}, Type: "INSTANCE", Size: &KiwiVec2{X: 16, Y: 16},
 		SymbolData: &KiwiSymbolData{
 			SymbolID: master.GUID,
 			SymbolOverrides: []*KiwiNode{{
@@ -138,7 +138,7 @@ func TestGoInstanceDerivedSymbolDataStrokeAndGeometry(t *testing.T) {
 		}},
 	}
 	instDerivedWeight := &KiwiNode{
-		GUID: KiwiGUID{2, 2}, Type: "INSTANCE", Size: &KiwiVec2{X: 16, Y: 16},
+		GUID: KiwiGUID{SessionID: 2, LocalID: 2}, Type: "INSTANCE", Size: &KiwiVec2{X: 16, Y: 16},
 		SymbolData: &KiwiSymbolData{
 			SymbolID: master.GUID,
 			SymbolOverrides: []*KiwiNode{{
@@ -182,15 +182,15 @@ func TestGoInstanceDerivedSymbolDataStrokeAndGeometry(t *testing.T) {
 }
 
 func TestGoInstanceInheritsMasterSizeWhenOmitted(t *testing.T) {
-	master := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 16, Y: 16}}
+	master := &KiwiNode{GUID: KiwiGUID{SessionID: 1, LocalID: 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 16, Y: 16}}
 	child := &KiwiNode{
-		GUID: KiwiGUID{1, 2}, Type: "RECTANGLE", Size: &KiwiVec2{X: 10, Y: 10},
+		GUID: KiwiGUID{SessionID: 1, LocalID: 2}, Type: "RECTANGLE", Size: &KiwiVec2{X: 10, Y: 10},
 		HasParent: true, ParentGUID: master.GUID, ParentPosition: "a",
 		Transform:  &KiwiMatrix{M00: 1, M11: 1, M02: 3, M12: 3},
 		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, A: 1}}},
 	}
 	inst := &KiwiNode{
-		GUID:       KiwiGUID{2, 1},
+		GUID:       KiwiGUID{SessionID: 2, LocalID: 1},
 		Type:       "INSTANCE",
 		Size:       nil,
 		SymbolData: &KiwiSymbolData{SymbolID: master.GUID},

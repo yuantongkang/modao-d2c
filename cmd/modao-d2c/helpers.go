@@ -67,29 +67,10 @@ func writeEnvelope(app *cli.App, tool string, payload any) error {
 }
 
 func loadConfig(flagPath string) (modao.Config, error) {
-	path := flagPath
-	if path == "" {
-		path = defaultConfigPath()
+	if flagPath == "" {
+		flagPath = modao.DefaultConfigPath()
 	}
-	return modao.LoadConfig(path)
-}
-
-func defaultConfigPath() string {
-	if value := strings.TrimSpace(os.Getenv("MODAO_D2C_CONFIG")); value != "" {
-		return value
-	}
-	var candidates []string
-	if home, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(home, ".modao-d2c-cli", "config.yaml"),
-		)
-	}
-	for _, candidate := range candidates {
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate
-		}
-	}
-	return ""
+	return modao.LoadConfig(flagPath)
 }
 
 func manifestPathOut(outRoot, manifest string) string {

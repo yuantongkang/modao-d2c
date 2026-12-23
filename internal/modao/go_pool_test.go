@@ -95,14 +95,14 @@ func TestPassThroughGroupBitExactAndClipCulling(t *testing.T) {
 	rect := doc.ByID["1:2"]
 	// 插入透明编组包裹可见矩形，再加一个位于裁剪框外的矩形。
 	group := &KiwiNode{
-		GUID:              KiwiGUID{1, 10},
+		GUID:              KiwiGUID{SessionID: 1, LocalID: 10},
 		Type:              "GROUP",
 		Size:              &KiwiVec2{X: 10, Y: 10},
 		Transform:         &KiwiMatrix{M00: 1, M11: 1, M02: 1, M12: 1},
 		FrameMaskDisabled: true,
 	}
 	offscreen := &KiwiNode{
-		GUID:       KiwiGUID{1, 11},
+		GUID:       KiwiGUID{SessionID: 1, LocalID: 11},
 		Type:       "RECTANGLE",
 		Size:       &KiwiVec2{X: 4, Y: 4},
 		Transform:  &KiwiMatrix{M00: 1, M11: 1, M02: 100, M12: 100},
@@ -153,20 +153,20 @@ func TestDirectSolidFrameScissorClip(t *testing.T) {
 		Children: map[string][]*KiwiNode{},
 	}
 	root := &KiwiNode{
-		GUID:       KiwiGUID{1, 1},
+		GUID:       KiwiGUID{SessionID: 1, LocalID: 1},
 		Type:       "FRAME",
 		Size:       &KiwiVec2{X: 10, Y: 10},
 		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, G: 1, B: 1, A: 1}}},
 	}
 	card := &KiwiNode{
-		GUID:       KiwiGUID{1, 2},
+		GUID:       KiwiGUID{SessionID: 1, LocalID: 2},
 		Type:       "FRAME",
 		Size:       &KiwiVec2{X: 4, Y: 4},
 		Transform:  &KiwiMatrix{M00: 1, M11: 1, M02: 2, M12: 2},
 		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{G: 1, A: 1}}},
 	}
 	overflow := &KiwiNode{
-		GUID:       KiwiGUID{1, 3},
+		GUID:       KiwiGUID{SessionID: 1, LocalID: 3},
 		Type:       "RECTANGLE",
 		Size:       &KiwiVec2{X: 6, Y: 6},
 		Transform:  &KiwiMatrix{M00: 1, M11: 1, M02: 2, M12: 2},

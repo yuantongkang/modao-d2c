@@ -9,7 +9,7 @@ import (
 
 func TestPolygonMaskRoundedHexagon(t *testing.T) {
 	node := &KiwiNode{
-		GUID: KiwiGUID{2, 2949}, Type: "REGULAR_POLYGON",
+		GUID: KiwiGUID{SessionID: 2, LocalID: 2949}, Type: "REGULAR_POLYGON",
 		Size: &KiwiVec2{X: 30, Y: 30}, Count: 6, CornerRadius: 6,
 	}
 	mask, err := polygonMask(t.Context(), node, 1)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"flag"
 	"fmt"
@@ -12,7 +13,7 @@ import (
 	"github.com/yuantongkang/modao-d2c/internal/imageops"
 )
 
-func runImage(app *cli.App, args []string) error {
+func runImage(_ context.Context, app *cli.App, args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		fmt.Fprintln(app.Stdout, "用法：modao-d2c image inspect --src 图标.png\n      modao-d2c image crop --src 画板.png --roi x,y,宽,高 --out 局部.png")
 		return nil

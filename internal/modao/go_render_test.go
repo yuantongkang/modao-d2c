@@ -12,15 +12,15 @@ import (
 )
 
 func goSceneFixture() *KiwiDoc {
-	frame := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "FRAME", Size: &KiwiVec2{X: 8, Y: 6}}
+	frame := &KiwiNode{GUID: KiwiGUID{SessionID: 1, LocalID: 1}, Type: "FRAME", Size: &KiwiVec2{X: 8, Y: 6}}
 	shape := &KiwiNode{
-		GUID: KiwiGUID{1, 2}, Type: "ELLIPSE", Size: &KiwiVec2{X: 4, Y: 4},
+		GUID: KiwiGUID{SessionID: 1, LocalID: 2}, Type: "ELLIPSE", Size: &KiwiVec2{X: 4, Y: 4},
 		HasParent: true, ParentGUID: frame.GUID, ParentPosition: "b",
 		Transform:  &KiwiMatrix{M00: 1, M11: 1, M02: 2, M12: 1},
 		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, A: 1}}},
 	}
 	base := &KiwiNode{
-		GUID: KiwiGUID{1, 3}, Type: "RECTANGLE", Size: frame.Size,
+		GUID: KiwiGUID{SessionID: 1, LocalID: 3}, Type: "RECTANGLE", Size: frame.Size,
 		HasParent: true, ParentGUID: frame.GUID, ParentPosition: "a",
 		BackgroundPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{B: 1, A: 1}}},
 	}
@@ -61,7 +61,7 @@ func TestGoSliceWithoutGPUOrDocumentFile(t *testing.T) {
 
 func TestGoSliceReportsEffectAndRotationOffsets(t *testing.T) {
 	shape := &KiwiNode{
-		GUID: KiwiGUID{1, 1}, Type: "RECTANGLE", Size: &KiwiVec2{X: 8, Y: 6},
+		GUID: KiwiGUID{SessionID: 1, LocalID: 1}, Type: "RECTANGLE", Size: &KiwiVec2{X: 8, Y: 6},
 		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: 1, A: 1}}},
 	}
 	doc := &ZeroBrowserDocResult{Doc: BuildKiwiDoc("test", &KiwiMsg{Nodes: []*KiwiNode{shape}})}

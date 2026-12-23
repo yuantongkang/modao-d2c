@@ -522,7 +522,7 @@ func validatePixsoArchiveSchemaWire(raw []byte) error {
 		if err != nil {
 			return fmt.Errorf("Pixso schema 定义 %s 的字段数量无效", name)
 		}
-		if fieldCount > uint32(len(raw)-bb.pos) {
+		if fieldCount > uint32(bb.Remaining()) {
 			return fmt.Errorf("Pixso schema 定义 %s 的字段数量异常：%d", name, fieldCount)
 		}
 		for fieldIndex := uint32(0); fieldIndex < fieldCount; fieldIndex++ {
@@ -541,8 +541,8 @@ func validatePixsoArchiveSchemaWire(raw []byte) error {
 			}
 		}
 	}
-	if bb.pos != len(raw) {
-		return fmt.Errorf("Pixso ZIP 内置 schema 存在 %d 字节未读取数据", len(raw)-bb.pos)
+	if bb.Remaining() != 0 {
+		return fmt.Errorf("Pixso ZIP 内置 schema 存在 %d 字节未读取数据", bb.Remaining())
 	}
 	return nil
 }
@@ -617,8 +617,8 @@ func validatePixsoPayloadLength(schema *KiwiSchema, payload []byte) error {
 			return fmt.Errorf("跳过 PixsoMsg.%s 失败：%w", field.Name, err)
 		}
 	}
-	if bb.pos != len(payload) {
-		return fmt.Errorf("Pixso 文档存在 %d 字节未读取数据", len(payload)-bb.pos)
+	if bb.Remaining() != 0 {
+		return fmt.Errorf("Pixso 文档存在 %d 字节未读取数据", bb.Remaining())
 	}
 	return nil
 }

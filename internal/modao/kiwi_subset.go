@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/yuantongkang/modao-d2c/internal/kiwiwire"
 	"github.com/yuantongkang/modao-d2c/internal/securefs"
 )
 
@@ -140,10 +141,10 @@ func (scope KiwiScope) encode(doc *KiwiDoc, data []byte, offsets []int) []byte {
 		if !nodes[node] {
 			continue
 		}
-		if doc.ByID[node.ID()] != node || len(buf.data)+offsets[index+1]-offsets[index] > maxSubsetBytes {
+		if doc.ByID[node.ID()] != node || len(buf.Bytes())+offsets[index+1]-offsets[index] > maxSubsetBytes {
 			return nil
 		}
-		buf.data = append(buf.data, data[offsets[index]:offsets[index+1]]...)
+		buf.AppendRaw(data[offsets[index]:offsets[index+1]])
 		if scope.List || scope.Find {
 			buf.WriteVarUint(uint32(doc.childCount(node.ID())))
 		}
@@ -151,12 +152,12 @@ func (scope KiwiScope) encode(doc *KiwiDoc, data []byte, offsets []int) []byte {
 	buf.WriteVarUint(uint32(len(doc.Blobs)))
 	for index, blob := range doc.Blobs {
 		if blobs[int32(index)] {
-			if len(buf.data)+len(blob) > maxSubsetBytes {
+			if len(buf.Bytes())+len(blob) > maxSubsetBytes {
 				return nil
 			}
 			buf.WriteVarUint(uint32(index))
 			buf.WriteVarUint(uint32(len(blob)))
-			buf.data = append(buf.data, blob...)
+			buf.AppendRaw(blob)
 		}
 	}
 	return buf.Bytes()
@@ -195,10 +196,10 @@ func (scope KiwiScope) decode(schema *KiwiSchema, data []byte) *KiwiDoc {
 	if err != nil || blobCount > 1<<20 {
 		return nil
 	}
-	if buf.pos < len(data) {
+	if buf.Remaining() > 0 {
 		msg.Blobs = make([][]byte, blobCount)
 	}
-	for buf.pos < len(data) {
+	for buf.Remaining() > 0 {
 		index, err := buf.ReadVarUint()
 		if err != nil || index >= blobCount {
 			return nil
@@ -238,7 +239,7 @@ func (index *sliceDecodeIndex) decode(schema *KiwiSchema, raw []byte, digest str
 	if selection != nil {
 		buffer = make([]byte, 0, selection.frameSize)
 	}
-	data, err := unwrapPixsoFrame(raw, buffer)
+	data, err := kiwiwire.Unwrap(raw, buffer)
 	if err != nil {
 		return nil, err
 	}

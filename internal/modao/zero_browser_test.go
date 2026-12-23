@@ -146,15 +146,15 @@ func buildSyntheticKiwiDoc() *KiwiDoc {
 	writeF(24)
 	pathBuf.WriteByte(0)
 
-	docNode := &KiwiNode{GUID: KiwiGUID{0, 0}, Type: "DOCUMENT", Name: "Doc"}
+	docNode := &KiwiNode{GUID: KiwiGUID{SessionID: 0, LocalID: 0}, Type: "DOCUMENT", Name: "Doc"}
 	pageNode := &KiwiNode{
-		GUID: KiwiGUID{0, 1}, Type: "CANVAS", Name: "主页面",
-		HasParent: true, ParentGUID: KiwiGUID{0, 0}, ParentPosition: "!",
+		GUID: KiwiGUID{SessionID: 0, LocalID: 1}, Type: "CANVAS", Name: "主页面",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 0, LocalID: 0}, ParentPosition: "!",
 	}
 	board := &KiwiNode{
-		GUID: KiwiGUID{10, 1}, Type: "FRAME", Name: "测试画板",
-		HasParent: true, ParentGUID: KiwiGUID{0, 1}, ParentPosition: "!",
-		Size: &KiwiVec2{X: 800, Y: 400},
+		GUID: KiwiGUID{SessionID: 10, LocalID: 1}, Type: "FRAME", Name: "测试画板",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 0, LocalID: 1}, ParentPosition: "!",
+		Size:      &KiwiVec2{X: 800, Y: 400},
 		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 100, M12: 50},
 		StackMode: "VERTICAL", StackSpacing: 16, StackPaddingTop: 24, StackPaddingLeft: 24,
 		FillPaints: []KiwiPaint{{
@@ -163,23 +163,23 @@ func buildSyntheticKiwiDoc() *KiwiDoc {
 		}},
 	}
 	textNode := &KiwiNode{
-		GUID: KiwiGUID{10, 2}, Type: "TEXT", Name: "标题",
-		HasParent: true, ParentGUID: KiwiGUID{10, 1}, ParentPosition: "!",
-		Size: &KiwiVec2{X: 320, Y: 36},
+		GUID: KiwiGUID{SessionID: 10, LocalID: 2}, Type: "TEXT", Name: "标题",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 10, LocalID: 1}, ParentPosition: "!",
+		Size:      &KiwiVec2{X: 320, Y: 36},
 		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 24, M12: 24},
-		FontName: &KiwiFontName{Family: "HarmonyOS Sans SC", Style: "Bold"},
-		FontSize: 24,
-		TextData: &KiwiTextData{Characters: "零浏览器极速采集"},
+		FontName:  &KiwiFontName{Family: "HarmonyOS Sans SC", Style: "Bold"},
+		FontSize:  24,
+		TextData:  &KiwiTextData{Characters: "零浏览器极速采集"},
 		FillPaints: []KiwiPaint{{
 			Type: "SOLID", HasVisible: true, Visible: true, HasOpacity: true, Opacity: 0.9,
 			Color: &KiwiColor{R: 0, G: 0, B: 0, A: 1},
 		}},
 	}
 	vecNode := &KiwiNode{
-		GUID: KiwiGUID{10, 3}, Type: "VECTOR", Name: "图标A",
-		HasParent: true, ParentGUID: KiwiGUID{10, 1}, ParentPosition: "\"",
-		Size: &KiwiVec2{X: 24, Y: 24},
-		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 24, M12: 76},
+		GUID: KiwiGUID{SessionID: 10, LocalID: 3}, Type: "VECTOR", Name: "图标A",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 10, LocalID: 1}, ParentPosition: "\"",
+		Size:         &KiwiVec2{X: 24, Y: 24},
+		Transform:    &KiwiMatrix{M00: 1, M11: 1, M02: 24, M12: 76},
 		FillGeometry: []KiwiPathRef{{WindingRule: "ODD", BlobIndex: 0}},
 		FillPaints: []KiwiPaint{{
 			Type: "GRADIENT_LINEAR", HasVisible: true, Visible: true, HasOpacity: true, Opacity: 1,
@@ -195,60 +195,60 @@ func buildSyntheticKiwiDoc() *KiwiDoc {
 		}},
 	}
 	imgNode := &KiwiNode{
-		GUID: KiwiGUID{10, 4}, Type: "RECTANGLE", Name: "封面图",
-		HasParent: true, ParentGUID: KiwiGUID{10, 1}, ParentPosition: "#",
-		Size: &KiwiVec2{X: 200, Y: 120},
-		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 24, M12: 120},
+		GUID: KiwiGUID{SessionID: 10, LocalID: 4}, Type: "RECTANGLE", Name: "封面图",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 10, LocalID: 1}, ParentPosition: "#",
+		Size:         &KiwiVec2{X: 200, Y: 120},
+		Transform:    &KiwiMatrix{M00: 1, M11: 1, M02: 24, M12: 120},
 		CornerRadius: 12,
 		FillPaints: []KiwiPaint{{
 			Type: "IMAGE", HasVisible: true, Visible: true, HasOpacity: true, Opacity: 1,
-			Image: &KiwiImageRef{Hash: "09b0576e59475336eeaf12b28229b1f98a1720cc", Name: "cover.png"},
+			Image:              &KiwiImageRef{Hash: "09b0576e59475336eeaf12b28229b1f98a1720cc", Name: "cover.png"},
 			OriginalImageWidth: 1174, OriginalImageHeight: 660,
 		}},
 	}
 	// Component SYMBOL + INSTANCE with text override
 	symNode := &KiwiNode{
-		GUID: KiwiGUID{20, 1}, Type: "SYMBOL", Name: "按钮组件",
-		HasParent: true, ParentGUID: KiwiGUID{0, 1}, ParentPosition: "\"",
-		Size: &KiwiVec2{X: 120, Y: 40},
+		GUID: KiwiGUID{SessionID: 20, LocalID: 1}, Type: "SYMBOL", Name: "按钮组件",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 0, LocalID: 1}, ParentPosition: "\"",
+		Size:      &KiwiVec2{X: 120, Y: 40},
 		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 1000, M12: 50},
 	}
 	symLabel := &KiwiNode{
-		GUID: KiwiGUID{20, 2}, Type: "TEXT", Name: "按钮文案",
-		HasParent: true, ParentGUID: KiwiGUID{20, 1}, ParentPosition: "!",
-		Size: &KiwiVec2{X: 80, Y: 20},
+		GUID: KiwiGUID{SessionID: 20, LocalID: 2}, Type: "TEXT", Name: "按钮文案",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 20, LocalID: 1}, ParentPosition: "!",
+		Size:      &KiwiVec2{X: 80, Y: 20},
 		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 20, M12: 10},
-		FontSize: 14,
-		TextData: &KiwiTextData{Characters: "默认文案"},
+		FontSize:  14,
+		TextData:  &KiwiTextData{Characters: "默认文案"},
 	}
 	instNode := &KiwiNode{
-		GUID: KiwiGUID{10, 5}, Type: "INSTANCE", Name: "提交按钮",
-		HasParent: true, ParentGUID: KiwiGUID{10, 1}, ParentPosition: "$",
-		Size: &KiwiVec2{X: 120, Y: 40},
+		GUID: KiwiGUID{SessionID: 10, LocalID: 5}, Type: "INSTANCE", Name: "提交按钮",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 10, LocalID: 1}, ParentPosition: "$",
+		Size:      &KiwiVec2{X: 120, Y: 40},
 		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 24, M12: 260},
 		SymbolData: &KiwiSymbolData{
-			SymbolID: KiwiGUID{20, 1},
+			SymbolID: KiwiGUID{SessionID: 20, LocalID: 1},
 			SymbolOverrides: []*KiwiNode{{
-				GUIDPath: []KiwiGUID{{20, 2}},
+				GUIDPath: []KiwiGUID{{SessionID: 20, LocalID: 2}},
 				TextData: &KiwiTextData{Characters: "立即提交"},
 			}},
 		},
 	}
 	// Section container with 2 child frames
 	secNode := &KiwiNode{
-		GUID: KiwiGUID{30, 1}, Type: "SECTION", Name: "第4轮走查",
-		HasParent: true, ParentGUID: KiwiGUID{0, 1}, ParentPosition: "#",
-		Size: &KiwiVec2{X: 2000, Y: 1000},
+		GUID: KiwiGUID{SessionID: 30, LocalID: 1}, Type: "SECTION", Name: "第4轮走查",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 0, LocalID: 1}, ParentPosition: "#",
+		Size:      &KiwiVec2{X: 2000, Y: 1000},
 		Transform: &KiwiMatrix{M00: 1, M11: 1, M02: 0, M12: 600},
 	}
 	secChild1 := &KiwiNode{
-		GUID: KiwiGUID{30, 2}, Type: "FRAME", Name: "子画板1",
-		HasParent: true, ParentGUID: KiwiGUID{30, 1}, ParentPosition: "!",
+		GUID: KiwiGUID{SessionID: 30, LocalID: 2}, Type: "FRAME", Name: "子画板1",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 30, LocalID: 1}, ParentPosition: "!",
 		Size: &KiwiVec2{X: 400, Y: 300},
 	}
 	secChild2 := &KiwiNode{
-		GUID: KiwiGUID{30, 3}, Type: "FRAME", Name: "子画板2",
-		HasParent: true, ParentGUID: KiwiGUID{30, 1}, ParentPosition: "\"",
+		GUID: KiwiGUID{SessionID: 30, LocalID: 3}, Type: "FRAME", Name: "子画板2",
+		HasParent: true, ParentGUID: KiwiGUID{SessionID: 30, LocalID: 1}, ParentPosition: "\"",
 		Size: &KiwiVec2{X: 500, Y: 320},
 	}
 

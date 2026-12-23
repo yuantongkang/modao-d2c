@@ -356,11 +356,7 @@ func (r *mcpRuntime) invokeCLI(ctx context.Context, command string, args []strin
 	worker.Stdin = strings.NewReader("")
 	worker.Stdout = &stdout
 	worker.Stderr = &stderr
-	cmd, ok := worker.Commands[command]
-	if !ok {
-		return nil, fmt.Errorf("未知内部命令：%s", command)
-	}
-	if err := cmd.Run(ctx, args); err != nil {
+	if err := worker.Invoke(ctx, command, args); err != nil {
 		return nil, err
 	}
 	raw := bytes.TrimSpace(stdout.Bytes())

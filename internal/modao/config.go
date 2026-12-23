@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/yuantongkang/modao-d2c/internal/runtimepaths"
 	"gopkg.in/yaml.v3"
 )
 
@@ -45,8 +46,11 @@ type CaptureConfig struct {
 }
 
 func DefaultConfig() Config {
-	home, _ := os.UserHomeDir()
-	root := filepath.Join(home, ".modao-d2c-cli")
+	root, _ := runtimepaths.Home()
+	return defaults(root)
+}
+
+func defaults(root string) Config {
 	return Config{
 		Browser: BrowserConfig{
 			Headless: false,
@@ -55,19 +59,47 @@ func DefaultConfig() Config {
 			Locale:   "zh-CN",
 			Timezone: "Asia/Shanghai",
 		},
-		Paths: PathsConfig{
-			Home:      root,
-			Session:   filepath.Join(root, "auth", "session.json"),
-			Profiles:  filepath.Join(root, "profiles"),
-			OutRoot:   filepath.Join(root, "out", "runs", "latest"),
-			Downloads: filepath.Join(root, "downloads"),
-		},
+		Paths:   defaultPaths(root),
 		Capture: CaptureConfig{TimeoutSeconds: 420, Workers: 1},
 	}
 }
 
+func defaultPaths(root string) PathsConfig {
+	if root == "" {
+		return PathsConfig{}
+	}
+	return PathsConfig{
+		Home:      root,
+		Session:   filepath.Join(root, "auth", "session.json"),
+		Profiles:  filepath.Join(root, "profiles"),
+		OutRoot:   filepath.Join(root, "out", "runs", "latest"),
+		Downloads: filepath.Join(root, "downloads"),
+	}
+}
+
+// DefaultConfigPath preserves CLI discovery without making library callers
+// implicitly read user configuration.
+func DefaultConfigPath() string {
+	if env := strings.TrimSpace(os.Getenv("MODAO_D2C_CONFIG")); env != "" {
+		return env
+	}
+	root, err := runtimepaths.Home()
+	if err != nil || !filepath.IsAbs(root) {
+		return ""
+	}
+	candidate := filepath.Join(root, "config.yaml")
+	if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+		return candidate
+	}
+	return ""
+}
+
 func LoadConfig(path string) (Config, error) {
-	config := DefaultConfig()
+	root, err := runtimepaths.Home()
+	if err != nil {
+		return Config{}, err
+	}
+	config := defaults(root)
 	if strings.TrimSpace(path) == "" {
 		if env := strings.TrimSpace(os.Getenv("MODAO_D2C_CONFIG")); env != "" {
 			path = env
@@ -95,6 +127,7 @@ func LoadConfig(path string) (Config, error) {
 	if len(raw) > 1<<20 {
 		return Config{}, fmt.Errorf("配置超过 1MB 限制")
 	}
+	// Overlay individual fields: legacy paths.home does not relocate siblings.
 	decoder := yaml.NewDecoder(bytes.NewReader(raw))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&config); err != nil {
@@ -107,6 +140,14 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return config, nil
+}
+
+func (c Config) runtimeHome() string {
+	if strings.TrimSpace(c.Paths.Home) != "" {
+		return c.Paths.Home
+	}
+	root, _ := runtimepaths.Home()
+	return root
 }
 
 func (c *Config) Validate() error {
@@ -185,6 +226,9 @@ func expandHome(path string) (string, error) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
+		}
+		if path == "~" {
+			return filepath.Clean(home), nil
 		}
 		return filepath.Join(home, path[2:]), nil
 	}

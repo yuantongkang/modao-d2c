@@ -17,7 +17,7 @@ import (
 type Command struct {
 	Summary string
 	Usage   string
-	Run     func(context.Context, []string) error
+	Run     func(context.Context, *App, []string) error
 }
 
 type App struct {
@@ -48,6 +48,21 @@ func Exit(code int, format string, args ...any) error {
 	return &ExitError{Code: code, Err: fmt.Errorf(format, args...)}
 }
 
+// Invoke shares dispatch across the CLI, MCP and remote service. The caller
+// owns the context and streams; the command registry stores no request state.
+func (a *App) Invoke(ctx context.Context, name string, args []string) error {
+	command, ok := a.Commands[name]
+	if !ok {
+		return fmt.Errorf("未知内部命令：%s", name)
+	}
+	err := command.Run(ctx, a, args)
+	const unknown = "flag provided but not defined:"
+	if err != nil && strings.HasPrefix(err.Error(), unknown) {
+		return Exit(2, "未知参数：%s", strings.TrimSpace(strings.TrimPrefix(err.Error(), unknown)))
+	}
+	return err
+}
+
 func (a App) Run(args []string) int {
 	if a.Stdin == nil {
 		a.Stdin = os.Stdin
@@ -62,7 +77,7 @@ func (a App) Run(args []string) int {
 		a.PrintHelp()
 		return 0
 	}
-	command, ok := a.Commands[args[0]]
+	_, ok := a.Commands[args[0]]
 	if !ok {
 		fmt.Fprintf(a.Stderr, "%s: 未知子命令 %q\n", a.Name, args[0])
 		a.PrintHelpTo(a.Stderr)
@@ -70,7 +85,7 @@ func (a App) Run(args []string) int {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := command.Run(ctx, args[1:]); err != nil {
+	if err := a.Invoke(ctx, args[0], args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}

@@ -4,6 +4,30 @@
 
 以下示例使用 fish。将 `$url` 设为有权访问的墨刀分享链接，节点 ID 和尺寸请用实际值替换。
 
+## 多环境配置
+
+默认使用用户主目录下的 `.modao-d2c-cli`。开发、CI、MCP 或独立服务可分别设置 `MODAO_D2C_HOME`，使用各自可写的私有绝对路径。无需改系统 `HOME`。先用 `auth path` 核对登录文件位置，该命令不会登录。
+
+```fish
+env MODAO_D2C_HOME="$HOME/.modao-dev" modao-d2c auth path
+```
+
+```powershell
+$env:MODAO_D2C_HOME = Join-Path $env:USERPROFILE '.modao-dev'
+modao-d2c auth path
+```
+
+配置文件按 `--config` → `MODAO_D2C_CONFIG` → 运行目录下的 `config.yaml` 选择，仅读取首个选项。显式指定的文件缺失或包含未知字段时会报错。无用户主目录的服务建议设置 `MODAO_D2C_HOME`，以免沿用工作目录下的 `.modao-d2c-cli`。
+
+```yaml
+paths:
+  session: /run/secrets/modao/session.json
+```
+
+登录文件、浏览器 profile、输出和下载默认位于运行目录下的 `auth/session.json`、`profiles`、`out/runs/latest` 和 `downloads`。YAML 逐项覆盖这些默认值，`~` 仍指系统用户主目录。示例中的登录文件由服务私密挂载，缓存和守护进程状态留在可写目录。并行服务需另外分配不同的监听端口。
+
+**兼容性**：仅配置 `paths.home` 仍只影响使用该字段的缓存、守护进程等，不会改写其余路径。要整体隔离，设置 `MODAO_D2C_HOME` 并核对 YAML 中的显式覆盖。已有文件不会自动迁移。
+
 ## 常用任务
 
 ### 定位画板、分区与批注

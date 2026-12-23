@@ -13,9 +13,9 @@ func TestFindVisibleChildrenScope(t *testing.T) {
 	doc := buildSyntheticKiwiDoc()
 	section := doc.ByID["30:1"]
 	for _, child := range []*KiwiNode{
-		{GUID: KiwiGUID{30, 4}, HasParent: true, ParentGUID: section.GUID, HasVisible: true, Visible: false},
-		{GUID: KiwiGUID{30, 5}, HasParent: true, ParentGUID: section.GUID, InternalOnly: true},
-		{GUID: KiwiGUID{30, 6}, HasParent: true, ParentGUID: KiwiGUID{30, 2}, Type: "TEXT"},
+		{GUID: KiwiGUID{SessionID: 30, LocalID: 4}, HasParent: true, ParentGUID: section.GUID, HasVisible: true, Visible: false},
+		{GUID: KiwiGUID{SessionID: 30, LocalID: 5}, HasParent: true, ParentGUID: section.GUID, InternalOnly: true},
+		{GUID: KiwiGUID{SessionID: 30, LocalID: 6}, HasParent: true, ParentGUID: KiwiGUID{SessionID: 30, LocalID: 2}, Type: "TEXT"},
 	} {
 		doc.Nodes = append(doc.Nodes, child)
 	}
@@ -173,14 +173,14 @@ func TestScopedDecodeIntegrityAndBypass(t *testing.T) {
 }
 
 func TestKiwiScopeRetainsDerivedSymbolDataBlobs(t *testing.T) {
-	master := &KiwiNode{GUID: KiwiGUID{1, 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 32, Y: 32}}
+	master := &KiwiNode{GUID: KiwiGUID{SessionID: 1, LocalID: 1}, Type: "SYMBOL", Size: &KiwiVec2{X: 32, Y: 32}}
 	inst := &KiwiNode{
-		GUID:       KiwiGUID{2, 1},
+		GUID:       KiwiGUID{SessionID: 2, LocalID: 1},
 		Type:       "INSTANCE",
 		Size:       &KiwiVec2{X: 14, Y: 14},
 		SymbolData: &KiwiSymbolData{SymbolID: master.GUID},
 		DerivedSymbolData: []*KiwiNode{{
-			GUIDPath:       []KiwiGUID{{1, 2}},
+			GUIDPath:       []KiwiGUID{{SessionID: 1, LocalID: 2}},
 			FillGeometry:   []KiwiPathRef{{BlobIndex: 1, WindingRule: "ODD"}},
 			StrokeGeometry: []KiwiPathRef{{BlobIndex: 2, WindingRule: "ODD"}},
 		}},

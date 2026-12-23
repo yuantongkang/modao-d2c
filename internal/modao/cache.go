@@ -69,13 +69,7 @@ type DocCache struct {
 var docCacheMu sync.Mutex
 
 func OpenDocCache(config Config) *DocCache {
-	home := strings.TrimSpace(config.Paths.Home)
-	if home == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			home = filepath.Join(h, ".modao-d2c-cli")
-		}
-	}
-	return &DocCache{path: filepath.Join(home, "cache", "index.json")}
+	return &DocCache{path: filepath.Join(config.runtimeHome(), "cache", "index.json")}
 }
 
 func (c *DocCache) load() DocCacheIndex {

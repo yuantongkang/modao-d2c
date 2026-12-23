@@ -35,7 +35,7 @@ type designServer struct {
 func runServer(ctx context.Context, app *cli.App, args []string) error {
 	set := cli.NewFlagSet("modao-d2c server", app.Stderr)
 	bind := set.String("bind", "127.0.0.1:8787", "服务端具体 IP 和端口，例如 192.168.1.20:8787")
-	configPath := set.String("config", defaultConfigPath(), "服务端墨刀配置路径")
+	configPath := set.String("config", modao.DefaultConfigPath(), "服务端墨刀配置路径")
 	state := set.String("state-dir", "", "配对凭证的独立目录，默认位于工具主目录的 server 子目录")
 	var shares expandPathFlag
 	set.Var(&shares, "url", "允许访问的墨刀分享链接，可重复；缺省使用配置中的分享稿")

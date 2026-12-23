@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/yuantongkang/modao-d2c/internal/runtimepaths"
 	"github.com/yuantongkang/modao-d2c/internal/securefs"
 )
 
@@ -79,7 +80,11 @@ func validateProfile(path string) (string, error) {
 
 func prepareProfile(requested string) (dir string, temporary bool, lock *os.File, err error) {
 	if strings.TrimSpace(requested) == "" {
-		root, rootErr := validateProfile(filepath.Join(homeDir(), ".modao-d2c-cli", "profiles"))
+		home, homeErr := runtimepaths.Home()
+		if homeErr != nil {
+			return "", false, nil, homeErr
+		}
+		root, rootErr := validateProfile(filepath.Join(home, "profiles"))
 		if rootErr != nil {
 			return "", false, nil, rootErr
 		}
