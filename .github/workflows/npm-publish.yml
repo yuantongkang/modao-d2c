@@ -10,6 +10,15 @@ on:
         description: Publish to the public npm registry
         type: boolean
         default: false
+      build_run:
+        description: '复用当前提交已通过的 main push 构建（填写运行 ID，留空重新构建）'
+        type: string
+        default: ''
+      macos_runner:
+        description: '重新构建时使用的 macOS 运行器'
+        type: choice
+        options: [macos-26-intel, macos-26]
+        default: macos-26-intel
 
 permissions:
   contents: read
@@ -46,7 +55,8 @@ jobs:
           go test -race ./...
 
   native-macos:
-    runs-on: macos-latest
+    if: ${{ !inputs.build_run }}
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -90,14 +100,23 @@ jobs:
             -framework OpenGL -framework CoreFoundation -framework CoreGraphics -framework ImageIO -lz &
           pid_gl_x64=$!
 
-          wait "$pid_go_arm64" "$pid_go_x64" "$pid_gl_arm64" "$pid_gl_x64"
+          for pid in "$pid_go_arm64" "$pid_go_x64" "$pid_gl_arm64" "$pid_gl_x64"; do
+            wait "$pid"
+          done
 
           cp experimental/nativegl/render_worker.mjs dist/darwin-arm64/native-gl/render_worker.mjs
           cp experimental/nativegl/render_worker.mjs dist/darwin-x64/native-gl/render_worker.mjs
-          ./dist/darwin-arm64/modao-d2c doctor --gpu || true
-          file dist/darwin-arm64/native-gl/modao_gl.node dist/darwin-x64/native-gl/modao_gl.node
-          MODAO_NATIVE_GL_ADDON="$PWD/dist/darwin-arm64/native-gl/modao_gl.node" \
-            node dist/darwin-arm64/native-gl/render_worker.mjs --probe
+          for target in arm64 x64; do
+            arch="$target"
+            if [[ "$target" == x64 ]]; then arch=x86_64; fi
+            lipo "dist/darwin-$target/modao-d2c" -verify_arch "$arch"
+            lipo "dist/darwin-$target/native-gl/modao_gl.node" -verify_arch "$arch"
+          done
+          host="dist/darwin-$(node -p process.arch)"
+          "$host/modao-d2c" version
+          "$host/modao-d2c" doctor --gpu || echo '::warning::当前运行器未通过 GPU 自检'
+          MODAO_NATIVE_GL_ADDON="$PWD/$host/native-gl/modao_gl.node" \
+            node "$host/native-gl/render_worker.mjs" --probe
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: dist-darwin
@@ -105,6 +124,7 @@ jobs:
           if-no-files-found: error
 
   build-other:
+    if: ${{ !inputs.build_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -138,7 +158,9 @@ jobs:
             -o dist/win32-x64/modao-d2c.exe ./cmd/modao-d2c &
           pid_win_x64=$!
 
-          wait "$pid_linux_arm64" "$pid_linux_x64" "$pid_win_x64"
+          for pid in "$pid_linux_arm64" "$pid_linux_x64" "$pid_win_x64"; do
+            wait "$pid"
+          done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: dist-other
@@ -147,6 +169,10 @@ jobs:
 
   package:
     needs: [native-macos, build-other]
+    if: ${{ !cancelled() && (inputs.build_run != '' || (needs.native-macos.result == 'success' && needs.build-other.result == 'success')) }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -156,13 +182,29 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
+      - name: 验证复用构建来自本仓库当前提交的成功推送
+        if: inputs.build_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.build_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e \
+            '.event == "push" and .head_branch == "main" and .head_sha == env.GITHUB_SHA and
+             .head_repository.full_name == env.GITHUB_REPOSITORY and .conclusion == "success" and
+             .path == ".github/workflows/npm-publish.yml"' >/dev/null
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: dist-darwin
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run || github.run_id }}
           path: dist
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: dist-other
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run || github.run_id }}
           path: dist
       - name: Pack platform packages and verify installation
         run: |
@@ -202,7 +244,7 @@ jobs:
           if-no-files-found: error
 
   publish-platforms:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish && needs.package.result == 'success' && needs.test-go.result == 'success' && needs.test-scripts.result == 'success' }}
     needs: [package, test-go, test-scripts]
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -262,7 +304,7 @@ jobs:
           done
 
   publish-main:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish && needs.publish-platforms.result == 'success' }}
     needs: publish-platforms
     runs-on: ubuntu-latest
     timeout-minutes: 8
