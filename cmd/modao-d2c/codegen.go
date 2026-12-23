@@ -22,6 +22,7 @@ func runCodegen(ctx context.Context, app *cli.App, args []string) error {
 	input := set.String("input", "", "本地 design-spec.json 路径")
 	out := set.String("out", "", "新建输出目录，不覆盖已有目录")
 	layer := set.String("layer-id", "", "仅生成指定图层及其子树")
+	responsive := set.Bool("responsive", false, "根节点按容器宽度布局，使用设计稿的拉伸和定位约束")
 	paths := map[string]string{}
 	set.Func("asset", "指定图层切图，格式为 图层ID=文件.png，可重复", func(v string) error {
 		id, path, ok := strings.Cut(v, "=")
@@ -85,7 +86,7 @@ func runCodegen(ctx context.Context, app *cli.App, args []string) error {
 		}
 		assets[id] = b
 	}
-	bundle, err := modao.GenerateWebCode(ctx, &spec, strings.TrimSpace(*layer), assets)
+	bundle, err := modao.GenerateWebCode(ctx, &spec, strings.TrimSpace(*layer), assets, *responsive)
 	if err != nil {
 		return err
 	}

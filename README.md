@@ -103,6 +103,8 @@ modao-d2c codegen --input ./out/spec/design-spec.json --out ./out/web --asset 1:
 
 打开 `out/web/index.html` 看静态预览，或将 `Design.jsx`、`Design.vue` 中所需的组件连同 `styles.css` 和 PNG 复制到项目。`tokens.json` 列出每个 CSS 变量的值和来源图层。只生成搜索框时，追加 `--layer-id` 和搜索框容器的 ID。详见[布局与素材限制](GUIDE.md#离线生成组件)。
 
+从 `0.22.0` 起，可加 `--responsive` 让组件跟随容器宽度。例如，工具栏两端的按钮保持各自尺寸，右上角的角标按设计约束贴右定位，不占用按钮之间的间距。请用新版 `inspect` 重新生成规范来保留这些约束。
+
 ## 接入 AI 助手
 
 能运行终端命令的助手可以直接使用 CLI。也可以在完成登录后，选择对应客户端注册 MCP 服务：

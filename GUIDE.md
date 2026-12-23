@@ -60,6 +60,17 @@ modao-d2c codegen --input ./out/spec/design-spec.json --layer-id 1:5 --asset 1:3
 - 可重复传 `--asset 图层ID=路径`。完整 PNG 替代对应子树，按图层框显示。请用无外扩的切图，带阴影外扩的图片需要另行处理偏移。缺失素材和复杂样式见回执 `warnings`。单层描边按内描边近似，字体需本机可用。
 - 仅处理本地文件，规范与全部 PNG 各限 64 MiB。需要墨刀官方参考代码时仍用 `inspect --code`。
 
+#### 按设计约束生成响应式组件
+
+```fish
+modao-d2c inspect --url "$url" --board-id 1:2 --out ./out/spec-v22 --no-cache
+modao-d2c codegen --input ./out/spec-v22/design-spec.json --responsive --out ./out/fluid
+```
+
+默认保留根节点的设计宽度。`--responsive` 将根宽度设为父容器的 100%，高度沿用设计值。横排或竖排中的填充项随可用空间伸缩；绝对定位项按 `MIN`、`MAX`、`CENTER`、`STRETCH`、`SCALE` 分别保持起边距离、末边距离、中心偏移、两侧距离或尺寸与位置比例。没有约束时保留起边距离和原尺寸。旧规范仍可读取，缺失的约束需用新版重新提取。
+
+两种模式都会单独处理自动布局中的绝对定位图层，并核对主轴居中、末端及两端对齐。换行布局和无法复现的排列回退到坐标定位，详见 `warnings`。不会自动创建移动端画板或断点。
+
 ### 导出图标、插图和 SVG
 
 `slice` 按图层 ID 导出指定倍率的 PNG，无需预设切图规格。`assets --svg` 批量提取画板内的位图原图与矢量图标，`svg` 可单独导出单个矢量节点或整板全部图标。示例中 `1:2` 为画板 ID，`1:3` 为图标 ID。

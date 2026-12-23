@@ -26,6 +26,7 @@ type styleToken struct {
 
 type webGenerator struct {
 	CodeBundle
+	responsive       bool
 	scope            string
 	assets           map[string][]byte
 	tokens           map[string]*styleToken
@@ -35,7 +36,7 @@ type webGenerator struct {
 }
 
 // GenerateWebCode 用已提供的 PNG 替代对应子树，不访问外部资源。
-func GenerateWebCode(ctx context.Context, spec *DesignSpec, id string, assets map[string][]byte) (*CodeBundle, error) {
+func GenerateWebCode(ctx context.Context, spec *DesignSpec, id string, assets map[string][]byte, responsive bool) (*CodeBundle, error) {
 	if spec == nil || spec.SchemaVersion != 1 || spec.Tree == nil {
 		return nil, fmt.Errorf("需要 schemaVersion 为 1 且包含 tree 的 design-spec.json")
 	}
@@ -78,10 +79,14 @@ func GenerateWebCode(ctx context.Context, spec *DesignSpec, id string, assets ma
 			return nil, fmt.Errorf("切图需匹配唯一图层：%s", key)
 		}
 	}
-	g := webGenerator{assets: assets, scope: "mdc-" + SHA256Bytes([]byte(spec.Board.ID + "/" + root.ID))[:12], tokens: map[string]*styleToken{}, names: map[string]string{}, counts: map[string]int{}}
+	scopeKey := spec.Board.ID + "/" + root.ID
+	if responsive {
+		scopeKey += "/responsive"
+	}
+	g := webGenerator{assets: assets, responsive: responsive, scope: "mdc-" + SHA256Bytes([]byte(scopeKey))[:12], tokens: map[string]*styleToken{}, names: map[string]string{}, counts: map[string]int{}}
 	g.Files = map[string][]byte{}
 	fmt.Fprintf(&g.css, ".%s, .%s * { box-sizing: border-box; position: relative; flex: none; min-inline-size: 0; }\n", g.scope, g.scope)
-	g.node(root, nil, "", 0)
+	g.node(root, nil, "", 0, 0)
 	if len(g.Files) != len(assets) {
 		return nil, fmt.Errorf("切图不在导出范围内，或已被父层切图覆盖")
 	}
@@ -136,7 +141,7 @@ func webPx(v float64) string { return strconv.FormatFloat(round2(v), 'f', -1, 64
 // 规范按画板给出坐标，子节点列表可能按图层堆叠顺序排列。仅在坐标能复现时使用单轴布局。
 func webFlow(n *SpecNode) ([]*SpecNode, string, string) {
 	l := n.Layout
-	if l == nil || len(n.Children) == 0 || n.Text != nil || min(l.Gap, l.PaddingL, l.PaddingR, l.PaddingTop, l.PaddingB) < 0 {
+	if l == nil || l.Wrap || len(n.Children) == 0 || n.Text != nil || min(l.Gap, l.PaddingL, l.PaddingR, l.PaddingTop, l.PaddingB) < 0 {
 		return n.Children, "", ""
 	}
 	vertical := l.Mode == "VERTICAL"
@@ -149,24 +154,61 @@ func webFlow(n *SpecNode) ([]*SpecNode, string, string) {
 		}
 		return c.X, c.Y, c.W, c.H
 	}
-	kids := slices.Clone(n.Children)
+	var kids, overlays []*SpecNode
+	for _, c := range n.Children {
+		if c.Layout != nil && c.Layout.Absolute {
+			overlays = append(overlays, c)
+		} else {
+			kids = append(kids, c)
+		}
+	}
+	if len(kids) == 0 {
+		return n.Children, "", ""
+	}
 	sort.SliceStable(kids, func(i, j int) bool { a, _, _, _ := axis(kids[i]); b, _, _, _ := axis(kids[j]); return a < b })
-	main, cross, _, span := axis(n)
+	main, cross, extent, span := axis(n)
 	dir, start, before, after := "row", l.PaddingL, l.PaddingTop, l.PaddingB
 	if vertical {
 		dir, start, before, after = "column", l.PaddingTop, l.PaddingL, l.PaddingR
 	}
 	cursor := main + start
+	end := l.PaddingR
+	if vertical {
+		end = l.PaddingB
+	}
+	gap := l.Gap
+	free := extent - start - end - gap*float64(len(kids)-1)
+	for _, child := range kids {
+		_, _, size, _ := axis(child)
+		free -= size
+	}
+	switch l.Primary {
+	case "", "flex-start":
+	case "center":
+		cursor += free / 2
+	case "flex-end":
+		cursor += free
+	case "space-between":
+		if len(kids) > 1 {
+			gap += max(0, free) / float64(len(kids)-1)
+		}
+	default:
+		return n.Children, "", ""
+	}
 	first, center, last := true, true, true
 	for _, c := range kids {
 		p, q, size, h := axis(c)
 		if math.Abs(p-cursor) > .02 {
 			return n.Children, "", ""
 		}
-		cursor += size + l.Gap
+		cursor += size + gap
 		first = first && math.Abs(q-cross-before) <= .02
 		center = center && math.Abs(q-cross-(span+before-after-h)/2) <= .02
 		last = last && math.Abs(q-cross-span+after+h) <= .02
+	}
+	kids = append(kids, overlays...)
+	if l.Counter == "center" && center || l.Counter == "flex-end" && last {
+		return kids, dir, l.Counter
 	}
 	switch {
 	case first:
@@ -186,7 +228,7 @@ var (
 	webFamily = regexp.MustCompile(`^[\pL\pN ._-]+$`)
 )
 
-func (g *webGenerator) node(n, parent *SpecNode, flow string, depth int) {
+func (g *webGenerator) node(n, parent *SpecNode, flow string, depth, z int) {
 	g.Nodes++
 	class := "mdc-" + strconv.Itoa(g.Nodes)
 	selector := "." + g.scope + " ." + class
@@ -202,13 +244,10 @@ func (g *webGenerator) node(n, parent *SpecNode, flow string, depth int) {
 	prop := func(k, v string) { fmt.Fprintf(&g.css, "  %s: %s;\n", k, v) }
 	token := func(k, v string) string { return g.token(k, v, n.ID) }
 	warn := func(s string) { g.Warnings = append(g.Warnings, n.ID+"："+s) }
-	prop("inline-size", webPx(n.W))
-	prop("block-size", webPx(n.H))
-	if parent != nil && flow == "" {
-		prop("position", "absolute")
-		prop("left", webPx(n.X-parent.X))
-		prop("top", webPx(n.Y-parent.Y))
+	if z > 0 {
+		prop("z-index", strconv.Itoa(z))
 	}
+	webPlacement(n, parent, flow, g.responsive, prop)
 	if data, ok := g.assets[n.ID]; ok {
 		file := "layer-" + strconv.Itoa(g.Nodes) + ".png"
 		g.Files[file] = data
@@ -225,6 +264,9 @@ func (g *webGenerator) node(n, parent *SpecNode, flow string, depth int) {
 		prop("display", "flex")
 		prop("flex-direction", dir)
 		prop("align-items", align)
+		if l.Primary != "" {
+			prop("justify-content", l.Primary)
+		}
 		space := func(v float64) string {
 			if v == 0 {
 				return "0"
@@ -234,11 +276,13 @@ func (g *webGenerator) node(n, parent *SpecNode, flow string, depth int) {
 		prop("gap", space(l.Gap))
 		prop("padding", strings.Join([]string{space(l.PaddingTop), space(l.PaddingR), space(l.PaddingB), space(l.PaddingL)}, " "))
 	} else if len(kids) > 0 {
-		if n.Layout != nil && n.Layout.Mode != "NONE" {
+		if n.Layout != nil && n.Layout.Mode != "" && n.Layout.Mode != "NONE" {
 			warn("自动布局与坐标不一致，保留相对父层的定位")
 		}
 		kids = slices.Clone(kids)
-		slices.Reverse(kids)
+		if n.Layout == nil || !n.Layout.ReverseDraw {
+			slices.Reverse(kids)
+		}
 	}
 	if n.Opacity != nil {
 		prop("opacity", strconv.FormatFloat(*n.Opacity, 'f', -1, 64))
@@ -309,11 +353,22 @@ func (g *webGenerator) node(n, parent *SpecNode, flow string, depth int) {
 	if vector || len(n.ImageHashes) > 0 || color != "" && !webColor.MatchString(color) {
 		warn("缺少素材，可通过 --asset 指定图层 PNG")
 	}
+	var stack map[*SpecNode]int
+	if dir != "" && kids[len(kids)-1].Layout != nil && kids[len(kids)-1].Layout.Absolute {
+		stack = make(map[*SpecNode]int, len(kids))
+		for i, c := range n.Children {
+			stack[c] = len(kids) - i
+			if n.Layout.ReverseDraw {
+				stack[c] = i + 1
+			}
+		}
+		prop("isolation", "isolate")
+	}
 	g.css.WriteString("}\n")
 	for _, child := range kids {
 		g.markup.WriteByte('\n')
 		g.jsx.WriteByte('\n')
-		g.node(child, n, dir, depth+1)
+		g.node(child, n, dir, depth+1, stack[child])
 	}
 	if len(kids) > 0 {
 		g.markup.WriteString("\n" + indent)

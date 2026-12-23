@@ -1096,7 +1096,7 @@ func buildAutoLayoutDSL(n, parent *KiwiNode) map[string]any {
 		al["autoLayoutDirection"] = dir
 		al["autoLayoutItemSpacing"] = round6(spacing)
 		al["autoLayoutCounterItemSpacing"] = round6(n.StackCounterSpacing)
-		al["autoLayoutItemReverseDraw"] = false
+		al["autoLayoutItemReverseDraw"] = n.AutoLayoutReverseDraw
 		al["autoLayoutIncludeBorders"] = false
 
 		primaryAlign := mapStackAlignToCSS(n.StackPrimaryAlignItems)

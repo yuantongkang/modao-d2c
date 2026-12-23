@@ -260,12 +260,19 @@ type DSLImageAsset struct {
 }
 
 type SpecAutoLayout struct {
-	Mode       string  `json:"mode,omitempty"`
-	Gap        float64 `json:"gap,omitempty"`
-	PaddingTop float64 `json:"paddingTop,omitempty"`
-	PaddingR   float64 `json:"paddingRight,omitempty"`
-	PaddingB   float64 `json:"paddingBottom,omitempty"`
-	PaddingL   float64 `json:"paddingLeft,omitempty"`
+	Primary     string  `json:"primary,omitempty"`
+	Counter     string  `json:"counter,omitempty"`
+	Absolute    bool    `json:"absolute,omitempty"`
+	FillWidth   bool    `json:"fillWidth,omitempty"`
+	FillHeight  bool    `json:"fillHeight,omitempty"`
+	Wrap        bool    `json:"wrap,omitempty"`
+	ReverseDraw bool    `json:"reverseDraw,omitempty"`
+	Mode        string  `json:"mode,omitempty"`
+	Gap         float64 `json:"gap,omitempty"`
+	PaddingTop  float64 `json:"paddingTop,omitempty"`
+	PaddingR    float64 `json:"paddingRight,omitempty"`
+	PaddingB    float64 `json:"paddingBottom,omitempty"`
+	PaddingL    float64 `json:"paddingLeft,omitempty"`
 }
 
 type SpecText struct {
@@ -281,24 +288,26 @@ type SpecText struct {
 }
 
 type SpecNode struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Type        string          `json:"type"`
-	ParentGuids []string        `json:"parentGuids,omitempty"`
-	X           float64         `json:"x"`
-	Y           float64         `json:"y"`
-	W           float64         `json:"w"`
-	H           float64         `json:"h"`
-	Radius      string          `json:"radius,omitempty"`
-	Fills       []string        `json:"fills,omitempty"`
-	Strokes     []string        `json:"strokes,omitempty"`
-	Effects     []string        `json:"effects,omitempty"`
-	Opacity     *float64        `json:"opacity,omitempty"`
-	Layout      *SpecAutoLayout `json:"layout,omitempty"`
-	Text        *SpecText       `json:"text,omitempty"`
-	ImageHashes []string        `json:"imageHashes,omitempty"`
-	SVGSha      string          `json:"svgSha,omitempty"`
-	Children    []*SpecNode     `json:"children,omitempty"`
+	HorizontalConstraint string          `json:"horizontalConstraint,omitempty"`
+	VerticalConstraint   string          `json:"verticalConstraint,omitempty"`
+	ID                   string          `json:"id"`
+	Name                 string          `json:"name"`
+	Type                 string          `json:"type"`
+	ParentGuids          []string        `json:"parentGuids,omitempty"`
+	X                    float64         `json:"x"`
+	Y                    float64         `json:"y"`
+	W                    float64         `json:"w"`
+	H                    float64         `json:"h"`
+	Radius               string          `json:"radius,omitempty"`
+	Fills                []string        `json:"fills,omitempty"`
+	Strokes              []string        `json:"strokes,omitempty"`
+	Effects              []string        `json:"effects,omitempty"`
+	Opacity              *float64        `json:"opacity,omitempty"`
+	Layout               *SpecAutoLayout `json:"layout,omitempty"`
+	Text                 *SpecText       `json:"text,omitempty"`
+	ImageHashes          []string        `json:"imageHashes,omitempty"`
+	SVGSha               string          `json:"svgSha,omitempty"`
+	Children             []*SpecNode     `json:"children,omitempty"`
 }
 
 // BuildDesignSpec converts raw Modao pixTreeDslNodes JSON into a compact,
@@ -354,16 +363,18 @@ func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 		w := round2(floatField(m, "width", "w"))
 		h := round2(floatField(m, "height", "h"))
 		node := &SpecNode{
-			ID:          strField(m, "guid", "id"),
-			Name:        strField(m, "name"),
-			Type:        nodeType,
-			ParentGuids: stringSliceField(m, "parentGuids"),
-			X:           round2(gLeft - originX),
-			Y:           round2(gTop - originY),
-			W:           w,
-			H:           h,
-			Radius:      extractRadiusString(m),
-			SVGSha:      strField(m, "svgSha"),
+			HorizontalConstraint: strField(m, "horizontalConstraint"),
+			VerticalConstraint:   strField(m, "verticalConstraint"),
+			ID:                   strField(m, "guid", "id"),
+			Name:                 strField(m, "name"),
+			Type:                 nodeType,
+			ParentGuids:          stringSliceField(m, "parentGuids"),
+			X:                    round2(gLeft - originX),
+			Y:                    round2(gTop - originY),
+			W:                    w,
+			H:                    h,
+			Radius:               extractRadiusString(m),
+			SVGSha:               strField(m, "svgSha"),
 		}
 		if node.Radius != "" {
 			radiusSet[node.Radius] = struct{}{}
@@ -795,12 +806,16 @@ func extractAutoLayout(raw any) *SpecAutoLayout {
 	pr := round2(floatField(am, "autoLayoutPaddingRight", "stackPaddingRight", "paddingRight"))
 	pb := round2(floatField(am, "autoLayoutPaddingBottom", "stackPaddingBottom", "paddingBottom"))
 	pl := round2(floatField(am, "autoLayoutPaddingLeft", "stackHorizontalPadding", "paddingLeft"))
+	absolute, _ := am["autoLayoutItemAbsolutePos"].(bool)
+	reverse, _ := am["autoLayoutItemReverseDraw"].(bool)
+	fw, fh := floatField(am, "autoLayoutWidthResize") == 2, floatField(am, "autoLayoutHeightResize") == 2
 	if mode == "" || strings.EqualFold(mode, "NONE") {
-		if gap == 0 && pt == 0 && pr == 0 && pb == 0 && pl == 0 {
+		if !absolute && !fw && !fh && gap == 0 && pt == 0 && pr == 0 && pb == 0 && pl == 0 {
 			return nil
 		}
 	}
-	return &SpecAutoLayout{Mode: mode, Gap: gap, PaddingTop: pt, PaddingR: pr, PaddingB: pb, PaddingL: pl}
+	return &SpecAutoLayout{Mode: mode, Gap: gap, PaddingTop: pt, PaddingR: pr, PaddingB: pb, PaddingL: pl,
+		Primary: strField(am, "autoLayoutPrimaryAlign"), Counter: strField(am, "autoLayoutCounterAlign"), Absolute: absolute, ReverseDraw: reverse, FillWidth: fw, FillHeight: fh, Wrap: strField(am, "stackWrap") == "WRAP" || floatField(am, "autoLayoutDirection") == 3}
 }
 
 func SaveDesignSpecDirectoryWithSpec(dir string, rawDSL []byte, spec *DesignSpec) (*DesignSpec, error) {
