@@ -22,7 +22,7 @@ modao-d2c version
 modao-d2c comments --help
 ```
 
-读取评论前必须确认帮助包含 `-url` 和 `-out`。技能版本不代表已安装的 CLI 版本。0.15.0 起可直接使用 npm 包中的 `comments` 和 `auth login --url`。未安装或命令不兼容时，也可在 WorkBuddy 技能包 `SKILL.md` 所在目录执行下列命令。需要 Git、Go 1.26 和下载公开源码及 go.mod 依赖的网络权限；缺少 Go 时请用户从 https://go.dev/dl/ 安装对应系统版本或提供已构建的 CLI。构建只使用新建的临时目录，将包内六个 Go 文件应用到固定版本的公开源码，不改动现有项目。后续步骤在同一 shell 运行或使用生成的绝对路径。
+读取评论前必须确认帮助包含 `-url` 和 `-out`。技能版本不代表已安装的 CLI 版本。0.15.0 起可直接使用 npm 包中的 `comments` 和 `auth login --url`。未安装或命令不兼容时，也可在 WorkBuddy 技能包 `SKILL.md` 所在目录执行下列命令。需要 Git、Go 1.27 和下载公开源码及 go.mod 依赖的网络权限；缺少 Go 时请用户从 https://go.dev/dl/ 安装对应系统版本或提供已构建的 CLI。构建只使用新建的临时目录，将包内六个 Go 文件应用到固定版本的公开源码，不改动现有项目。后续步骤在同一 shell 运行或使用生成的绝对路径。
 
 从 GitHub 克隆时，在仓库的 `skill/modao-d2c` 目录执行同样的命令，脚本会直接构建当前仓库里的 CLI。
 

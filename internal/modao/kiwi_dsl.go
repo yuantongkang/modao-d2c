@@ -464,6 +464,12 @@ func (c *kiwiDSLConverter) convertNode(
 		"horizontalConstraint": hConstraint,
 		"verticalConstraint":   vConstraint,
 	}
+	if eff.Mask && eff.MaskType != "" {
+		out["maskType"] = eff.MaskType
+	}
+	if eff.Type == "INSTANCE" && eff.SymbolData != nil && !eff.SymbolData.SymbolID.IsZero() {
+		out["componentId"] = eff.SymbolData.SymbolID.String()
+	}
 	if eff.AliasName != "" {
 		out["aliasName"] = eff.AliasName
 	}
@@ -581,22 +587,42 @@ func (c *kiwiDSLConverter) convertNode(
 	// Vector / Geometry paths.
 	if eff.Type == "VECTOR" || eff.Type == "BOOLEAN_OPERATION" || eff.Type == "STAR" || eff.Type == "LINE" || eff.Type == "ELLIPSE" || eff.Type == "REGULAR_POLYGON" {
 		if len(eff.FillGeometry) > 0 {
-			idx := int(eff.FillGeometry[0].BlobIndex)
-			if idx >= 0 && idx < len(c.doc.Blobs) {
-				if d := DecodePathBlob(c.doc.Blobs[idx]); d != "" {
-					out["fillGeometry"] = d
-					if eff.FillGeometry[0].WindingRule != "" {
-						out["fillGeometryWindingRule"] = eff.FillGeometry[0].WindingRule
-					}
+			var geoms []map[string]any
+			for i, fg := range eff.FillGeometry {
+				idx := int(fg.BlobIndex)
+				if idx < 0 || idx >= len(c.doc.Blobs) {
+					continue
 				}
+				if d := DecodePathBlob(c.doc.Blobs[idx]); d != "" {
+					if i == 0 {
+						out["fillGeometry"] = d
+						if fg.WindingRule != "" {
+							out["fillGeometryWindingRule"] = fg.WindingRule
+						}
+					}
+					geoms = append(geoms, map[string]any{"path": d, "windingRule": fg.WindingRule})
+				}
+			}
+			if len(geoms) > 1 {
+				out["fillGeometries"] = geoms
 			}
 		}
 		if len(eff.StrokeGeometry) > 0 {
-			idx := int(eff.StrokeGeometry[0].BlobIndex)
-			if idx >= 0 && idx < len(c.doc.Blobs) {
-				if d := DecodePathBlob(c.doc.Blobs[idx]); d != "" {
-					out["strokeGeometry"] = d
+			var geoms []map[string]any
+			for i, sg := range eff.StrokeGeometry {
+				idx := int(sg.BlobIndex)
+				if idx < 0 || idx >= len(c.doc.Blobs) {
+					continue
 				}
+				if d := DecodePathBlob(c.doc.Blobs[idx]); d != "" {
+					if i == 0 {
+						out["strokeGeometry"] = d
+					}
+					geoms = append(geoms, map[string]any{"path": d, "windingRule": sg.WindingRule})
+				}
+			}
+			if len(geoms) > 1 {
+				out["strokeGeometries"] = geoms
 			}
 		}
 		if eff.Type == "VECTOR" {
@@ -1068,6 +1094,14 @@ func buildAutoLayoutDSL(n, parent *KiwiNode) map[string]any {
 		al["minWidth"] = round6(n.MinSize.X)
 		al["minHeight"] = round6(n.MinSize.Y)
 	}
+	if n.MaxSize != nil {
+		if n.MaxSize.X > 0 {
+			al["maxWidth"] = round6(n.MaxSize.X)
+		}
+		if n.MaxSize.Y > 0 {
+			al["maxHeight"] = round6(n.MaxSize.Y)
+		}
+	}
 	if n.StackChildCounterSizing != "" {
 		al["stackChildCounterSizing"] = n.StackChildCounterSizing
 	}
@@ -1097,7 +1131,7 @@ func buildAutoLayoutDSL(n, parent *KiwiNode) map[string]any {
 		al["autoLayoutItemSpacing"] = round6(spacing)
 		al["autoLayoutCounterItemSpacing"] = round6(n.StackCounterSpacing)
 		al["autoLayoutItemReverseDraw"] = n.AutoLayoutReverseDraw
-		al["autoLayoutIncludeBorders"] = false
+		al["autoLayoutIncludeBorders"] = n.HasAutoLayoutBorder && n.AutoLayoutIncludeBorder
 
 		primaryAlign := mapStackAlignToCSS(n.StackPrimaryAlignItems)
 		counterAlign := mapStackAlignToCSS(n.StackCounterAlignItems)
@@ -1227,7 +1261,92 @@ func attachTextDSL(out map[string]any, n *KiwiNode) {
 	}
 	out["textTruncation"] = trunc
 	out["maxLines"] = n.MaxLines
+	if n.ParagraphIndent != 0 {
+		out["paragraphIndent"] = round6(n.ParagraphIndent)
+	}
+	if n.ParagraphSpacing > 0 {
+		out["paragraphSpacing"] = round6(n.ParagraphSpacing)
+	}
+	if runs := extractKiwiTextRuns(n, fontFamily, fontStyle, fontSize); len(runs) > 1 {
+		out["textRuns"] = runs
+	}
 	out["inheritTextStyleID"] = n.InheritTextStyle.String()
+}
+
+func extractKiwiTextRuns(n *KiwiNode, baseFamily, baseStyle string, baseSize float64) []map[string]any {
+	if n == nil || n.TextData == nil || len(n.TextData.CharacterStyleIDs) == 0 || len(n.TextData.StyleOverrideTable) == 0 {
+		return nil
+	}
+	runes := []rune(n.TextData.Characters)
+	if len(runes) == 0 {
+		return nil
+	}
+	overrides := make(map[int32]KiwiTextStyleOverride, len(n.TextData.StyleOverrideTable))
+	for _, ov := range n.TextData.StyleOverrideTable {
+		overrides[ov.StyleID] = ov
+	}
+	baseWeight := resolveKiwiFontWeight(n)
+	styleAt := func(i int) int32 {
+		if i < len(n.TextData.CharacterStyleIDs) {
+			return n.TextData.CharacterStyleIDs[i]
+		}
+		return 0
+	}
+	var runs []map[string]any
+	for start := 0; start < len(runes); {
+		sid := styleAt(start)
+		end := start + 1
+		for end < len(runes) && styleAt(end) == sid {
+			end++
+		}
+		fam, sty, sz, weight := baseFamily, baseStyle, baseSize, baseWeight
+		textCase, textDec := strings.ToLower(n.TextCase), strings.ToLower(n.TextDecoration)
+		paints := n.FillPaints
+		if ov, ok := overrides[sid]; ok {
+			if ov.FontName != nil {
+				if ov.FontName.Family != "" {
+					fam = ov.FontName.Family
+				}
+				if ov.FontName.Style != "" {
+					sty = ov.FontName.Style
+					if w := parseFontWeightFromStyle(sty); w > 0 {
+						weight = w
+					}
+				}
+			}
+			if ov.FontSize > 0 {
+				sz = ov.FontSize
+			}
+			if len(ov.FillPaints) > 0 {
+				paints = ov.FillPaints
+			}
+			if ov.TextCase != "" {
+				textCase = strings.ToLower(ov.TextCase)
+			}
+			if ov.TextDecoration != "" {
+				textDec = strings.ToLower(ov.TextDecoration)
+			}
+		}
+		run := map[string]any{
+			"text":       string(runes[start:end]),
+			"fontFamily": fam,
+			"fontStyle":  sty,
+			"fontSize":   round6(sz),
+			"fontWeight": weight,
+		}
+		if len(paints) > 0 {
+			run["fillPaints"] = convertPaints(paints, 0, 0)
+		}
+		if textCase != "" && textCase != "original" && textCase != "origin" {
+			run["textCase"] = textCase
+		}
+		if textDec != "" && textDec != "none" {
+			run["textDecoration"] = textDec
+		}
+		runs = append(runs, run)
+		start = end
+	}
+	return runs
 }
 
 func resolveKiwiFontWeight(n *KiwiNode) int {
@@ -1247,7 +1366,11 @@ func resolveKiwiFontWeight(n *KiwiNode) int {
 	if n.FontName == nil {
 		return 400
 	}
-	style := strings.ToLower(n.FontName.Style)
+	return parseFontWeightFromStyle(n.FontName.Style)
+}
+
+func parseFontWeightFromStyle(raw string) int {
+	style := strings.ToLower(raw)
 	switch {
 	case strings.Contains(style, "black") || strings.Contains(style, "heavy"):
 		return 900

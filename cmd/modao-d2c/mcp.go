@@ -346,6 +346,55 @@ func (r *mcpRuntime) buildServer(app *cli.App) *mcp.Server {
 				}, true),
 				Handler: r.handleDiff,
 			},
+			{
+				Name:        "modao_capabilities",
+				Title:       "查询代码生成能力与限制",
+				Description: "返回支持的 12 种 Web/移动端代码生成目标、10 种 Starter 工程模板、输入格式、响应式断点约定与限制。",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(true), IdempotentHint: mcp.BoolPtr(true)},
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+				Handler:     r.handleCapabilities,
+			},
+			{
+				Name:        "modao_tokens",
+				Title:       "提取设计 Token 与色板",
+				Description: "离线从本地 design-spec.json / dsl.json / Figma REST JSON、内联 nodes 或 Figma 链接提取颜色、间距、排版与变量 Token。",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(true), IdempotentHint: mcp.BoolPtr(true)},
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"inputPath": map[string]any{"type": "string", "description": "本地 design-spec.json / dsl.json / Figma JSON 路径"},
+						"nodes":     map[string]any{"description": "内联 JSON 对象或节点数组（支持 Figma REST 或 design-spec）"},
+						"url":       map[string]any{"type": "string", "description": "Figma 画板链接（需设置 FIGMA_TOKEN）"},
+					},
+				},
+				Handler: r.handleTokens,
+			},
+			{
+				Name:        "modao_codegen",
+				Title:       "离线多目标代码生成",
+				Description: "将本地 design-spec.json / dsl.json、内联 Figma REST JSON 或 Figma 链接转换为 12 种目标代码（html/react/vue/svelte/styled-components/tailwind/react-tailwind/vue-tailwind/twig/flutter/swiftui/compose），支持 Name @ 360 响应式断点与诊断。",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: mcp.BoolPtr(true), IdempotentHint: mcp.BoolPtr(true)},
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"inputPath":            map[string]any{"type": "string", "description": "本地 design-spec.json / dsl.json / Figma JSON 路径"},
+						"nodes":                map[string]any{"description": "内联 JSON 对象或节点数组"},
+						"url":                  map[string]any{"type": "string", "description": "Figma 画板链接（需设置 FIGMA_TOKEN）"},
+						"target":               map[string]any{"type": "string", "enum": modao.CodegenTargets, "description": "目标格式，默认 react-tailwind"},
+						"layerId":              map[string]any{"type": "string", "description": "仅转换指定图层 ID 及其子树"},
+						"responsive":           map[string]any{"type": "boolean", "description": "启用响应式约束布局"},
+						"useTailwind4":         map[string]any{"type": "boolean", "description": "使用 Tailwind v4（默认 true）"},
+						"customTailwindPrefix": map[string]any{"type": "string", "description": "自定义 Tailwind 前缀"},
+						"tailwindSpacing":      map[string]any{"type": "string", "description": "Tailwind v4 自定义 --spacing（如 0.5rem 或 8px）"},
+						"roundTailwindValues":  map[string]any{"type": "boolean", "description": "吸附尺寸/圆角到标准档位"},
+						"roundTailwindColors":  map[string]any{"type": "boolean", "description": "吸附颜色到 Tailwind 调色板"},
+						"embedVectors":         map[string]any{"type": "boolean", "description": "将矢量路径内联为 SVG"},
+						"showLayerNames":       map[string]any{"type": "boolean", "description": "保留 data-layer 图层名"},
+						"useColorVariables":    map[string]any{"type": "boolean", "description": "使用 CSS 颜色变量"},
+					},
+				},
+				Handler: r.handleCodegen,
+			},
 		},
 	}
 }
@@ -924,6 +973,93 @@ func (r *mcpRuntime) handleDiff(ctx context.Context, args map[string]any) (any, 
 		cliArgs = append(cliArgs, "--out="+outDir)
 	}
 	return r.invokeCLI(ctx, "diff", cliArgs)
+}
+
+func (r *mcpRuntime) handleCapabilities(_ context.Context, _ map[string]any) (any, error) {
+	return modao.Capabilities(), nil
+}
+
+func (r *mcpRuntime) resolveCodegenInput(ctx context.Context, args map[string]any) ([]byte, error) {
+	inputPath := argString(args, "inputPath")
+	urlVal := argString(args, "url")
+	rawNodes, hasNodes := args["nodes"]
+	provided := 0
+	if inputPath != "" {
+		provided++
+	}
+	if urlVal != "" {
+		provided++
+	}
+	if hasNodes && rawNodes != nil {
+		provided++
+	}
+	if provided != 1 {
+		return nil, fmt.Errorf("请仅提供 inputPath、nodes 或 url 其中一项")
+	}
+	if inputPath != "" {
+		return os.ReadFile(inputPath)
+	}
+	if urlVal != "" {
+		return modao.FetchFigmaDesign(ctx, urlVal, os.Getenv("FIGMA_TOKEN"))
+	}
+	return json.Marshal(rawNodes)
+}
+
+func (r *mcpRuntime) handleTokens(ctx context.Context, args map[string]any) (any, error) {
+	data, err := r.resolveCodegenInput(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return modao.ExtractDesignTokens(data)
+}
+
+func (r *mcpRuntime) handleCodegen(ctx context.Context, args map[string]any) (any, error) {
+	data, err := r.resolveCodegenInput(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	opts := modao.CodegenOptions{
+		Target:          argString(args, "target"),
+		LayerID:         argString(args, "layerId"),
+		TailwindPrefix:  argString(args, "customTailwindPrefix"),
+		TailwindSpacing: argString(args, "tailwindSpacing"),
+	}
+	if v, ok, err := argOptionalBool(args, "responsive"); err != nil {
+		return nil, err
+	} else if ok {
+		opts.Responsive = v
+	}
+	if v, ok, err := argOptionalBool(args, "useTailwind4"); err != nil {
+		return nil, err
+	} else if ok {
+		opts.TailwindV4 = &v
+	}
+	if v, ok, err := argOptionalBool(args, "roundTailwindValues"); err != nil {
+		return nil, err
+	} else if ok {
+		opts.RoundTailwindValues = v
+	}
+	if v, ok, err := argOptionalBool(args, "roundTailwindColors"); err != nil {
+		return nil, err
+	} else if ok {
+		opts.RoundTailwindColors = v
+	}
+	if v, ok, err := argOptionalBool(args, "embedVectors"); err != nil {
+		return nil, err
+	} else if ok {
+		opts.EmbedVectors = v
+	}
+	if v, ok, err := argOptionalBool(args, "showLayerNames"); err != nil {
+		return nil, err
+	} else if ok {
+		opts.ShowLayerNames = v
+	}
+	if v, ok, err := argOptionalBool(args, "useColorVariables"); err != nil {
+		return nil, err
+	} else if ok {
+		opts.UseColorVariables = v
+	}
+	return modao.ConvertDesign(ctx, data, opts)
 }
 
 func argString(args map[string]any, key string) string {

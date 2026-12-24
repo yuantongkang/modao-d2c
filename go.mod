@@ -1,6 +1,6 @@
 module github.com/yuantongkang/modao-d2c
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/chromedp/chromedp v0.14.2

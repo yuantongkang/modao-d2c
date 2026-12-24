@@ -49,8 +49,11 @@ func init() {
 
 		"comments": {Summary: "零浏览器读取分享稿全部评论与回复，导出 Markdown 或 JSON", Run: runComments},
 
-		"inspect": {Summary: "零浏览器提取量化设计规范（含可选 React/Vue/HTML 代码）", Run: runInspect},
-		"codegen": {Summary: "从本地 design-spec.json 离线生成 HTML、CSS 和样式变量", Run: runCodegen},
+		"inspect":      {Summary: "零浏览器提取量化设计规范（含可选 React/Vue/HTML 代码）", Run: runInspect},
+		"codegen":      {Summary: "离线将设计规范或 Figma JSON 转为 12 种 Web/移动端代码或 Starter 工程", Run: runCodegen},
+		"capabilities": {Summary: "输出支持的代码生成目标、工程模板、输入格式与限制", Run: runCapabilities},
+		"tokens":       {Summary: "从本地设计规范或 Figma JSON 提取颜色、间距与排版 Token", Run: runTokens},
+		"serve":        {Summary: "启动本机离线转换 HTTP API（/api/v1/capabilities|inspect|convert）", Run: runServe},
 		"capture": {Summary: "采集画板 JSX/CSS、纯 Go 渲染的 PNG 与证据包", Run: runCapture},
 		"slice":   {Summary: "零浏览器任意倍率 1×/2×/3× PNG 或矢量 SVG 切图（免预设）", Run: runSlice},
 		"image":   {Summary: "检查本地 PNG 的透明边界、哈希或按像素裁剪", Run: runImage},

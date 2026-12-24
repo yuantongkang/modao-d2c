@@ -41,6 +41,7 @@ test('packAll builds 5 platform tarballs, 1 thin main tarball, and SHA256SUMS', 
     writeFileSync(path.join(fakeRepo, 'package.json'), `${JSON.stringify(rootPkg, null, 2)}\n`);
     writeFileSync(path.join(fakeRepo, 'LICENSE'), 'MIT\n');
     writeFileSync(path.join(fakeRepo, 'GUIDE.md'), '# Guide\n');
+    writeFileSync(path.join(fakeRepo, 'KNOWN_GAPS.md'), '# Known Gaps\n');
     writeFileSync(path.join(fakeRepo, 'SERVER.md'), '# Server\n');
     writeFileSync(path.join(fakeRepo, 'bin', 'modao-d2c.cjs'), readFileSync(path.join(repoRoot, 'bin', 'modao-d2c.cjs')));
 

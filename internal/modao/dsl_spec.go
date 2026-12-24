@@ -239,14 +239,77 @@ type SpecBoard struct {
 }
 
 type SpecSummary struct {
-	TotalNodes  int            `json:"totalNodes"`
-	TypeCounts  map[string]int `json:"typeCounts"`
-	Colors      []string       `json:"colors,omitempty"`
-	FontStyles  []string       `json:"fontStyles,omitempty"`
-	Radii       []string       `json:"radii,omitempty"`
-	ImageCount  int            `json:"imageCount"`
-	VectorCount int            `json:"vectorCount"`
-	TextCount   int            `json:"textCount"`
+	TotalNodes  int                  `json:"totalNodes"`
+	TypeCounts  map[string]int       `json:"typeCounts"`
+	Colors      []string             `json:"colors,omitempty"`
+	Spacing     []float64            `json:"spacing,omitempty"`
+	FontStyles  []string             `json:"fontStyles,omitempty"`
+	Radii       []string             `json:"radii,omitempty"`
+	Components  []SpecComponentUsage `json:"components,omitempty"`
+	ImageCount  int                  `json:"imageCount"`
+	VectorCount int                  `json:"vectorCount"`
+	TextCount   int                  `json:"textCount"`
+}
+
+type SpecComponentUsage struct {
+	ComponentID   string `json:"componentId"`
+	Name          string `json:"name"`
+	InstanceCount int    `json:"instanceCount"`
+}
+
+type SpecGradientStop struct {
+	Color    string  `json:"color"`
+	Position float64 `json:"position"`
+}
+
+type SpecPaint struct {
+	Type           string             `json:"type"` // SOLID, GRADIENT_LINEAR, GRADIENT_RADIAL, GRADIENT_ANGULAR, GRADIENT_DIAMOND, IMAGE
+	Color          string             `json:"color,omitempty"`
+	Opacity        float64            `json:"opacity,omitempty"`
+	Angle          float64            `json:"angle,omitempty"`
+	Stops          []SpecGradientStop `json:"stops,omitempty"`
+	ImageHash      string             `json:"imageHash,omitempty"`
+	ImageScaleMode string             `json:"imageScaleMode,omitempty"`
+	VariableName   string             `json:"variableName,omitempty"`
+	BlendMode      string             `json:"blendMode,omitempty"`
+}
+
+type SpecStrokeDetails struct {
+	Weight      float64     `json:"weight,omitempty"`
+	Top         float64     `json:"top,omitempty"`
+	Right       float64     `json:"right,omitempty"`
+	Bottom      float64     `json:"bottom,omitempty"`
+	Left        float64     `json:"left,omitempty"`
+	Align       string      `json:"align,omitempty"` // INSIDE, CENTER, OUTSIDE
+	Cap         string      `json:"cap,omitempty"`
+	Join        string      `json:"join,omitempty"`
+	DashPattern []float64   `json:"dashPattern,omitempty"`
+	Paints      []SpecPaint `json:"paints,omitempty"`
+}
+
+type SpecEffect struct {
+	Type      string  `json:"type"` // DROP_SHADOW, INNER_SHADOW, LAYER_BLUR, BACKGROUND_BLUR
+	Color     string  `json:"color,omitempty"`
+	OffsetX   float64 `json:"offsetX,omitempty"`
+	OffsetY   float64 `json:"offsetY,omitempty"`
+	Radius    float64 `json:"radius,omitempty"`
+	Spread    float64 `json:"spread,omitempty"`
+	BlendMode string  `json:"blendMode,omitempty"`
+}
+
+type SpecTextRun struct {
+	Text          string  `json:"text"`
+	FontFamily    string  `json:"fontFamily,omitempty"`
+	FontStyle     string  `json:"fontStyle,omitempty"`
+	FontSize      float64 `json:"fontSize,omitempty"`
+	FontWeight    float64 `json:"fontWeight,omitempty"`
+	Italic        bool    `json:"italic,omitempty"`
+	Color         string  `json:"color,omitempty"`
+	LineHeight    string  `json:"lineHeight,omitempty"`
+	LetterSpacing string  `json:"letterSpacing,omitempty"`
+	Decoration    string  `json:"decoration,omitempty"` // UNDERLINE, STRIKETHROUGH
+	TextCase      string  `json:"textCase,omitempty"`   // UPPER, LOWER, TITLE
+	Link          string  `json:"link,omitempty"`
 }
 
 type DSLImageAsset struct {
@@ -260,54 +323,94 @@ type DSLImageAsset struct {
 }
 
 type SpecAutoLayout struct {
-	Primary     string  `json:"primary,omitempty"`
-	Counter     string  `json:"counter,omitempty"`
-	Absolute    bool    `json:"absolute,omitempty"`
-	FillWidth   bool    `json:"fillWidth,omitempty"`
-	FillHeight  bool    `json:"fillHeight,omitempty"`
-	Wrap        bool    `json:"wrap,omitempty"`
-	ReverseDraw bool    `json:"reverseDraw,omitempty"`
-	Mode        string  `json:"mode,omitempty"`
-	Gap         float64 `json:"gap,omitempty"`
-	PaddingTop  float64 `json:"paddingTop,omitempty"`
-	PaddingR    float64 `json:"paddingRight,omitempty"`
-	PaddingB    float64 `json:"paddingBottom,omitempty"`
-	PaddingL    float64 `json:"paddingLeft,omitempty"`
+	Primary             string   `json:"primary,omitempty"`
+	Counter             string   `json:"counter,omitempty"`
+	CounterAlignContent string   `json:"counterAlignContent,omitempty"`
+	Absolute            bool     `json:"absolute,omitempty"`
+	FillWidth           bool     `json:"fillWidth,omitempty"`
+	FillHeight          bool     `json:"fillHeight,omitempty"`
+	HugWidth            bool     `json:"hugWidth,omitempty"`
+	HugHeight           bool     `json:"hugHeight,omitempty"`
+	Wrap                bool     `json:"wrap,omitempty"`
+	ReverseDraw         bool     `json:"reverseDraw,omitempty"`
+	StrokesIncluded     bool     `json:"strokesIncluded,omitempty"`
+	Mode                string   `json:"mode,omitempty"`
+	Gap                 float64  `json:"gap,omitempty"`
+	CounterGap          float64  `json:"counterGap,omitempty"`
+	PaddingTop          float64  `json:"paddingTop,omitempty"`
+	PaddingR            float64  `json:"paddingRight,omitempty"`
+	PaddingB            float64  `json:"paddingBottom,omitempty"`
+	PaddingL            float64  `json:"paddingLeft,omitempty"`
+	MinWidth            float64  `json:"minWidth,omitempty"`
+	MaxWidth            float64  `json:"maxWidth,omitempty"`
+	MinHeight           float64  `json:"minHeight,omitempty"`
+	MaxHeight           float64  `json:"maxHeight,omitempty"`
+	GridColumns         []string `json:"gridColumns,omitempty"`
+	GridRows            []string `json:"gridRows,omitempty"`
+	GridColGap          float64  `json:"gridColGap,omitempty"`
+	GridRowGap          float64  `json:"gridRowGap,omitempty"`
+	GridColSpan         int      `json:"gridColSpan,omitempty"`
+	GridRowSpan         int      `json:"gridRowSpan,omitempty"`
+	GridColAnchor       int      `json:"gridColAnchor,omitempty"`
+	GridRowAnchor       int      `json:"gridRowAnchor,omitempty"`
 }
 
 type SpecText struct {
-	Text          string  `json:"text"`
-	FontFamily    string  `json:"fontFamily,omitempty"`
-	FontSize      float64 `json:"fontSize,omitempty"`
-	FontWeight    float64 `json:"fontWeight,omitempty"`
-	LineHeight    string  `json:"lineHeight,omitempty"`
-	LetterSpacing string  `json:"letterSpacing,omitempty"`
-	AlignH        string  `json:"alignH,omitempty"`
-	AlignV        string  `json:"alignV,omitempty"`
-	Color         string  `json:"color,omitempty"`
+	Text             string        `json:"text"`
+	FontFamily       string        `json:"fontFamily,omitempty"`
+	FontStyle        string        `json:"fontStyle,omitempty"`
+	FontSize         float64       `json:"fontSize,omitempty"`
+	FontWeight       float64       `json:"fontWeight,omitempty"`
+	Italic           bool          `json:"italic,omitempty"`
+	LineHeight       string        `json:"lineHeight,omitempty"`
+	LetterSpacing    string        `json:"letterSpacing,omitempty"`
+	AlignH           string        `json:"alignH,omitempty"`
+	AlignV           string        `json:"alignV,omitempty"`
+	Color            string        `json:"color,omitempty"`
+	Decoration       string        `json:"decoration,omitempty"`
+	TextCase         string        `json:"textCase,omitempty"`
+	Truncation       string        `json:"truncation,omitempty"`
+	MaxLines         int           `json:"maxLines,omitempty"`
+	ParagraphIndent  float64       `json:"paragraphIndent,omitempty"`
+	ParagraphSpacing float64       `json:"paragraphSpacing,omitempty"`
+	Runs             []SpecTextRun `json:"runs,omitempty"`
 }
 
 type SpecNode struct {
-	HorizontalConstraint string          `json:"horizontalConstraint,omitempty"`
-	VerticalConstraint   string          `json:"verticalConstraint,omitempty"`
-	ID                   string          `json:"id"`
-	Name                 string          `json:"name"`
-	Type                 string          `json:"type"`
-	ParentGuids          []string        `json:"parentGuids,omitempty"`
-	X                    float64         `json:"x"`
-	Y                    float64         `json:"y"`
-	W                    float64         `json:"w"`
-	H                    float64         `json:"h"`
-	Radius               string          `json:"radius,omitempty"`
-	Fills                []string        `json:"fills,omitempty"`
-	Strokes              []string        `json:"strokes,omitempty"`
-	Effects              []string        `json:"effects,omitempty"`
-	Opacity              *float64        `json:"opacity,omitempty"`
-	Layout               *SpecAutoLayout `json:"layout,omitempty"`
-	Text                 *SpecText       `json:"text,omitempty"`
-	ImageHashes          []string        `json:"imageHashes,omitempty"`
-	SVGSha               string          `json:"svgSha,omitempty"`
-	Children             []*SpecNode     `json:"children,omitempty"`
+	HorizontalConstraint string             `json:"horizontalConstraint,omitempty"`
+	VerticalConstraint   string             `json:"verticalConstraint,omitempty"`
+	ID                   string             `json:"id"`
+	Name                 string             `json:"name"`
+	Type                 string             `json:"type"`
+	ComponentID          string             `json:"componentId,omitempty"`
+	ParentGuids          []string           `json:"parentGuids,omitempty"`
+	X                    float64            `json:"x"`
+	Y                    float64            `json:"y"`
+	W                    float64            `json:"w"`
+	H                    float64            `json:"h"`
+	Rotation             float64            `json:"rotation,omitempty"`
+	FlipH                bool               `json:"flipH,omitempty"`
+	FlipV                bool               `json:"flipV,omitempty"`
+	BlendMode            string             `json:"blendMode,omitempty"`
+	ClipsContent         bool               `json:"clipsContent,omitempty"`
+	IsMask               bool               `json:"isMask,omitempty"`
+	MaskType             string             `json:"maskType,omitempty"`
+	Radius               string             `json:"radius,omitempty"`
+	Fills                []string           `json:"fills,omitempty"`
+	FillPaints           []SpecPaint        `json:"fillPaints,omitempty"`
+	Strokes              []string           `json:"strokes,omitempty"`
+	StrokeDetails        *SpecStrokeDetails `json:"strokeDetails,omitempty"`
+	Effects              []string           `json:"effects,omitempty"`
+	EffectDetails        []SpecEffect       `json:"effectDetails,omitempty"`
+	Opacity              *float64           `json:"opacity,omitempty"`
+	Layout               *SpecAutoLayout    `json:"layout,omitempty"`
+	Text                 *SpecText          `json:"text,omitempty"`
+	ImageHashes          []string           `json:"imageHashes,omitempty"`
+	SVGSha               string             `json:"svgSha,omitempty"`
+	FillGeometry         []string           `json:"fillGeometry,omitempty"`
+	StrokeGeometry       []string           `json:"strokeGeometry,omitempty"`
+	SVG                  string             `json:"svg,omitempty"`
+	Children             []*SpecNode        `json:"children,omitempty"`
 }
 
 // BuildDesignSpec converts raw Modao pixTreeDslNodes JSON into a compact,
@@ -343,8 +446,10 @@ func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 
 	typeCounts := map[string]int{}
 	colorSet := map[string]struct{}{}
+	spacingSet := map[float64]struct{}{}
 	fontSet := map[string]struct{}{}
 	radiusSet := map[string]struct{}{}
+	componentMap := map[string]*SpecComponentUsage{}
 	var assets []DSLImageAsset
 	seenAsset := map[string]struct{}{}
 	totalNodes := 0
@@ -362,19 +467,56 @@ func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 		gTop := floatField(m, "globalTop", "top")
 		w := round2(floatField(m, "width", "w"))
 		h := round2(floatField(m, "height", "h"))
+		rot := round2(floatField(m, "angle", "rotation"))
+		flipH, _ := m["flipHorizontally"].(bool)
+		flipV, _ := m["flipVertically"].(bool)
+		bm := strField(m, "blendMode")
+		if bm == "PASS_THROUGH" || bm == "NORMAL" {
+			bm = ""
+		}
+		clipsContent := false
+		if v, ok := m["clipsContent"].(bool); ok {
+			clipsContent = v
+		} else if disabled, ok := m["frameMaskDisabled"].(bool); ok {
+			clipsContent = !disabled
+		}
+		isMask, _ := m["mask"].(bool)
+		if !isMask {
+			isMask, _ = m["isMask"].(bool)
+		}
+		compID := strField(m, "componentId")
 		node := &SpecNode{
 			HorizontalConstraint: strField(m, "horizontalConstraint"),
 			VerticalConstraint:   strField(m, "verticalConstraint"),
 			ID:                   strField(m, "guid", "id"),
 			Name:                 strField(m, "name"),
 			Type:                 nodeType,
+			ComponentID:          compID,
 			ParentGuids:          stringSliceField(m, "parentGuids"),
 			X:                    round2(gLeft - originX),
 			Y:                    round2(gTop - originY),
 			W:                    w,
 			H:                    h,
+			Rotation:             rot,
+			FlipH:                flipH,
+			FlipV:                flipV,
+			BlendMode:            bm,
+			ClipsContent:         clipsContent,
+			IsMask:               isMask,
+			MaskType:             strField(m, "maskType"),
 			Radius:               extractRadiusString(m),
 			SVGSha:               strField(m, "svgSha"),
+			FillGeometry:         extractGeometryPaths(m, "fillGeometries", "fillGeometry"),
+			StrokeGeometry:       extractGeometryPaths(m, "strokeGeometries", "strokeGeometry"),
+			SVG:                  strField(m, "svg"),
+		}
+		if compID != "" {
+			entry := componentMap[compID]
+			if entry == nil {
+				entry = &SpecComponentUsage{ComponentID: compID, Name: node.Name}
+				componentMap[compID] = entry
+			}
+			entry.InstanceCount++
 		}
 		if node.Radius != "" {
 			radiusSet[node.Radius] = struct{}{}
@@ -387,9 +529,17 @@ func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 		// Fills & image assets
 		fills, imgHashes := extractPaints(m["fillPaints"])
 		node.Fills = fills
+		node.FillPaints = extractStructuredPaints(m["fillPaints"])
 		for _, c := range fills {
 			if strings.HasPrefix(c, "#") || strings.HasPrefix(c, "rgba(") {
 				colorSet[c] = struct{}{}
+			}
+		}
+		for _, p := range node.FillPaints {
+			for _, st := range p.Stops {
+				if st.Color != "" {
+					colorSet[st.Color] = struct{}{}
+				}
 			}
 		}
 		if len(imgHashes) > 0 {
@@ -414,6 +564,7 @@ func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 		// Strokes
 		strokes := extractStrokes(m)
 		node.Strokes = strokes
+		node.StrokeDetails = extractStrokeDetails(m)
 		for _, s := range strokes {
 			if idx := strings.Index(s, "#"); idx >= 0 {
 				colorSet[strings.Fields(s[idx:])[0]] = struct{}{}
@@ -422,9 +573,17 @@ func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 
 		// Effects
 		node.Effects = extractEffects(m["effects"])
+		node.EffectDetails = extractStructuredEffects(m["effects"])
 
 		// AutoLayout
 		node.Layout = extractAutoLayout(m["autoLayout"])
+		if node.Layout != nil {
+			for _, sp := range []float64{node.Layout.Gap, node.Layout.CounterGap, node.Layout.PaddingTop, node.Layout.PaddingR, node.Layout.PaddingB, node.Layout.PaddingL} {
+				if sp > 0 {
+					spacingSet[sp] = struct{}{}
+				}
+			}
+		}
 
 		// Typography
 		if txt := extractTextSpec(m, fills); txt != nil {
@@ -446,12 +605,24 @@ func buildDesignSpec(root map[string]any) (*DesignSpec, error) {
 	}
 
 	tree := build(boardMap)
+	var spacings []float64
+	for sp := range spacingSet {
+		spacings = append(spacings, sp)
+	}
+	sort.Float64s(spacings)
+	var comps []SpecComponentUsage
+	for _, c := range componentMap {
+		comps = append(comps, *c)
+	}
+	sort.Slice(comps, func(i, j int) bool { return comps[i].ComponentID < comps[j].ComponentID })
 	summary := SpecSummary{
 		TotalNodes:  totalNodes,
 		TypeCounts:  typeCounts,
 		Colors:      sortedKeys(colorSet),
+		Spacing:     spacings,
 		FontStyles:  sortedKeys(fontSet),
 		Radii:       sortedKeys(radiusSet),
+		Components:  comps,
 		ImageCount:  len(assets),
 		VectorCount: typeCounts["VECTOR"],
 		TextCount:   typeCounts["PARAGRAPH"] + typeCounts["TEXT"],
@@ -802,20 +973,229 @@ func extractAutoLayout(raw any) *SpecAutoLayout {
 	}
 	mode := strField(am, "stackMode", "layoutMode")
 	gap := round2(floatField(am, "autoLayoutItemSpacing", "stackSpacing", "itemSpacing", "gap"))
+	counterGap := round2(floatField(am, "autoLayoutCounterItemSpacing", "counterAxisSpacing"))
 	pt := round2(floatField(am, "autoLayoutPaddingTop", "stackVerticalPadding", "paddingTop"))
 	pr := round2(floatField(am, "autoLayoutPaddingRight", "stackPaddingRight", "paddingRight"))
 	pb := round2(floatField(am, "autoLayoutPaddingBottom", "stackPaddingBottom", "paddingBottom"))
 	pl := round2(floatField(am, "autoLayoutPaddingLeft", "stackHorizontalPadding", "paddingLeft"))
+	minW := round2(floatField(am, "minWidth"))
+	maxW := round2(floatField(am, "maxWidth"))
+	minH := round2(floatField(am, "minHeight"))
+	maxH := round2(floatField(am, "maxHeight"))
 	absolute, _ := am["autoLayoutItemAbsolutePos"].(bool)
 	reverse, _ := am["autoLayoutItemReverseDraw"].(bool)
-	fw, fh := floatField(am, "autoLayoutWidthResize") == 2, floatField(am, "autoLayoutHeightResize") == 2
+	strokesInc, _ := am["autoLayoutIncludeBorders"].(bool)
+	wResize, hResize := floatField(am, "autoLayoutWidthResize"), floatField(am, "autoLayoutHeightResize")
+	fw, fh := wResize == 2, hResize == 2
+	hw, hh := wResize == 1, hResize == 1
 	if mode == "" || strings.EqualFold(mode, "NONE") {
-		if !absolute && !fw && !fh && gap == 0 && pt == 0 && pr == 0 && pb == 0 && pl == 0 {
+		if !absolute && !fw && !fh && !hw && !hh && gap == 0 && counterGap == 0 && pt == 0 && pr == 0 && pb == 0 && pl == 0 && minW == 0 && maxW == 0 && minH == 0 && maxH == 0 {
 			return nil
 		}
 	}
-	return &SpecAutoLayout{Mode: mode, Gap: gap, PaddingTop: pt, PaddingR: pr, PaddingB: pb, PaddingL: pl,
-		Primary: strField(am, "autoLayoutPrimaryAlign"), Counter: strField(am, "autoLayoutCounterAlign"), Absolute: absolute, ReverseDraw: reverse, FillWidth: fw, FillHeight: fh, Wrap: strField(am, "stackWrap") == "WRAP" || floatField(am, "autoLayoutDirection") == 3}
+	return &SpecAutoLayout{
+		Mode: mode, Gap: gap, CounterGap: counterGap,
+		PaddingTop: pt, PaddingR: pr, PaddingB: pb, PaddingL: pl,
+		Primary: strField(am, "autoLayoutPrimaryAlign"), Counter: strField(am, "autoLayoutCounterAlign"),
+		CounterAlignContent: strField(am, "counterAxisAlignContent"),
+		Absolute:            absolute, ReverseDraw: reverse, StrokesIncluded: strokesInc,
+		FillWidth: fw, FillHeight: fh, HugWidth: hw, HugHeight: hh,
+		MinWidth: minW, MaxWidth: maxW, MinHeight: minH, MaxHeight: maxH,
+		Wrap: strField(am, "stackWrap") == "WRAP" || floatField(am, "autoLayoutDirection") == 3,
+	}
+}
+
+func extractGeometryPaths(m map[string]any, multiKey, singleKey string) []string {
+	var paths []string
+	if arr, ok := m[multiKey].([]any); ok {
+		for _, item := range arr {
+			switch v := item.(type) {
+			case string:
+				if s := strings.TrimSpace(v); s != "" {
+					paths = append(paths, s)
+				}
+			case map[string]any:
+				if s := strField(v, "path", "data"); s != "" {
+					paths = append(paths, s)
+				}
+			}
+		}
+	}
+	if len(paths) == 0 {
+		if s := strField(m, singleKey); s != "" {
+			paths = append(paths, s)
+		}
+	}
+	return paths
+}
+
+func extractStructuredPaints(raw any) []SpecPaint {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	var out []SpecPaint
+	for _, item := range arr {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if vis, ok := pm["visible"].(bool); ok && !vis {
+			continue
+		}
+		ptype := strings.ToUpper(strField(pm, "type"))
+		if ptype == "" {
+			ptype = "SOLID"
+		}
+		sp := SpecPaint{
+			Type:           ptype,
+			BlendMode:      strField(pm, "blendMode"),
+			VariableName:   strField(pm, "variableColorName", "variableName"),
+			ImageScaleMode: strField(pm, "imageScaleMode", "scaleMode"),
+		}
+		if sp.BlendMode == "NORMAL" || sp.BlendMode == "PASS_THROUGH" {
+			sp.BlendMode = ""
+		}
+		if op, ok := floatFieldOK(pm, "opacity"); ok && op < 0.999 {
+			sp.Opacity = round2(op)
+		}
+		if imgHash := extractImageHashFromPaint(pm); imgHash != "" {
+			sp.Type = "IMAGE"
+			sp.ImageHash = imgHash
+			out = append(out, sp)
+			continue
+		}
+		if strings.HasPrefix(ptype, "GRADIENT_") {
+			sp.Angle = extractGradientAngle(pm)
+			stopsRaw, _ := pm["stops"].([]any)
+			if len(stopsRaw) == 0 {
+				stopsRaw, _ = pm["gradientStops"].([]any)
+			}
+			for _, rawStop := range stopsRaw {
+				sm, ok := rawStop.(map[string]any)
+				if !ok {
+					continue
+				}
+				c := formatPaintColor(sm)
+				pos := round2(floatField(sm, "position"))
+				if c != "" {
+					sp.Stops = append(sp.Stops, SpecGradientStop{Color: c, Position: pos})
+				}
+			}
+			if len(sp.Stops) > 0 {
+				out = append(out, sp)
+			}
+			continue
+		}
+		if c := formatPaintColor(pm); c != "" {
+			sp.Type = "SOLID"
+			sp.Color = c
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+func extractGradientAngle(pm map[string]any) float64 {
+	if sp, ok1 := pm["startPt"].(map[string]any); ok1 {
+		if ep, ok2 := pm["endPt"].(map[string]any); ok2 {
+			dx := floatField(ep, "x") - floatField(sp, "x")
+			dy := floatField(ep, "y") - floatField(sp, "y")
+			if dx != 0 || dy != 0 {
+				deg := math.Atan2(dy, dx)*180/math.Pi + 90
+				deg = math.Mod(deg+360, 360)
+				return round2(deg)
+			}
+		}
+	}
+	if handles, ok := pm["gradientHandlePositions"].([]any); ok && len(handles) >= 2 {
+		h0, ok0 := handles[0].(map[string]any)
+		h1, ok1 := handles[1].(map[string]any)
+		if ok0 && ok1 {
+			dx := floatField(h1, "x") - floatField(h0, "x")
+			dy := floatField(h1, "y") - floatField(h0, "y")
+			if dx != 0 || dy != 0 {
+				deg := math.Atan2(dy, dx)*180/math.Pi + 90
+				deg = math.Mod(deg+360, 360)
+				return round2(deg)
+			}
+		}
+	}
+	if r, ok := floatFieldOK(pm, "rotation"); ok {
+		return round2(r)
+	}
+	return 180
+}
+
+func extractStrokeDetails(m map[string]any) *SpecStrokeDetails {
+	if show, ok := m["isShowStroke"].(bool); ok && !show {
+		return nil
+	}
+	paints := extractStructuredPaints(m["strokePaints"])
+	if len(paints) == 0 {
+		paints = extractStructuredPaints(m["strokes"])
+	}
+	if len(paints) == 0 {
+		return nil
+	}
+	sd := &SpecStrokeDetails{
+		Weight: round2(floatField(m, "strokeWeight")),
+		Top:    round2(floatField(m, "borderTopWeight", "strokeTopWeight")),
+		Right:  round2(floatField(m, "borderRightWeight", "strokeRightWeight")),
+		Bottom: round2(floatField(m, "borderBottomWeight", "strokeBottomWeight")),
+		Left:   round2(floatField(m, "borderLeftWeight", "strokeLeftWeight")),
+		Align:  strings.ToUpper(strField(m, "strokeAlign")),
+		Cap:    strings.ToUpper(strField(m, "strokeCap")),
+		Join:   strings.ToUpper(strField(m, "strokeJoin")),
+		Paints: paints,
+	}
+	if dashes, ok := m["dashPattern"].([]any); ok && len(dashes) > 0 {
+		for _, d := range dashes {
+			if f, ok := numberValue(d); ok && f >= 0 {
+				sd.DashPattern = append(sd.DashPattern, round2(f))
+			}
+		}
+	} else if dashes, ok := m["dashPattern"].([]float64); ok && len(dashes) > 0 {
+		sd.DashPattern = append([]float64(nil), dashes...)
+	}
+	return sd
+}
+
+func extractStructuredEffects(raw any) []SpecEffect {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	var out []SpecEffect
+	for _, item := range arr {
+		em, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if vis, ok := em["visible"].(bool); ok && !vis {
+			continue
+		}
+		et := strings.ToUpper(strField(em, "type"))
+		if et == "" {
+			continue
+		}
+		ef := SpecEffect{
+			Type:      et,
+			Color:     formatPaintColor(em),
+			Radius:    round2(floatField(em, "radius")),
+			Spread:    round2(floatField(em, "spread")),
+			BlendMode: strField(em, "blendMode"),
+		}
+		if ef.BlendMode == "NORMAL" || ef.BlendMode == "PASS_THROUGH" {
+			ef.BlendMode = ""
+		}
+		if off, ok := em["offset"].(map[string]any); ok {
+			ef.OffsetX = round2(floatField(off, "x"))
+			ef.OffsetY = round2(floatField(off, "y"))
+		}
+		out = append(out, ef)
+	}
+	return out
 }
 
 func SaveDesignSpecDirectoryWithSpec(dir string, rawDSL []byte, spec *DesignSpec) (*DesignSpec, error) {
@@ -876,16 +1256,80 @@ func extractTextSpec(m map[string]any, fills []string) *SpecText {
 	if len(fills) > 0 {
 		color = fills[0]
 	}
+	fontStyle := strField(m, "fontStyle")
+	italic := strings.Contains(strings.ToLower(fontStyle), "italic") || strings.Contains(strings.ToLower(fontStyle), "oblique")
+	if b, ok := m["italic"].(bool); ok && b {
+		italic = true
+	}
+	dec := strings.ToUpper(strField(m, "textDecoration"))
+	if dec == "NONE" {
+		dec = ""
+	}
+	tcase := strings.ToUpper(strField(m, "textCase"))
+	if tcase == "ORIGIN" || tcase == "ORIGINAL" {
+		tcase = ""
+	}
+	trunc := strings.ToUpper(strField(m, "textTruncation"))
+	if trunc == "DISABLED" {
+		trunc = ""
+	}
+	maxLines := int(round2(floatField(m, "maxLines")))
+	var runs []SpecTextRun
+	if rawRuns, ok := m["textRuns"].([]any); ok && len(rawRuns) > 0 {
+		for _, item := range rawRuns {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			rFills, _ := extractPaints(rm["fillPaints"])
+			rColor := color
+			if len(rFills) > 0 {
+				rColor = rFills[0]
+			}
+			rStyle := strField(rm, "fontStyle")
+			rItalic := strings.Contains(strings.ToLower(rStyle), "italic") || strings.Contains(strings.ToLower(rStyle), "oblique")
+			rDec := strings.ToUpper(strField(rm, "textDecoration"))
+			if rDec == "NONE" {
+				rDec = ""
+			}
+			rCase := strings.ToUpper(strField(rm, "textCase"))
+			if rCase == "ORIGIN" || rCase == "ORIGINAL" {
+				rCase = ""
+			}
+			runText, _ := rm["text"].(string)
+			runs = append(runs, SpecTextRun{
+				Text:       runText,
+				FontFamily: strField(rm, "fontFamily"),
+				FontStyle:  rStyle,
+				FontSize:   round2(floatField(rm, "fontSize")),
+				FontWeight: round2(floatField(rm, "fontWeight")),
+				Italic:     rItalic,
+				Color:      rColor,
+				Decoration: rDec,
+				TextCase:   rCase,
+				Link:       strField(rm, "link"),
+			})
+		}
+	}
 	return &SpecText{
-		Text:          text,
-		FontFamily:    strField(m, "fontFamily"),
-		FontSize:      round2(fontSize),
-		FontWeight:    round2(floatField(m, "fontWeight")),
-		LineHeight:    lh,
-		LetterSpacing: ls,
-		AlignH:        strField(m, "textAlignHorizontal"),
-		AlignV:        strField(m, "textAlignVertical"),
-		Color:         color,
+		Text:             text,
+		FontFamily:       strField(m, "fontFamily"),
+		FontStyle:        fontStyle,
+		FontSize:         round2(fontSize),
+		FontWeight:       round2(floatField(m, "fontWeight")),
+		Italic:           italic,
+		LineHeight:       lh,
+		LetterSpacing:    ls,
+		AlignH:           strField(m, "textAlignHorizontal"),
+		AlignV:           strField(m, "textAlignVertical"),
+		Color:            color,
+		Decoration:       dec,
+		TextCase:         tcase,
+		Truncation:       trunc,
+		MaxLines:         maxLines,
+		ParagraphIndent:  round2(floatField(m, "paragraphIndent")),
+		ParagraphSpacing: round2(floatField(m, "paragraphSpacing")),
+		Runs:             runs,
 	}
 }
 

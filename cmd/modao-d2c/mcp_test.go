@@ -97,7 +97,8 @@ func TestMCPStdioToolsListStatusAndCaptureDryRun(t *testing.T) {
 	wantTools := []string{
 		"modao_status", "modao_check", "modao_boards", "modao_inspect",
 		"modao_capture", "modao_slice", "modao_assets", "modao_svg",
-		"modao_history", "modao_diff",
+		"modao_history", "modao_diff", "modao_capabilities", "modao_tokens",
+		"modao_codegen",
 	}
 	if len(listResp.Result.Tools) != len(wantTools) {
 		t.Fatalf("工具数量不符：got=%d want=%d", len(listResp.Result.Tools), len(wantTools))
