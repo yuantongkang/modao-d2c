@@ -59,7 +59,7 @@ func runTokens(ctx context.Context, app *cli.App, args []string) error {
 	return cli.WriteJSON(app.Stdout, tokens)
 }
 
-// runServe starts a loopback HTTP conversion API aligned with 外部设计工具's
+// runServe starts a loopback HTTP conversion API exposing
 // /api/v1/capabilities, /api/v1/inspect, and /api/v1/convert endpoints.
 func runServe(ctx context.Context, app *cli.App, args []string) error {
 	set := cli.NewFlagSet("modao-d2c serve", app.Stderr)

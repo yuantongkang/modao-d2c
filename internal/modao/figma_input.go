@@ -632,7 +632,7 @@ func extractFigmaText(m map[string]any, fills []string) *SpecText {
 	}
 }
 
-// --- Figma URL & REST API fetcher (aligned with 外部设计工具 CLI REST API) ---
+// --- Figma URL & REST API fetcher ---
 
 var reFigmaDesignPath = regexp.MustCompile(`^/(?:design|file)/([a-zA-Z0-9]+)/`)
 

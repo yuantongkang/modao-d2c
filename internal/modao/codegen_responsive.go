@@ -21,7 +21,7 @@ type ResponsiveSelection struct {
 }
 
 // DetectResponsiveSelection checks whether sibling root frames follow the
-// "Name @ 360", "Name @ 768", "Name @ 1200" convention (aligned with 外部设计工具).
+// "Name @ 360", "Name @ 768", "Name @ 1200" responsive breakpoint convention.
 func DetectResponsiveSelection(nodes []*SpecNode) *ResponsiveSelection {
 	if len(nodes) < 2 {
 		return nil

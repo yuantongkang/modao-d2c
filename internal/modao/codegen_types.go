@@ -13,8 +13,7 @@ import (
 	"unicode"
 )
 
-// CodegenTargets lists all 12 supported code generation targets (10 外部设计工具
-// targets plus Vue and Vue+Tailwind).
+// CodegenTargets lists all 12 supported Web and mobile code generation targets.
 var CodegenTargets = []string{
 	"html",
 	"react",
