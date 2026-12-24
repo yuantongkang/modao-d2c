@@ -212,6 +212,69 @@ func (s *KiwiSchema) decodeEffect(bb *KiwiByteBuffer) (KiwiEffect, error) {
 			ef.Saturation, err = float64(fv), e
 		case "blurOpType":
 			ef.BlurOpType, err = s.readEnum(bb, f.Type)
+		case "refractionRadius":
+			fv, e := bb.ReadVarFloat()
+			ef.RefractionRadius, err = float64(fv), e
+		case "specularAngle":
+			fv, e := bb.ReadVarFloat()
+			ef.SpecularAngle, err = float64(fv), e
+		case "specularIntensity":
+			fv, e := bb.ReadVarFloat()
+			ef.SpecularIntensity, err = float64(fv), e
+		case "chromaticAberration":
+			fv, e := bb.ReadVarFloat()
+			ef.ChromaticAberration, err = float64(fv), e
+		case "refractionIntensity":
+			fv, e := bb.ReadVarFloat()
+			ef.RefractionIntensity, err = float64(fv), e
+		case "brightness":
+			fv, e := bb.ReadVarFloat()
+			ef.Brightness, err = float64(fv), e
+		case "uniformLight":
+			ef.UniformLight, err = bb.ReadBool()
+		case "startRadius":
+			fv, e := bb.ReadVarFloat()
+			ef.StartRadius, err = float64(fv), e
+		case "transform":
+			m, e := s.decodeMatrix(bb)
+			ef.Transform, err = &m, e
+		case "bevelSize":
+			fv, e := bb.ReadVarFloat()
+			ef.BevelSize, err = float64(fv), e
+		case "noiseSize":
+			v, e := s.decodeVec2(bb)
+			ef.NoiseSize, err = &v, e
+		case "density":
+			fv, e := bb.ReadVarFloat()
+			ef.Density, err = float64(fv), e
+		case "noiseType":
+			ef.NoiseType, err = s.readEnum(bb, f.Type)
+		case "opacity":
+			fv, e := bb.ReadVarFloat()
+			ef.Opacity, err = float64(fv), e
+		case "secondaryColor":
+			c, e := s.decodeColor(bb)
+			ef.SecondaryColor, err = &c, e
+		case "clipToShape":
+			ef.ClipToShape, err = bb.ReadBool()
+		case "seed":
+			ef.Seed, err = bb.ReadVarInt()
+		case "isImpact":
+			ef.IsImpact, err = bb.ReadBool()
+		case "samplingRange":
+			fv, e := bb.ReadVarFloat()
+			ef.SamplingRange, err = float64(fv), e
+		case "splay":
+			fv, e := bb.ReadVarFloat()
+			ef.Splay, err = float64(fv), e
+		case "isConvex":
+			ef.IsConvex, err = bb.ReadBool()
+		case "center":
+			v, e := s.decodeVec2(bb)
+			ef.Center, err = &v, e
+		case "motionAngle":
+			fv, e := bb.ReadVarFloat()
+			ef.MotionAngle, err = float64(fv), e
 		default:
 			err = s.skipField(bb, f)
 		}

@@ -536,7 +536,7 @@ func canPassThroughGroup(scene *kiwiScene, child *KiwiNode, children []*KiwiNode
 	if child.EffectiveOpacity() != 1 || len(child.Effects) != 0 || hasVisibleStroke(child) {
 		return image.Point{}, false
 	}
-	if len(child.FillPaints) != 0 || len(child.BackgroundPaints) != 0 || !child.InheritFillStyle.IsZero() {
+	if len(child.FillPaints) != 0 || len(child.BackgroundPaints) != 0 || !child.InheritFillStyle.IsUnset() {
 		return image.Point{}, false
 	}
 	if sx != 1 || sy != 1 || matrix.M00 != 1 || matrix.M11 != 1 || matrix.M01 != 0 || matrix.M10 != 0 {
@@ -557,7 +557,7 @@ func canPassThroughGroup(scene *kiwiScene, child *KiwiNode, children []*KiwiNode
 
 func hasBackdropBlurEffect(effects []KiwiEffect) bool {
 	for _, e := range effects {
-		if e.Type == effectBackdropBlur && (!e.HasVisible || e.Visible) {
+		if (e.Type == effectBackdropBlur || e.Type == effectGlass) && (!e.HasVisible || e.Visible) {
 			return true
 		}
 	}
@@ -641,6 +641,9 @@ func (scene *kiwiScene) preRenderIndependentChildren(ctx context.Context, parent
 			continue
 		}
 		if _, ok := canDirectSolidFrame(scene, child, grandChildren, matrix, sx, sy, nil, depth, nested, childWindow); ok {
+			continue
+		}
+		if _, _, ok := scene.resolveDirectGlass(child, matrix, sx, sy, nil); ok {
 			continue
 		}
 		// 需要读取父画布不透明底色的文字/编组/渐变不参与并行预渲染。
@@ -788,6 +791,16 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 				continue
 			}
 		}
+		if local, effects, ok := scene.resolveDirectGlass(child, matrix, sx, sy, active); ok {
+			if preRendered != nil && preRendered[step] != nil && preRendered[step].part != nil {
+				scene.pool.releaseNRGBA(preRendered[step].part)
+				preRendered[step].part = nil
+			}
+			if err := scene.compositeDirectGlass(ctx, dst, local, effects, matrix, active, window, canExpand); err != nil {
+				return fmt.Errorf("图层 %s：%w", child.ID(), err)
+			}
+			continue
+		}
 		// 矩阵已对齐整数落点，分数偏移由子层在栅格化时消化。
 		textBackdrop := child.Type == "TEXT" && len(child.Effects) == 0
 		gradientBackdrop := child.Type == "FRAME" && child.FrameMaskDisabled && len(child.FillPaints) == 1 && child.FillPaints[0].Type == "GRADIENT_LINEAR" && !hasForegroundEffect(child.Effects)
@@ -884,18 +897,35 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 }
 
 func (scene *kiwiScene) applyBackdrop(ctx context.Context, dst *image.NRGBA, child *KiwiNode, transform f64.Aff3, active *image.Alpha, x, y float64, canvas image.Rectangle) error {
-	for _, effect := range child.Effects {
-		if effect.Type != "BACKGROUND_BLUR" || effect.HasVisible && !effect.Visible {
+	effects := child.Effects
+	if !child.InheritEffectStyle.IsUnset() {
+		if style := scene.doc.ByID[child.InheritEffectStyle.String()]; style != nil {
+			effects = style.Effects
+		}
+	}
+	var shape *image.Alpha
+	var left, top float64
+	for _, effect := range effects {
+		if (effect.Type != "BACKGROUND_BLUR" && effect.Type != effectGlass) || effect.HasVisible && !effect.Visible {
 			continue
 		}
-		shape, left, top, err := scene.mask(ctx, child)
-		if err != nil {
-			return err
+		if shape == nil {
+			var err error
+			shape, left, top, err = scene.mask(ctx, child)
+			if err != nil {
+				return err
+			}
 		}
 		// 阴影可能改变位图原点，背景模糊依然以原始轮廓为准。
 		placement := transform
 		placement[2] += (placement[0]*(left-x) + placement[1]*(top-y)) * scene.scale
 		placement[5] += (placement[3]*(left-x) + placement[4]*(top-y)) * scene.scale
+		if effect.Type == effectGlass {
+			if err := scene.glassBackdrop(ctx, dst, shape, placement, active, effect, scene.scale, canvas, child); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := blurLayerBackdrop(ctx, dst, shape, placement, active, effect, scene.scale, canvas); err != nil {
 			return err
 		}

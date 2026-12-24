@@ -32,7 +32,7 @@ func canDirectSolidLeaf(scene *kiwiScene, child *KiwiNode, children []*KiwiNode,
 	if len(paints) == 0 {
 		paints = child.BackgroundPaints
 	}
-	if len(paints) != 1 || !child.InheritFillStyle.IsZero() {
+	if len(paints) != 1 || !child.InheritFillStyle.IsUnset() {
 		return image.Point{}, false
 	}
 	paint := paints[0]
@@ -79,7 +79,7 @@ func canDirectSolidFrame(scene *kiwiScene, child *KiwiNode, children []*KiwiNode
 	if len(paints) == 0 {
 		paints = child.BackgroundPaints
 	}
-	if len(paints) != 1 || !child.InheritFillStyle.IsZero() {
+	if len(paints) != 1 || !child.InheritFillStyle.IsUnset() {
 		return image.Point{}, false
 	}
 	paint := paints[0]

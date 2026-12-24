@@ -123,6 +123,10 @@ func parsePathWinding(value string) (bool, error) {
 }
 
 func (p *pathParser) parse(ctx context.Context) error {
+	return p.parseWithClose(ctx, true)
+}
+
+func (p *pathParser) parseWithClose(ctx context.Context, closeOpen bool) error {
 	for p.offset < len(p.data) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -191,7 +195,7 @@ func (p *pathParser) parse(ctx context.Context) error {
 			return fmt.Errorf("未知的路径操作码 %d", op)
 		}
 	}
-	if p.active && distance(p.current, p.start) > 1e-9 {
+	if closeOpen && p.active && distance(p.current, p.start) > 1e-9 {
 		if err := p.addLine(p.current, p.start); err != nil {
 			return err
 		}

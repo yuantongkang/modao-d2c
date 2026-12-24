@@ -15,8 +15,8 @@ func isNormalBlendMode(mode string) bool {
 func isSupportedBlendMode(mode string) bool {
 	switch mode {
 	case "", "NORMAL", "PASS_THROUGH",
-		"DARKEN", "MULTIPLY", "COLOR_BURN",
-		"LIGHTEN", "SCREEN", "COLOR_DODGE",
+		"DARKEN", "MULTIPLY", "COLOR_BURN", "LINEAR_BURN",
+		"LIGHTEN", "SCREEN", "COLOR_DODGE", "LINEAR_DODGE",
 		"OVERLAY", "SOFT_LIGHT", "HARD_LIGHT",
 		"DIFFERENCE", "EXCLUSION",
 		"HUE", "SATURATION", "COLOR", "LUMINOSITY":
@@ -61,6 +61,8 @@ func blendChannel(mode string, cb, cs float64) float64 {
 			return 0
 		}
 		return 1 - min(1.0, (1-cb)/cs)
+	case "LINEAR_BURN":
+		return max(0, cb+cs-1)
 	case "LIGHTEN":
 		return max(cb, cs)
 	case "SCREEN":
@@ -73,6 +75,8 @@ func blendChannel(mode string, cb, cs float64) float64 {
 			return 1
 		}
 		return min(1.0, cb/(1-cs))
+	case "LINEAR_DODGE":
+		return min(1.0, cb+cs)
 	case "OVERLAY":
 		return blendHardLight(cs, cb)
 	case "HARD_LIGHT":
@@ -197,6 +201,37 @@ func blendNRGBAMode(dst []byte, sr255, sg255, sb255, sa float64, mode string) {
 	}
 	sr, sg, sb := sr255/255, sg255/255, sb255/255
 	dr, dg, db := float64(dst[0])/255, float64(dst[1])/255, float64(dst[2])/255
+	// FusionCore/Skia 将 LINEAR_DODGE / LINEAR_BURN 实现为预乘色直接加减，
+	// 不能按 W3C 的非预乘可分公式计算，否则白色 LINEAR_DODGE 会变成按 (1-dst) 衰减的插值。
+	if mode == "LINEAR_DODGE" {
+		outAlpha := min(1, sa+da)
+		if outAlpha <= 0 {
+			return
+		}
+		r := clamp01(min(1, sr*sa+dr*da) / outAlpha)
+		g := clamp01(min(1, sg*sa+dg*da) / outAlpha)
+		b := clamp01(min(1, sb*sa+db*da) / outAlpha)
+		dst[0] = paintClampByte(r * 255)
+		dst[1] = paintClampByte(g * 255)
+		dst[2] = paintClampByte(b * 255)
+		dst[3] = paintClampByte(outAlpha * 255)
+		return
+	}
+	if mode == "LINEAR_BURN" {
+		outAlpha := max(0, sa+da-sa*da)
+		if outAlpha <= 0 {
+			dst[0], dst[1], dst[2], dst[3] = 0, 0, 0, 0
+			return
+		}
+		r := clamp01(max(0, sr*sa+dr*da-sa*da) / outAlpha)
+		g := clamp01(max(0, sg*sa+dg*da-sa*da) / outAlpha)
+		b := clamp01(max(0, sb*sa+db*da-sa*da) / outAlpha)
+		dst[0] = paintClampByte(r * 255)
+		dst[1] = paintClampByte(g * 255)
+		dst[2] = paintClampByte(b * 255)
+		dst[3] = paintClampByte(outAlpha * 255)
+		return
+	}
 	br, bg, bb := blendRGB(mode, dr, dg, db, sr, sg, sb)
 	wSrc := (1 - da) * sa
 	wDst := (1 - sa) * da

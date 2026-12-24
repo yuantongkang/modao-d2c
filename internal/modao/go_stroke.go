@@ -77,14 +77,29 @@ func (scene *kiwiScene) networkEdges(ctx context.Context, node *KiwiNode) ([]pat
 	return parser.edges, nil
 }
 
+func (scene *kiwiScene) strokeGeometryEdges(ctx context.Context, refs []KiwiPathRef) ([]pathEdge, error) {
+	var edges []pathEdge
+	for _, ref := range refs {
+		if ref.BlobIndex < 0 || int(ref.BlobIndex) >= len(scene.doc.Blobs) {
+			return nil, errors.New("描边路径索引越界")
+		}
+		parser := pathParser{data: scene.doc.Blobs[ref.BlobIndex], scale: scene.scale}
+		if err := parser.parseWithClose(ctx, false); err != nil {
+			return nil, err
+		}
+		edges = append(edges, parser.edges...)
+		if len(edges) > maxPathEdges {
+			return nil, errors.New("描边路径线段数量超出限制")
+		}
+	}
+	return edges, nil
+}
+
 func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top float64) (*image.Alpha, float64, float64, error) {
-	if len(node.StrokeGeometry) == 1 {
-		return scene.pathMask(ctx, node, node.StrokeGeometry[0])
-	}
-	if len(node.StrokeGeometry) > 1 {
-		return scene.combinePathMasks(ctx, node, node.StrokeGeometry)
-	}
-	if mask != nil && len(node.DashPattern) > 0 {
+	shapeMask := mask
+	shapeLeft, shapeTop := left, top
+	dashedShapeFallback := mask != nil && len(node.DashPattern) > 0 && len(node.StrokeGeometry) > 0
+	if mask != nil && len(node.DashPattern) > 0 && !dashedShapeFallback {
 		return nil, 0, 0, fmt.Errorf("%w：闭合形状虚线描边", ErrGoRenderUnsupported)
 	}
 	weight := node.StrokeWeight
@@ -94,7 +109,17 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 	if !isFinitePositive(weight) || weight*scene.scale > 2048 {
 		return nil, 0, 0, errors.New("描边宽度无效")
 	}
-	if mask != nil {
+	dashedAlign := ""
+	if dashedShapeFallback {
+		dashedAlign = node.StrokeAlign
+		if dashedAlign == "" {
+			dashedAlign = "INSIDE"
+		}
+		if dashedAlign == "INSIDE" || dashedAlign == "OUTSIDE" {
+			weight *= 2
+		}
+	}
+	if mask != nil && !dashedShapeFallback {
 		w, h := mask.Rect.Dx(), mask.Rect.Dy()
 		if node.BorderLeft != node.BorderRight || node.BorderTop != node.BorderBottom || node.BorderTop != node.BorderLeft {
 			border := scene.pool.allocAlpha(mask.Bounds())
@@ -149,7 +174,13 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 		}
 		return border, left, top, nil
 	}
-	edges, err := scene.networkEdges(ctx, node)
+	var edges []pathEdge
+	var err error
+	if len(node.StrokeGeometry) > 0 {
+		edges, err = scene.strokeGeometryEdges(ctx, node.StrokeGeometry)
+	} else {
+		edges, err = scene.networkEdges(ctx, node)
+	}
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -213,6 +244,46 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 				coverage := min(1.0, max(0.0, radius+0.5-math.Hypot(px-along*dx, py-along*dy)), weight*scene.scale)
 				offset := y*mask.Stride + x
 				mask.Pix[offset] = max(mask.Pix[offset], paintClampByte(coverage*255))
+			}
+		}
+	}
+	if dashedShapeFallback && shapeMask != nil && (dashedAlign == "INSIDE" || dashedAlign == "OUTSIDE") {
+		if dashedAlign == "INSIDE" {
+			result := scene.pool.allocAlpha(shapeMask.Bounds())
+			offX := int(math.Round((shapeLeft - left) * scene.scale))
+			offY := int(math.Round((shapeTop - top) * scene.scale))
+			for y := 0; y < result.Rect.Dy(); y++ {
+				for x := 0; x < result.Rect.Dx(); x++ {
+					coverage := shapeMask.Pix[y*shapeMask.Stride+x]
+					if coverage == 0 {
+						continue
+					}
+					bx, by := x+offX, y+offY
+					if bx < 0 || by < 0 || bx >= mask.Rect.Dx() || by >= mask.Rect.Dy() {
+						continue
+					}
+					ba := mask.Pix[by*mask.Stride+bx]
+					result.Pix[y*result.Stride+x] = paintClampByte(float64(coverage) * float64(ba) / 255)
+				}
+			}
+			scene.pool.releaseAlpha(mask)
+			return result, shapeLeft, shapeTop, nil
+		}
+		offX := int(math.Round((left - shapeLeft) * scene.scale))
+		offY := int(math.Round((top - shapeTop) * scene.scale))
+		for y := 0; y < mask.Rect.Dy(); y++ {
+			smY := y + offY
+			for x := 0; x < mask.Rect.Dx(); x++ {
+				idx := y*mask.Stride + x
+				if mask.Pix[idx] == 0 {
+					continue
+				}
+				smX := x + offX
+				var inside byte
+				if smX >= 0 && smY >= 0 && smX < shapeMask.Rect.Dx() && smY < shapeMask.Rect.Dy() {
+					inside = shapeMask.Pix[smY*shapeMask.Stride+smX]
+				}
+				mask.Pix[idx] = paintClampByte(float64(mask.Pix[idx]) * (1 - float64(inside)/255))
 			}
 		}
 	}

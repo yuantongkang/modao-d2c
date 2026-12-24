@@ -10,9 +10,10 @@ import (
 )
 
 type parsedFont struct {
-	path string
-	info os.FileInfo
-	font *tfont.Font
+	path  string
+	info  os.FileInfo
+	font  *tfont.Font
+	fonts []*tfont.Font
 }
 
 type fontStore struct {
@@ -24,6 +25,17 @@ type fontStore struct {
 var parsedFonts fontStore
 
 func (store *fontStore) load(path string) (*tfont.Font, error) {
+	fonts, err := store.loadAll(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(fonts) == 0 {
+		return nil, errors.New("字体文件不含可用字形")
+	}
+	return fonts[0], nil
+}
+
+func (store *fontStore) loadAll(path string) ([]*tfont.Font, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -39,7 +51,7 @@ func (store *fontStore) load(path string) (*tfont.Font, error) {
 		if entry.path == path && entry.info.Size() == info.Size() && entry.info.ModTime().Equal(info.ModTime()) && os.SameFile(entry.info, info) {
 			copy(store.entries[1:index+1], store.entries[:index])
 			store.entries[0] = entry
-			return entry.font, nil
+			return entry.fonts, nil
 		}
 	}
 	loaders, err := ot.NewLoaders(file)
@@ -49,10 +61,25 @@ func (store *fontStore) load(path string) (*tfont.Font, error) {
 	if len(loaders) == 0 {
 		return nil, errors.New("字体文件不含可用字形")
 	}
-	font, err := tfont.NewFont(loaders[0])
+	fonts := make([]*tfont.Font, 0, len(loaders))
+	for _, loader := range loaders {
+		font, fontErr := tfont.NewFont(loader)
+		if fontErr != nil || font == nil {
+			continue
+		}
+		fonts = append(fonts, font)
+	}
+	if len(fonts) == 0 {
+		return nil, errors.New("字体文件不含可用字形")
+	}
+	if len(fonts) == 1 {
+		// 单字体文件只需保留一份引用。
+	} else {
+		// TTC 保留全部子字体，供字体查询按 family/weight/style 选中正确子字体（如 PingFang SC Medium）。
+	}
 	const maxFileBytes = 256 << 20
-	if err != nil || info.Size() > maxFileBytes {
-		return font, err
+	if info.Size() > maxFileBytes {
+		return fonts, nil
 	}
 	for len(store.entries) >= 12 || store.bytes+info.Size() > maxFileBytes {
 		last := len(store.entries) - 1
@@ -62,7 +89,7 @@ func (store *fontStore) load(path string) (*tfont.Font, error) {
 	}
 	store.entries = append(store.entries, parsedFont{})
 	copy(store.entries[1:], store.entries)
-	store.entries[0] = parsedFont{path, info, font}
+	store.entries[0] = parsedFont{path: path, info: info, font: fonts[0], fonts: fonts}
 	store.bytes += info.Size()
-	return font, nil
+	return fonts, nil
 }

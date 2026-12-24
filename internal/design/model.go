@@ -23,6 +23,11 @@ func (g KiwiGUID) IsZero() bool {
 	return g.SessionID == 0 && g.LocalID == 0
 }
 
+// IsUnset 判断未设置样式引用：Kiwi 同时使用 0:0 与 0xFFFFFFFF:0xFFFFFFFF 作为空引用哨兵。
+func (g KiwiGUID) IsUnset() bool {
+	return g.IsZero() || (g.SessionID == ^uint32(0) && g.LocalID == ^uint32(0))
+}
+
 type KiwiVec2 struct {
 	X float64 `json:"x"`
 	Y float64 `json:"y"`
@@ -87,17 +92,40 @@ type KiwiPaint struct {
 }
 
 type KiwiEffect struct {
-	Type                 string     `json:"type"`
-	Color                *KiwiColor `json:"color,omitempty"`
-	Offset               *KiwiVec2  `json:"offset,omitempty"`
-	Radius               float64    `json:"radius"`
-	Visible              bool       `json:"visible"`
-	HasVisible           bool       `json:"-"`
-	BlendMode            string     `json:"blendMode,omitempty"`
-	Spread               float64    `json:"spread"`
-	ShowShadowBehindNode bool       `json:"showShadowBehindNode"`
-	Saturation           float64    `json:"saturation"`
-	BlurOpType           string     `json:"blurOpType,omitempty"`
+	Type                 string      `json:"type"`
+	Color                *KiwiColor  `json:"color,omitempty"`
+	Offset               *KiwiVec2   `json:"offset,omitempty"`
+	Radius               float64     `json:"radius"`
+	Visible              bool        `json:"visible"`
+	HasVisible           bool        `json:"-"`
+	BlendMode            string      `json:"blendMode,omitempty"`
+	Spread               float64     `json:"spread"`
+	ShowShadowBehindNode bool        `json:"showShadowBehindNode"`
+	Saturation           float64     `json:"saturation"`
+	BlurOpType           string      `json:"blurOpType,omitempty"`
+	RefractionRadius     float64     `json:"refractionRadius,omitempty"`
+	SpecularAngle        float64     `json:"specularAngle,omitempty"`
+	SpecularIntensity    float64     `json:"specularIntensity,omitempty"`
+	ChromaticAberration  float64     `json:"chromaticAberration,omitempty"`
+	RefractionIntensity  float64     `json:"refractionIntensity,omitempty"`
+	Brightness           float64     `json:"brightness,omitempty"`
+	UniformLight         bool        `json:"uniformLight,omitempty"`
+	StartRadius          float64     `json:"startRadius,omitempty"`
+	Transform            *KiwiMatrix `json:"transform,omitempty"`
+	BevelSize            float64     `json:"bevelSize,omitempty"`
+	NoiseSize            *KiwiVec2   `json:"noiseSize,omitempty"`
+	Density              float64     `json:"density,omitempty"`
+	NoiseType            string      `json:"noiseType,omitempty"`
+	Opacity              float64     `json:"opacity,omitempty"`
+	SecondaryColor       *KiwiColor  `json:"secondaryColor,omitempty"`
+	ClipToShape          bool        `json:"clipToShape,omitempty"`
+	Seed                 int32       `json:"seed,omitempty"`
+	IsImpact             bool        `json:"isImpact,omitempty"`
+	SamplingRange        float64     `json:"samplingRange,omitempty"`
+	Splay                float64     `json:"splay,omitempty"`
+	IsConvex             bool        `json:"isConvex,omitempty"`
+	Center               *KiwiVec2   `json:"center,omitempty"`
+	MotionAngle          float64     `json:"motionAngle,omitempty"`
 }
 
 type KiwiPathRef struct {
@@ -278,11 +306,14 @@ type KiwiNode struct {
 	LineHeight          *KiwiNumber
 	TextData            *KiwiTextData
 
-	SymbolData        *KiwiSymbolData
-	DerivedSymbolData []*KiwiNode
-	ExportSettings    []KiwiExportSettings
-	InheritFillStyle  KiwiGUID
-	InheritTextStyle  KiwiGUID
+	SymbolData             *KiwiSymbolData
+	DerivedSymbolData      []*KiwiNode
+	ExportSettings         []KiwiExportSettings
+	InheritFillStyle       KiwiGUID
+	InheritEffectStyle     KiwiGUID
+	InheritStrokeStyle     KiwiGUID
+	InheritBackgroundStyle KiwiGUID
+	InheritTextStyle       KiwiGUID
 }
 
 func (n *KiwiNode) ID() string {

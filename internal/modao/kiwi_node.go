@@ -379,6 +379,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 			}
 		case "inheritFillStyleID":
 			node.InheritFillStyle, err = s.decodeGUID(bb)
+		case "inheritEffectStyleID":
+			node.InheritEffectStyle, err = s.decodeGUID(bb)
+		case "inheritStrokeStyleID":
+			node.InheritStrokeStyle, err = s.decodeGUID(bb)
+		case "inheritFillStyleIDForBackground":
+			node.InheritBackgroundStyle, err = s.decodeGUID(bb)
 		case "inheritTextStyleID":
 			node.InheritTextStyle, err = s.decodeGUID(bb)
 		default:

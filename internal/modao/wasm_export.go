@@ -118,7 +118,7 @@ func CollectSubtreeResources(doc *KiwiDoc, nodeID string) (imageHashes, fontFami
 				addFontName(&n.TextData.FontMetaData[i].Key)
 			}
 		}
-		if !n.InheritTextStyle.IsZero() {
+		if !n.InheritTextStyle.IsUnset() {
 			if style := doc.ByID[n.InheritTextStyle.String()]; style != nil {
 				addFontName(style.FontName)
 			}

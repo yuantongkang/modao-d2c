@@ -589,6 +589,10 @@ func (p *Prototype) Inspect(id string) (PrototypeInspect, error) {
 
 func str(n map[string]any, key string) string { v, _ := n[key].(string); return v }
 func numPair(s string) (int, int) {
+	x, y := numPairFloat(s)
+	return int(x), int(y)
+}
+func numPairFloat(s string) (float64, float64) {
 	if s == "" {
 		return 0, 0
 	}
@@ -607,7 +611,7 @@ func numPair(s string) (int, int) {
 		return float64(value-10000000) / 100
 	}
 	half := len(s) / 2
-	return int(decode(s[:half])), int(decode(s[half:]))
+	return decode(s[:half]), decode(s[half:])
 }
 
 // Render renders one prototype canvas to PNG at scale. The primary page bitmap
@@ -652,10 +656,10 @@ func (p *Prototype) Render(ctx context.Context, id, path string, scale float64) 
 			return err
 		}
 		rect := image.Rect(
-			int((float64(item.x)-float64(item.w)/2)*scale),
-			int((float64(item.y)-float64(item.h)/2)*scale),
-			int((float64(item.x)+float64(item.w)/2)*scale),
-			int((float64(item.y)+float64(item.h)/2)*scale),
+			int(math.Round((item.x-item.w/2)*scale)),
+			int(math.Round((item.y-item.h/2)*scale)),
+			int(math.Round((item.x+item.w/2)*scale)),
+			int(math.Round((item.y+item.h/2)*scale)),
 		)
 		if !rect.Overlaps(dst.Bounds()) {
 			continue
@@ -666,20 +670,49 @@ func (p *Prototype) Render(ctx context.Context, id, path string, scale float64) 
 			if err != nil {
 				return err
 			}
-			xdraw.CatmullRom.Scale(dst, rect, img, img.Bounds(), xdraw.Over, nil)
+			if item.hasImageBox {
+				drawProtoImageBox(dst, rect, img, item, scale)
+			} else {
+				xdraw.BiLinear.Scale(dst, rect, img, img.Bounds(), xdraw.Over, nil)
+			}
 		case protoDrawSolid:
 			if str(item.node, "icP") != "" {
-				drawProtoIcon(dst, rect, item.node, item.fill)
+				if item.gradient != nil {
+					drawProtoIconGradient(dst, rect, item.node, item.gradient)
+					continue
+				}
+				iconFill := item.fill
+				if iconFill.A == 0 {
+					if iconColor, ok := protoIconColor(item.node); ok {
+						iconFill = iconColor
+					}
+				}
+				drawProtoIcon(dst, rect, item.node, iconFill)
 				continue
 			}
 			radius := protoRadius(item.node, rect, scale)
+			nodeType := str(item.node, "T")
+			if nodeType == "M" || nodeType == "Q" {
+				if shadow, ok := decodeProtoShadow(item.node); ok {
+					drawProtoShadow(dst, rect, radius, shadow, scale)
+				}
+			}
 			if item.gradient != nil || radius > 0 {
 				item.drawShape(dst, rect, radius)
 			} else {
 				draw.Draw(dst, rect, image.NewUniform(item.fill), image.Point{}, draw.Over)
 			}
+			if item.hasBorder {
+				drawProtoBorder(dst, rect, radius, item.borderColor, item.borderWidth*scale)
+			}
+		case protoDrawStatusBar:
+			drawProtoStatusBar(dst, rect, item.textStyle, scale)
+		case protoDrawChart:
+			drawProtoChart(dst, rect, item.node, scale)
+		case protoDrawLine:
+			drawProtoLine(dst, item, scale)
 		case protoDrawText:
-			if !drawProtoText(dst, item.text, item.fill, rect.Min.X, rect.Min.Y, max(1, int(math.Round(float64(item.textSize)*scale)))) {
+			if !drawProtoText(dst, item.text, item.textStyle, rect, scale) {
 				continue
 			}
 		}
@@ -716,31 +749,171 @@ func (p *Prototype) findPage(id string) (PrototypePage, bool) {
 	return PrototypePage{}, false
 }
 
+type protoLine struct {
+	x0, y0, x1, y1 float64
+	color           color.NRGBA
+	width           float64
+}
+
 type protoDrawKind uint8
 
 const (
 	protoDrawImage protoDrawKind = iota
 	protoDrawSolid
 	protoDrawText
+	protoDrawStatusBar
+	protoDrawChart
+	protoDrawLine
 )
 
+type protoImageBox struct {
+	offsetX, offsetY float64
+	width, height    float64
+}
+
 type protoDrawItem struct {
-	kind     protoDrawKind
-	url      string
-	text     string
-	fill     color.NRGBA
-	gradient *protoGradient
-	textSize int
-	x, y     int
-	w, h     int
-	area     int64
-	node     map[string]any
+	kind         protoDrawKind
+	url          string
+	text         string
+	fill         color.NRGBA
+	textStyle    protoTextStyle
+	gradient     *protoGradient
+	borderColor  color.NRGBA
+	borderWidth  float64
+	hasBorder    bool
+	hasImageBox  bool
+	imageBox     protoImageBox
+	hasLine      bool
+	line         protoLine
+	textSize     int
+	x, y         float64
+	w, h         float64
+	area         int64
+	node         map[string]any
+}
+
+func parseProtoImageBox(node map[string]any) (protoImageBox, bool) {
+	fields := strings.Fields(str(node, "imgP"))
+	token := ""
+	for _, field := range fields {
+		if len(field) == 28 {
+			token = field
+			break
+		}
+	}
+	if token == "" {
+		return protoImageBox{}, false
+	}
+	var values [7]float64
+	for index := 0; index < 7; index++ {
+		value, ok := protoNumber(token[index*4 : index*4+4])
+		if !ok {
+			return protoImageBox{}, false
+		}
+		values[index] = (float64(value) - 10000000) / 100
+	}
+	if values[3] <= 0 || values[4] <= 0 || colorsNaN(values[3]) || colorsNaN(values[4]) {
+		return protoImageBox{}, false
+	}
+	nodeW, nodeH := numPairFloat(str(node, "wh"))
+	offsetX := values[1] - nodeW/2
+	offsetY := values[2] - nodeH/2
+	if math.Abs(offsetX) < 0.6 && math.Abs(offsetY) < 0.6 && math.Abs(values[3]-nodeW) < 0.75 && math.Abs(values[4]-nodeH) < 0.75 {
+		return protoImageBox{}, false
+	}
+	return protoImageBox{offsetX: offsetX, offsetY: offsetY, width: values[3], height: values[4]}, true
+}
+
+func parseProtoLine(node map[string]any) (protoLine, bool) {
+	raw := strings.TrimSpace(str(node, "linP"))
+	if len(raw) != 12 {
+		return protoLine{}, false
+	}
+	var coords [4]float64
+	for index := range coords {
+		value, ok := protoNumber(raw[index*3 : index*3+3])
+		if !ok {
+			return protoLine{}, false
+		}
+		coords[index] = (float64(value) - 100000) / 1000
+	}
+	line := protoLine{x0: coords[0], y0: coords[1], x1: coords[2], y1: coords[3], color: color.NRGBA{R: 255, G: 255, B: 255, A: 255}, width: 1}
+	fields := strings.Fields(str(node, "brd"))
+	colorIndex := -1
+	for index, field := range fields {
+		if shade, ok := decodeProtoBase86Color(field); ok {
+			line.color = shade
+			colorIndex = index
+			break
+		}
+	}
+	if colorIndex >= 0 {
+		if colorIndex+1 < len(fields) {
+			if value, ok := protoNumber(fields[colorIndex+1]); ok && value > 0 && value <= 12 {
+				line.width = float64(value)
+			}
+		}
+	}
+	return line, line.color.A > 0
+}
+
+func drawProtoLine(dst *image.NRGBA, item protoDrawItem, scale float64) {
+	if dst == nil || scale <= 0 || item.line.color.A == 0 {
+		return
+	}
+	line := item.line
+	left := (item.x - item.w/2) * scale
+	top := (item.y - item.h/2) * scale
+	x0 := left + line.x0*item.w*scale
+	y0 := top + line.y0*item.h*scale
+	x1 := left + line.x1*item.w*scale
+	y1 := top + line.y1*item.h*scale
+	drawChartLine(dst, x0, y0, x1, y1, line.width*scale, line.color, 1)
+}
+
+func colorsNaN(value float64) bool {
+	return math.IsNaN(value) || math.IsInf(value, 0)
+}
+
+func drawProtoImageBox(dst *image.NRGBA, rect image.Rectangle, img image.Image, item protoDrawItem, scale float64) {
+	if dst == nil || img == nil || scale <= 0 {
+		return
+	}
+	clip := rect.Intersect(dst.Bounds())
+	if clip.Empty() {
+		return
+	}
+	boxLeft := (item.x + item.imageBox.offsetX - item.imageBox.width/2) * scale
+	boxTop := (item.y + item.imageBox.offsetY - item.imageBox.height/2) * scale
+	boxWidth := item.imageBox.width * scale
+	boxHeight := item.imageBox.height * scale
+	if boxWidth <= 0 || boxHeight <= 0 {
+		return
+	}
+	srcBounds := img.Bounds()
+	u0 := (float64(clip.Min.X) - boxLeft) / boxWidth
+	u1 := (float64(clip.Max.X) - boxLeft) / boxWidth
+	v0 := (float64(clip.Min.Y) - boxTop) / boxHeight
+	v1 := (float64(clip.Max.Y) - boxTop) / boxHeight
+	sx0 := srcBounds.Min.X + int(math.Round(u0*float64(srcBounds.Dx())))
+	sx1 := srcBounds.Min.X + int(math.Round(u1*float64(srcBounds.Dx())))
+	sy0 := srcBounds.Min.Y + int(math.Round(v0*float64(srcBounds.Dy())))
+	sy1 := srcBounds.Min.Y + int(math.Round(v1*float64(srcBounds.Dy())))
+	src := image.Rect(sx0, sy0, sx1, sy1).Intersect(srcBounds)
+	if src.Empty() {
+		return
+	}
+	dstSub, _ := dst.SubImage(clip).(*image.NRGBA)
+	if dstSub == nil {
+		return
+	}
+	xdraw.BiLinear.Scale(dstSub, clip, img, src, xdraw.Over, nil)
 }
 
 func (p *Prototype) drawItems(canvasID string) []protoDrawItem {
 	var items []protoDrawItem
-	var walk func(string, int, int, bool, int, map[string]bool)
-	walk = func(id string, baseX, baseY int, parentIsCanvas bool, depth int, stack map[string]bool) {
+	var walk func(string, float64, float64, bool, int, map[string]bool)
+	walk = func(id string, baseX, baseY float64, parentIsCanvas bool, depth int, stack map[string]bool) {
 		if depth > maxPrototypeDepth || stack[id] || len(items) > maxPrototypeNodes {
 			return
 		}
@@ -749,13 +922,13 @@ func (p *Prototype) drawItems(canvasID string) []protoDrawItem {
 		n := p.nodes[id]
 		centerX, centerY := baseX, baseY
 		if n != nil {
-			x, y := numPair(str(n, "xy"))
+			x, y := numPairFloat(str(n, "xy"))
 			if parentIsCanvas {
 				centerX, centerY = x, y
 			} else {
 				centerX, centerY = baseX+x, baseY+y
 			}
-			w, h := numPair(str(n, "wh"))
+			w, h := numPairFloat(str(n, "wh"))
 			if w <= 0 {
 				w = 1
 			}
@@ -770,26 +943,93 @@ func (p *Prototype) drawItems(canvasID string) []protoDrawItem {
 				}
 			}
 			gradient := parseProtoGradient(str(n, "fill"))
-			if fill, ok := decodeProtoFill(n["fill"]); (ok || gradient != nil) && str(n, "T") != "x" && !parentIsCanvas {
-				item.kind = protoDrawSolid
-				item.gradient = gradient
-				fill.A = paintClampByte(float64(fill.A) * opacity)
+			fill, fillOK := decodeProtoFill(n["fill"])
+			borderColor, borderWidth, hasBorder := decodeProtoBorder(n)
+			if str(n, "T") == "N" {
+				if line, ok := parseProtoLine(n); ok {
+					item.kind = protoDrawLine
+					item.hasLine = true
+					item.line = line
+					items = append(items, item)
+				}
+			}
+			hasIcon := str(n, "T") == "y" && str(n, "icP") != ""
+			if (fillOK || gradient != nil || hasBorder || hasIcon) && str(n, "T") != "x" && str(n, "T") != "S" && str(n, "T") != "N" && !parentIsCanvas {
+				item.fill = fill
 				if gradient != nil {
 					for index := range gradient.stops {
 						gradient.stops[index].alpha *= opacity
 					}
 				}
-				item.fill = fill
+				item.gradient = gradient
+				item.borderColor = borderColor
+				item.borderColor.A = paintClampByte(float64(item.borderColor.A) * opacity)
+				item.borderWidth = borderWidth
+				item.hasBorder = hasBorder
+				item.kind = protoDrawSolid
+				if fillOK {
+					fill.A = paintClampByte(float64(fill.A) * opacity)
+					item.fill = fill
+				}
 				items = append(items, item)
 			}
-			if text, clr, size, ok := decodeProtoText(n); ok {
+			if str(n, "T") == "t" && w > 0 && h > 0 {
+				item.kind = protoDrawChart
+				items = append(items, item)
+			}
+			if str(n, "T") == "l" {
+				item.kind = protoDrawSolid
+				item.fill = color.NRGBA{R: 232, G: 232, B: 232, A: paintClampByte(255 * opacity)}
+				item.gradient = nil
+				items = append(items, item)
+			}
+			if (str(n, "T") == "~" || str(n, "T") == "|") && !parentIsCanvas {
+				clone := make(map[string]any, len(n)+1)
+				for key, value := range n {
+					clone[key] = value
+				}
+				if str(clone, "ttv0S") == "" {
+					clone["ttv0S"] = "12:00"
+				}
+				if _, statusStyle, ok := decodeProtoTextFull(clone); ok {
+					statusStyle.color.A = paintClampByte(float64(statusStyle.color.A) * opacity)
+					item.kind = protoDrawStatusBar
+					item.textStyle = statusStyle
+					item.fill = statusStyle.color
+					items = append(items, item)
+				}
+			}
+			if str(n, "T") == "R" {
+				if master := p.nodes[str(n, "rCK")]; master != nil {
+					masterCX, masterCY := numPairFloat(str(master, "xy"))
+					offsetX, offsetY := centerX-masterCX, centerY-masterCY
+					if masterFill, ok := decodeProtoFill(master["fill"]); ok && masterFill.A > 0 {
+						masterFill.A = paintClampByte(float64(masterFill.A) * opacity)
+						bg := protoDrawItem{kind: protoDrawSolid, x: centerX, y: centerY, w: w, h: h, fill: masterFill, node: master, area: int64(w) * int64(h)}
+						bg.borderColor, bg.borderWidth, bg.hasBorder = decodeProtoBorder(master)
+						items = append(items, bg)
+					}
+					masterID := str(n, "rCK")
+					if !stack[masterID] {
+						stack[masterID] = true
+						for _, masterChild := range p.children[masterID] {
+							if p.parents[masterChild] != masterID {
+								continue
+							}
+							walk(masterChild, offsetX, offsetY, false, depth+1, stack)
+						}
+						delete(stack, masterID)
+					}
+				}
+			}
+			if text, style, ok := decodeProtoTextFull(n); ok {
 				if len(items) <= maxPrototypeNodes-2 {
-					clr.A = paintClampByte(float64(clr.A) * opacity)
+					style.color.A = paintClampByte(float64(style.color.A) * opacity)
 					item.kind = protoDrawText
 					item.text = text
-					item.fill = clr
-					item.textSize = size
-					item.h = size + 4
+					item.fill = style.color
+					item.textStyle = style
+					item.textSize = style.size
 					items = append(items, item)
 				}
 			}
@@ -801,6 +1041,10 @@ func (p *Prototype) drawItems(canvasID string) []protoDrawItem {
 				if u := str(rn, "eD"); u != "" && isProtoImageURL(u) {
 					item.kind = protoDrawImage
 					item.url = u
+					if box, ok := parseProtoImageBox(n); ok {
+						item.hasImageBox = true
+						item.imageBox = box
+					}
 					items = append(items, item)
 				}
 			}
@@ -822,6 +1066,9 @@ func (p *Prototype) drawItems(canvasID string) []protoDrawItem {
 
 func isProtoImageURL(s string) bool {
 	l := strings.ToLower(s)
+	if index := strings.IndexAny(l, "?#"); index >= 0 {
+		l = l[:index]
+	}
 	return strings.HasSuffix(l, ".png") || strings.HasSuffix(l, ".jpg") || strings.HasSuffix(l, ".jpeg") || strings.HasSuffix(l, ".webp")
 }
 func (p *Prototype) resolveProtoURL(raw string) string {
@@ -934,7 +1181,7 @@ func decodeProtoFill(value any) (color.NRGBA, bool) {
 		return color.NRGBA{}, false
 	}
 	fields := strings.Fields(fill)
-	if len(fields) < 2 || !strings.EqualFold(fields[0], "h") {
+	if len(fields) < 2 || fields[0] != "h" {
 		return color.NRGBA{}, false
 	}
 	for _, field := range fields[1:] {
@@ -1014,58 +1261,189 @@ func decodeProtoBase86Color(token string) (color.NRGBA, bool) {
 }
 
 func decodeProtoText(node map[string]any) (string, color.NRGBA, int, bool) {
-	raw, ok := node["b/#000000"].([]any)
-	if !ok || len(raw) < 2 {
+	text, style, ok := decodeProtoTextFull(node)
+	if !ok {
 		return "", color.NRGBA{}, 0, false
 	}
-	text, _ := raw[1].(string)
+	return text, style.color, style.size, true
+}
+
+func decodeProtoTextFull(node map[string]any) (string, protoTextStyle, bool) {
+	style := protoTextStyle{
+		family: "PingFangSC",
+		weight: 400,
+		size:   14,
+		color:  color.NRGBA{R: 16, G: 16, B: 16, A: 255},
+	}
+	var text string
+	var styleTokens []any
+	if raw, ok := node["b/#000000"].([]any); ok && len(raw) > 1 {
+		text, _ = raw[1].(string)
+		if len(raw) > 2 {
+			styleTokens, _ = raw[2].([]any)
+		}
+	}
+	// rtN layout fields: [padX, padY, align, fontSize, weightCode, lineHeight].
+	if fields := strings.Fields(str(node, "rtN")); len(fields) >= 6 {
+		var values [6]uint64
+		valid := true
+		for i := 0; i < 6; i++ {
+			value, ok := protoNumber(fields[i])
+			if !ok {
+				valid = false
+				break
+			}
+			values[i] = value
+		}
+		if valid {
+			if values[2] <= 2 {
+				style.align = int(values[2])
+			}
+			if values[3] > 0 && values[3] <= 1024 {
+				style.size = int(values[3])
+			}
+			if values[5] > 0 && values[5] <= 2048 {
+				style.lineHeight = int(values[5])
+			}
+		}
+	}
+	// ttv0P: [color, padX, padY, align, weightCode, fontSize, lineHeight, ...].
+	if fields := strings.Fields(str(node, "ttv0P")); len(fields) >= 7 {
+		if clr, ok := decodeProtoBase86Color(fields[0]); ok {
+			style.color = clr
+		}
+		var values [6]uint64
+		valid := true
+		for i := 0; i < 6; i++ {
+			value, ok := protoNumber(fields[i+1])
+			if !ok {
+				valid = false
+				break
+			}
+			values[i] = value
+		}
+		if valid {
+			nodeType := str(node, "T")
+			if nodeType != "c" && nodeType != "b" && nodeType != "a" && values[2] <= 2 {
+				style.align = 1
+			}
+			if values[4] > 0 && values[4] <= 1024 {
+				style.size = int(values[4])
+			}
+			if values[5] > 0 && values[5] <= 2048 {
+				style.lineHeight = int(values[5])
+			}
+		}
+	}
+	// rtS: [fontFamily, fontStyleOrWeight, color].
+	if rs, ok := node["rtS"].([]any); ok && len(rs) >= 3 {
+		if family, ok := rs[0].(string); ok && strings.TrimSpace(family) != "" {
+			style.family = strings.TrimSpace(family)
+		}
+		if weight, ok := rs[1].(string); ok {
+			if parsed := protoFontWeight(weight); parsed > 0 {
+				style.weight = parsed
+			}
+		}
+		if clr, ok := parseProtoCSSColor(strOf(rs[2])); ok {
+			style.color = clr
+		}
+	}
+	if family := strings.TrimSpace(str(node, "ttv0F")); family != "" && style.family == "" {
+		style.family = family
+	}
+	// Explicit per-character style tokens override rtS defaults.
+	for _, item := range styleTokens {
+		entry, _ := item.(string)
+		for _, token := range strings.Fields(entry) {
+			switch {
+			case strings.HasPrefix(token, "fontsize-"):
+				if value, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(token, "fontsize-"))); err == nil && value > 0 && value <= 1024 {
+					style.size = value
+				}
+			case strings.HasPrefix(token, "fontweight-"):
+				if value, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(token, "fontweight-"))); err == nil && value > 0 {
+					style.weight = value
+				}
+			case strings.HasPrefix(token, "lineheight-"):
+				if value, ok := protoParseCSSPx(strings.TrimPrefix(token, "lineheight-")); ok && value > 0 {
+					style.lineHeight = value
+				}
+			case strings.HasPrefix(token, "letterspacing-"):
+				raw := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(strings.TrimPrefix(token, "letterspacing-"))), "px")
+				if value, err := strconv.ParseFloat(raw, 64); err == nil {
+					style.letterSpacing = value
+				}
+			case strings.HasPrefix(token, "fontfamily-"):
+				if family := strings.TrimSpace(strings.TrimPrefix(token, "fontfamily-")); family != "" {
+					style.family = family
+				}
+			}
+		}
+		if index := strings.Index(entry, "color-"); index >= 0 {
+			rest := strings.TrimSpace(entry[index+len("color-"):])
+			if strings.HasPrefix(strings.ToLower(rest), "rgb") {
+				if closeIndex := strings.IndexByte(rest, ')'); closeIndex >= 0 {
+					rest = rest[:closeIndex+1]
+				}
+			} else if end := strings.IndexAny(rest, " \t"); end > 0 {
+				rest = rest[:end]
+			}
+			if clr, ok := parseProtoCSSColor(rest); ok {
+				style.color = clr
+			}
+		}
+	}
 	if text == "" {
-		return "", color.NRGBA{}, 0, false
+		text = str(node, "ttv0S")
 	}
-	var style []any
-	if len(raw) > 2 {
-		style, _ = raw[2].([]any)
+	if text == "" {
+		return "", protoTextStyle{}, false
 	}
-	clr := color.NRGBA{R: 16, G: 16, B: 16, A: 255}
-	size := 14
-	if fields := strings.Fields(str(node, "rtN")); len(fields) > 3 {
-		if value, valid := protoNumber(fields[3]); valid && value > 0 && value <= 512 {
-			size = int(value)
-		}
+	if style.lineHeight <= 0 {
+		style.lineHeight = int(math.Round(float64(style.size) * 1.4))
 	}
-	for _, item := range style {
-		s, _ := item.(string)
-		for _, token := range strings.Fields(s) {
-			if strings.HasPrefix(token, "fontsize-") {
-				if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(token, "fontsize-"))); err == nil && n > 0 && n <= 512 {
-					size = n
-				}
-			}
-			if strings.HasPrefix(token, "color-rgba(") {
-				inner := strings.TrimSuffix(strings.TrimPrefix(token, "color-rgba("), ")")
-				if rgba := strings.Split(inner, ","); len(rgba) >= 3 {
-					r, rErr := strconv.Atoi(strings.TrimSpace(rgba[0]))
-					g, gErr := strconv.Atoi(strings.TrimSpace(rgba[1]))
-					b, bErr := strconv.Atoi(strings.TrimSpace(rgba[2]))
-					if rErr == nil && gErr == nil && bErr == nil {
-						clr = color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}
-					}
-				}
-			}
-		}
+	if style.family == "" {
+		style.family = "PingFangSC"
 	}
-	if rgba, ok := node["rtS"].([]any); ok && len(rgba) >= 3 {
-		if s, ok := rgba[2].(string); ok && strings.HasPrefix(s, "rgba(") {
-			parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(s, "rgba("), ")"), ",")
-			if len(parts) >= 3 {
-				r, rErr := strconv.Atoi(strings.TrimSpace(parts[0]))
-				g, gErr := strconv.Atoi(strings.TrimSpace(parts[1]))
-				b, bErr := strconv.Atoi(strings.TrimSpace(parts[2]))
-				if rErr == nil && gErr == nil && bErr == nil {
-					clr = color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}
-				}
-			}
-		}
+	return text, style, true
+}
+
+func strOf(value any) string {
+	s, _ := value.(string)
+	return s
+}
+
+func protoFontWeight(value string) int {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "thin", "100":
+		return 100
+	case "extralight", "200":
+		return 200
+	case "light", "300":
+		return 300
+	case "regular", "normal", "400":
+		return 400
+	case "medium", "500":
+		return 500
+	case "semibold", "600":
+		return 600
+	case "bold", "700":
+		return 700
+	case "extrabold", "800":
+		return 800
+	case "black", "900":
+		return 900
 	}
-	return text, clr, size, true
+	return 0
+}
+
+func protoParseCSSPx(value string) (int, bool) {
+	value = strings.TrimSpace(strings.ToLower(value))
+	value = strings.TrimSuffix(value, "px")
+	number, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, false
+	}
+	return int(math.Round(number)), true
 }

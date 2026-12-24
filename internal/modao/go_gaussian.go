@@ -8,7 +8,7 @@ import (
 	"math"
 )
 
-func gaussianInnerShadow(ctx context.Context, target *image.NRGBA, mask *image.Alpha, independentOutline bool, offset image.Point, radius, scale float64, rgb [3]float64, opacity float64) error {
+func gaussianInnerShadow(ctx context.Context, target *image.NRGBA, mask *image.Alpha, independentOutline bool, offset image.Point, radius, scale float64, rgb [3]float64, opacity float64, mode string) error {
 	bounds := mask.Rect.Inset(-int(math.Ceil(radius + scale)))
 	if int64(bounds.Dx())*int64(bounds.Dy()) > effectMaxPixels {
 		return fmt.Errorf("%w：内阴影画布面积超出限制", ErrGoRenderUnsupported)
@@ -35,14 +35,11 @@ func gaussianInnerShadow(ctx context.Context, target *image.NRGBA, mask *image.A
 				continue
 			}
 			if independentOutline {
-				blendNRGBA(target, x, y, rgb[0], rgb[1], rgb[2], shade*float64(coverage)/255)
+				blendInnerShadowTarget(target, x, y, rgb, shade*float64(coverage)/255, mode, false)
 				continue
 			}
 			// 普通内阴影只染色，保留原有填充的透明度。
-			i := target.PixOffset(x, y)
-			for c, ch := range rgb {
-				target.Pix[i+c] = paintClampByte(paintMix(float64(target.Pix[i+c]), ch, shade))
-			}
+			blendInnerShadowTarget(target, x, y, rgb, shade, mode, true)
 		}
 	}
 	return nil

@@ -14,14 +14,14 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/yuantongkang/modao-d2c/internal/imageops"
 	"github.com/yuantongkang/modao-d2c/internal/securefs"
 	"golang.org/x/image/webp"
 )
 
 const (
-	goMaxEncodedImageBytes = int64(64 << 20)
-	goMaxCachedImagePixels = int64(64 * 1024 * 1024)
+	goMaxEncodedImageBytes  = int64(64 << 20)
+	goMaxCachedImagePixels  = int64(64 * 1024 * 1024)
+	goMaxDecodedImagePixels = int64(64 * 1024 * 1024)
 )
 
 type goDecodedImage struct {
@@ -368,8 +368,8 @@ func decodeGoImage(ctx context.Context, encoded []byte) (*image.NRGBA, error) {
 		return nil, errors.New("图片尺寸无效或超过单边限制")
 	}
 	area := int64(config.Width) * int64(config.Height)
-	if area > imageops.MaxImagePixels {
-		return nil, fmt.Errorf("图片像素数超过 %d 限制", imageops.MaxImagePixels)
+	if area > goMaxDecodedImagePixels {
+		return nil, fmt.Errorf("图片像素数超过 %d 限制", goMaxDecodedImagePixels)
 	}
 	var source image.Image
 	switch format {

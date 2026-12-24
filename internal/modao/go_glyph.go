@@ -95,6 +95,10 @@ func glyphAdvance(run shaping.Output, glyph shaping.Glyph) float64 {
 
 // 用二阶差分估计曲线弦高，将误差限制在四分之一个设备像素之内。
 func glyphEdges(outline tfont.GlyphOutline, origin pathPoint, scale float64, samples int) ([]pathEdge, error) {
+	return glyphEdgesAnisotropic(outline, origin, scale, scale, samples)
+}
+
+func glyphEdgesAnisotropic(outline tfont.GlyphOutline, origin pathPoint, scaleX, scaleY float64, samples int) ([]pathEdge, error) {
 	var p pathParser
 	var start, last pathPoint
 	curvature := func(a, b, c pathPoint) float64 {
@@ -103,7 +107,7 @@ func glyphEdges(outline tfont.GlyphOutline, origin pathPoint, scale float64, sam
 	for _, segment := range outline.Segments {
 		var pts [3]pathPoint
 		for i, v := range segment.ArgsSlice() {
-			pts[i] = pathPoint{origin.x + float64(v.X)*scale, origin.y - float64(v.Y)*scale}
+			pts[i] = pathPoint{origin.x + float64(v.X)*scaleX, origin.y - float64(v.Y)*scaleY}
 		}
 		var limit float64
 		switch segment.Op {

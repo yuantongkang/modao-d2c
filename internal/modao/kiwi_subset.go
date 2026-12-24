@@ -79,8 +79,8 @@ func (scope KiwiScope) selectNodes(doc *KiwiDoc) (map[*KiwiNode]bool, map[int32]
 			}
 			visitSymbol(derived.SymbolData)
 		}
-		for _, style := range []KiwiGUID{node.InheritTextStyle, node.InheritFillStyle} {
-			if !style.IsZero() {
+		for _, style := range []KiwiGUID{node.InheritTextStyle, node.InheritFillStyle, node.InheritEffectStyle, node.InheritStrokeStyle, node.InheritBackgroundStyle} {
+			if !style.IsUnset() {
 				visit(doc.ByID[style.String()])
 			}
 		}
@@ -294,7 +294,7 @@ func decodeScopedDoc(config Config, schema *KiwiSchema, raw []byte, rev Document
 	if !opts.Offline {
 		digest = SHA256Bytes(raw)
 	}
-	key := SHA256Bytes([]byte("scene-v2"), []byte(rev.FileKey), []byte(digest), []byte(schema.fingerprint), identity)
+	key := SHA256Bytes([]byte("scene-v3"), []byte(rev.FileKey), []byte(digest), []byte(schema.fingerprint), identity)
 	path := filepath.Join(docBinaryCacheDir(config), "subsets-v2", key[:2]+".bin")
 	if cached, err := securefs.ReadPrivateFile(path, maxSubsetBytes+sha256.Size); err == nil && len(cached) > sha256.Size {
 		payload := cached[sha256.Size:]

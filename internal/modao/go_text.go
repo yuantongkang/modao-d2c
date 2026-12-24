@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"unicode"
@@ -44,11 +45,13 @@ type goTextFontKey struct {
 
 // goFontCache is shared by a scene. Its zero value is ready for use.
 type goFontCache struct {
-	mu      sync.Mutex
-	faces   map[goTextFontKey]*tfont.Face
-	files   map[string]*tfont.Font
-	paths   map[string]string
-	sources map[textSourceKey]textSources
+	mu       sync.Mutex
+	faces    map[goTextFontKey]*tfont.Face
+	faceSets map[goTextFontKey][]*tfont.Face
+	files    map[string]*tfont.Font
+	filesAll map[string][]*tfont.Font
+	paths    map[string]string
+	sources  map[textSourceKey]textSources
 }
 
 type goTextQuietLogger struct{}
@@ -78,6 +81,7 @@ type goTextLine struct {
 	runs     shaping.Line
 	height   float64
 	baseline float64
+	scaleX   float64
 }
 
 // renderText shapes and rasterizes one Modao text node into a local alpha canvas.
@@ -462,13 +466,14 @@ func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs [
 			for index, face := range faces {
 				loaded = true
 				description := face.Describe()
-				description.Aspect.Weight = tfont.Weight(clampTextWeight(run.style.fontWeight))
-				description.Aspect.Style = textFontStyle(run.style.fontName.Style)
 				location := fontscan.Location{File: source.path, Index: uint16(index)}
 				if len(source.families) == 0 {
+					// 系统字体按自身 family/weight/style 注册，TTC 中多个字重可被字体查询正确选中。
 					fontMap.AddFace(face, location, description)
 					continue
 				}
+				description.Aspect.Weight = tfont.Weight(clampTextWeight(run.style.fontWeight))
+				description.Aspect.Style = textFontStyle(run.style.fontName.Style)
 				for family := range source.families {
 					alias := description
 					alias.Family = family
@@ -664,23 +669,34 @@ func (scene *kiwiScene) resolveTextSources(ctx context.Context, node *KiwiNode) 
 
 func (cache *goFontCache) cachedTextFaces(path string, weight int, style string) ([]*tfont.Face, error) {
 	cache.init()
-	base := cache.files[path]
-	if base == nil {
+	bases := cache.filesAll[path]
+	if bases == nil {
 		var err error
-		base, err = parsedFonts.load(path)
+		bases, err = parsedFonts.loadAll(path)
 		if err != nil {
 			return nil, err
 		}
-		cache.files[path] = base
+		if cache.filesAll == nil {
+			cache.filesAll = make(map[string][]*tfont.Font)
+		}
+		cache.filesAll[path] = bases
+		cache.files[path] = bases[0]
 	}
 	key := goTextFontKey{path: path, weight: int(clampTextWeight(weight)), style: strings.ToLower(strings.TrimSpace(style))}
-	if cached := cache.faces[key]; cached != nil {
-		return []*tfont.Face{cached}, nil
+	if cached := cache.faceSets[key]; cached != nil {
+		return cached, nil
 	}
-	face := tfont.NewFace(base)
-	face.SetVariations([]tfont.Variation{{Tag: ot.MustNewTag("wght"), Value: clampTextWeight(weight)}})
-	cache.faces[key] = face
-	return []*tfont.Face{face}, nil
+	faces := make([]*tfont.Face, 0, len(bases))
+	for _, base := range bases {
+		face := tfont.NewFace(base)
+		face.SetVariations([]tfont.Variation{{Tag: ot.MustNewTag("wght"), Value: clampTextWeight(weight)}})
+		faces = append(faces, face)
+	}
+	if cache.faceSets == nil {
+		cache.faceSets = make(map[goTextFontKey][]*tfont.Face)
+	}
+	cache.faceSets[key] = faces
+	return faces, nil
 }
 
 func (scene *kiwiScene) layoutTextParagraphs(
@@ -724,8 +740,23 @@ func (scene *kiwiScene) layoutTextParagraphs(
 				config.Truncator = truncator
 			}
 		}
+		// 文档里未安装的自定义字体按回退字体排版时会比设计宽度略宽几个百分点。
+		// 对只差一点就能放下的一段文字，不再硬折行，而是轻微横向压缩以贴合原文字盒，
+		// 与设计稿/浏览器的单行宽度和左右对齐保持一致。
+		wrapWidth := maxWidth
+		scaleX := 1.0
+		naturalAdvance := fixed.Int26_6(0)
+		for _, output := range outputs {
+			naturalAdvance += output.Advance
+		}
+		if node.TextAutoResize != "WIDTH" && node.TextAutoResize != "WIDTH_AND_HEIGHT" && naturalAdvance > maxWidth && naturalAdvance <= fixed.Int26_6(float64(maxWidth)*1.25) {
+			wrapWidth = naturalAdvance + 64
+			if naturalAdvance > 0 {
+				scaleX = float64(maxWidth) / float64(naturalAdvance)
+			}
+		}
 		wrapper := &shaping.LineWrapper{}
-		lines, truncated := wrapper.WrapParagraphF(config, maxWidth, paragraphRunes, shaping.NewSliceIterator(outputs))
+		lines, truncated := wrapper.WrapParagraphF(config, wrapWidth, paragraphRunes, shaping.NewSliceIterator(outputs))
 		if truncated > 0 {
 			truncatedAny = true
 		}
@@ -735,11 +766,16 @@ func (scene *kiwiScene) layoutTextParagraphs(
 			allLines = append(allLines, line)
 		} else {
 			for _, line := range lines {
+				lineScaleX := 1.0
+				if len(lines) == 1 && scaleX < 1 {
+					lineScaleX = scaleX
+				}
 				allLines = append(allLines, goTextLine{
 					start:    paragraph.start,
 					runs:     line,
 					height:   scene.textLineHeightForRuns(node, line, styles, paragraph.start),
 					baseline: scene.textBaseline(line),
+					scaleX:   lineScaleX,
 				})
 			}
 		}
@@ -913,8 +949,9 @@ func (scene *kiwiScene) textNaturalLineHeight(line goTextLine) float64 {
 func textLineX(node *KiwiNode, line goTextLine, scale float64) float64 {
 	width := math.Round(node.Size.X * scale)
 	total := 0.0
+	scaleX := lineScaleXValue(line)
 	for _, output := range line.runs {
-		total += float64(output.Advance) / 64
+		total += float64(output.Advance) / 64 * scaleX
 	}
 	align := strings.ToUpper(strings.TrimSpace(node.TextAlignHorizontal))
 	x := 0.0
@@ -927,25 +964,33 @@ func textLineX(node *KiwiNode, line goTextLine, scale float64) float64 {
 	return x
 }
 
+func lineScaleXValue(line goTextLine) float64 {
+	if line.scaleX > 0 {
+		return line.scaleX
+	}
+	return 1
+}
+
 func drawTextLine(canvas *image.NRGBA, line goTextLine, node *KiwiNode, styles []goTextStyle, shiftX, baseline, scale float64, samples glyphSampling) error {
 	x := textLineX(node, line, scale) + shiftX
+	lineScaleX := lineScaleXValue(line)
 	for _, output := range line.runs {
 		style := styles[min(len(styles)-1, max(0, line.start+output.Runes.Offset))]
 		paints := sceneTextPaints(node, style)
 		if samples.quantizePaint {
 			paints = quantizedTextPaints(paints)
 		}
-		if err := drawShapedOutput(canvas, output, x, baseline, paints, node, scale, samples); err != nil {
+		if err := drawShapedOutput(canvas, output, x, baseline, paints, node, scale, lineScaleX, samples); err != nil {
 			return err
 		}
 		if strings.Contains(strings.ToUpper(style.decoration), "UNDERLINE") {
-			drawTextDecoration(canvas, x, x+float64(output.Advance)/64, baseline+style.fontSize*scale*0.12, style, paints, canvas.Bounds().Dx())
+			drawTextDecoration(canvas, x, x+float64(output.Advance)/64*lineScaleX, baseline+style.fontSize*scale*0.12, style, paints, canvas.Bounds().Dx())
 		}
 		if strings.Contains(strings.ToUpper(style.decoration), "STRIKE") {
-			drawTextDecoration(canvas, x, x+float64(output.Advance)/64, baseline-style.fontSize*scale*0.3, style, paints, canvas.Bounds().Dx())
+			drawTextDecoration(canvas, x, x+float64(output.Advance)/64*lineScaleX, baseline-style.fontSize*scale*0.3, style, paints, canvas.Bounds().Dx())
 		}
 		for _, glyph := range output.Glyphs {
-			x += glyphAdvance(output, glyph)
+			x += glyphAdvance(output, glyph) * lineScaleX
 		}
 	}
 	return nil
@@ -967,33 +1012,36 @@ func quantizedTextPaints(paints []KiwiPaint) []KiwiPaint {
 	return result
 }
 
-func drawShapedOutput(canvas *image.NRGBA, output shaping.Output, x, baseline float64, paints []KiwiPaint, node *KiwiNode, scale float64, samples glyphSampling) error {
+func drawShapedOutput(canvas *image.NRGBA, output shaping.Output, x, baseline float64, paints []KiwiPaint, node *KiwiNode, scale, hscale float64, samples glyphSampling) error {
 	if output.Face == nil || output.Size == 0 {
 		return errors.New("塑形结果缺少字体")
+	}
+	if hscale <= 0 {
+		hscale = 1
 	}
 	pixelScale := float64(output.Size) / 64 / float64(output.Face.Upem())
 	for _, glyph := range output.Glyphs {
 		if glyph.GlyphID == 0 || (glyph.Width == 0 && glyph.Height == 0) {
-			x += glyphAdvance(output, glyph)
+			x += glyphAdvance(output, glyph) * hscale
 			continue
 		}
-		dotX := x + float64(glyph.XOffset)/64
+		dotX := x + float64(glyph.XOffset)/64*hscale
 		dotY := baseline - float64(glyph.YOffset)/64
-		if err := drawGlyphData(canvas, output.Face.GlyphData(glyph.GlyphID), glyph, output, dotX, dotY, pixelScale, paints, node, scale, samples); err != nil {
+		if err := drawGlyphData(canvas, output.Face.GlyphData(glyph.GlyphID), glyph, output, dotX, dotY, pixelScale, hscale, paints, node, scale, samples); err != nil {
 			return err
 		}
-		x += glyphAdvance(output, glyph)
+		x += glyphAdvance(output, glyph) * hscale
 	}
 	return nil
 }
 
-func drawGlyphData(canvas *image.NRGBA, data tfont.GlyphData, glyph shaping.Glyph, output shaping.Output, originX, originY, scale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
+func drawGlyphData(canvas *image.NRGBA, data tfont.GlyphData, glyph shaping.Glyph, output shaping.Output, originX, originY, scale, hscale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
 	switch value := data.(type) {
 	case tfont.GlyphOutline:
-		return drawGlyphOutline(canvas, value, originX, originY, scale, paints, node, sceneScale, samples)
+		return drawGlyphOutline(canvas, value, originX, originY, scale, hscale, paints, node, sceneScale, samples)
 	case tfont.GlyphBitmap:
 		if value.Outline != nil {
-			if err := drawGlyphOutline(canvas, *value.Outline, originX, originY, scale, paints, node, sceneScale, samples); err == nil {
+			if err := drawGlyphOutline(canvas, *value.Outline, originX, originY, scale, hscale, paints, node, sceneScale, samples); err == nil {
 				return nil
 			}
 		}
@@ -1003,7 +1051,7 @@ func drawGlyphData(canvas *image.NRGBA, data tfont.GlyphData, glyph shaping.Glyp
 		return nil
 	case tfont.GlyphSVG:
 		if value.Outline.Segments != nil {
-			return drawGlyphOutline(canvas, value.Outline, originX, originY, scale, paints, node, sceneScale, samples)
+			return drawGlyphOutline(canvas, value.Outline, originX, originY, scale, hscale, paints, node, sceneScale, samples)
 		}
 		drawMissingGlyph(canvas, glyph, output, originX, originY, paints, node, sceneScale)
 		return nil
@@ -1132,15 +1180,19 @@ func downsampleText2(source *image.NRGBA) *image.NRGBA {
 	return result
 }
 
-func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, originY, scale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
+func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, originY, scale, hscale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
 	if len(outline.Segments) == 0 {
 		return nil
 	}
+	if hscale <= 0 {
+		hscale = 1
+	}
+	scaleX := scale * hscale
 	minX, minY := math.Inf(1), math.Inf(1)
 	maxX, maxY := math.Inf(-1), math.Inf(-1)
 	for _, segment := range outline.Segments {
 		for _, point := range segment.ArgsSlice() {
-			x := originX + float64(point.X)*scale
+			x := originX + float64(point.X)*scaleX
 			y := originY - float64(point.Y)*scale
 			minX, minY = math.Min(minX, x), math.Min(minY, y)
 			maxX, maxY = math.Max(maxX, x), math.Max(maxY, y)
@@ -1162,7 +1214,7 @@ func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, 
 	if samples.regular {
 		quality = 4
 	}
-	edges, err := glyphEdges(outline, pathPoint{originX - float64(left), originY - float64(top)}, scale, quality)
+	edges, err := glyphEdgesAnisotropic(outline, pathPoint{originX - float64(left), originY - float64(top)}, scaleX, scale, quality)
 	if err != nil {
 		return err
 	}
@@ -1529,10 +1581,17 @@ func goTextSystemFontPaths() []string {
 	case "darwin":
 		candidates = []string{
 			"/System/Library/Fonts/PingFang.ttc",
+		}
+		// 新版 macOS 将苹方放在 AssetsV2（MobileAsset）中，原生 CoreText 能直接读取。
+		if matches, _ := filepath.Glob("/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*/AssetData/PingFang.ttc"); len(matches) > 0 {
+			sort.Strings(matches)
+			candidates = append(candidates, matches...)
+		}
+		candidates = append(candidates,
 			"/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
 			"/System/Library/Fonts/Supplemental/NotoSansCJK-Regular.ttc",
 			"/System/Library/Fonts/Apple Color Emoji.ttc",
-		}
+		)
 	case "windows":
 		root := os.Getenv("WINDIR")
 		if root == "" {

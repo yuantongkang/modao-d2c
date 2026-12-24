@@ -142,9 +142,15 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		return fmt.Errorf("%w：未找到目标图层 %s", ErrGoRenderUnsupported, id)
 	}
 	window := renderWindow{textInk: captureSize == "" && root.Type == "TEXT"}
+	ssaa := false
 	if scene.supersampleTextFrame(root) {
 		// 小画框先在两倍画布合成文字与底色，最后统一缩小。场景缓存中的倍率保持独立。
 		window.supersampled = true
+		ssaa = true
+		scene = &kiwiScene{doc: doc, config: scene.config, auth: scene.auth, offline: scene.offline, scale: 2 * scale}
+	} else if scene.supersampleFullPNG(root, scale) {
+		// FusionCore 在 1× 导出时内部按 2× 采样再盒式降采样；Go 侧同步两倍栅格以对齐边缘与细节。
+		ssaa = true
 		scene = &kiwiScene{doc: doc, config: scene.config, auth: scene.auth, offline: scene.offline, scale: 2 * scale}
 	}
 	scene.nodes, scene.remaining = 0, 8*maxRasterPixels
@@ -159,7 +165,7 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		return err
 	}
 	defer func() { scene.pool.releaseNRGBA(pixels) }()
-	if window.supersampled {
+	if ssaa {
 		down := downsampleText2(pixels)
 		scene.pool.releaseNRGBA(pixels)
 		pixels = down
@@ -208,6 +214,26 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 	return errors.Join(encoder.Encode(file, pixels), file.Close(), ctx.Err())
 }
 
+func (scene *kiwiScene) supersampleFullPNG(root *KiwiNode, scale float64) bool {
+	if root == nil || root.Type == "TEXT" || root.Size == nil || scale != 1 {
+		return false
+	}
+	if root.Transform != nil && (root.Transform.M00 != 1 || root.Transform.M11 != 1 || root.Transform.M01 != 0 || root.Transform.M10 != 0) {
+		return false
+	}
+	if !isFinitePositive(root.Size.X) || !isFinitePositive(root.Size.Y) {
+		return false
+	}
+	w, h := math.Ceil(root.Size.X*scale), math.Ceil(root.Size.Y*scale)
+	if w <= 0 || h <= 0 || 2*w > 32768 || 2*h > 32768 {
+		return false
+	}
+	if (2*w)*(2*h) > float64(maxRasterPixels) {
+		return false
+	}
+	return true
+}
+
 func (scene *kiwiScene) supersampleTextFrame(root *KiwiNode) bool {
 	if root.Type != "FRAME" || root.Size == nil || len(root.Effects) != 0 || hasVisibleStroke(root) || root.EffectiveOpacity() != 1 {
 		return false
@@ -251,7 +277,7 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 	default:
 		return nil, 0, 0, fmt.Errorf("%w：节点类型 %s", ErrGoRenderUnsupported, node.Type)
 	}
-	if depth > 64 || scene.incNodes(1) > 16384 || !node.IsVisible() || node.InternalOnly || node.IsStateGroup {
+	if depth > 64 || scene.incNodes(1) > 16384 || !node.IsVisible() || (depth > 0 && (node.InternalOnly || node.IsStateGroup)) {
 		return nil, 0, 0, fmt.Errorf("%w：图层结构、可见性或嵌套深度", ErrGoRenderUnsupported)
 	}
 	if !isSupportedBlendMode(node.BlendMode) {
@@ -351,13 +377,20 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 		}
 		local.HasOpacity, local.Opacity = true, node.EffectiveOpacity()*master.EffectiveOpacity()
 	}
+	if !local.InheritEffectStyle.IsUnset() {
+		style := scene.doc.ByID[local.InheritEffectStyle.String()]
+		if style == nil {
+			return nil, 0, 0, fmt.Errorf("%w：缺少引用的效果样式 %s（图层 %s）", ErrGoRenderUnsupported, local.InheritEffectStyle.String(), local.ID())
+		}
+		local.Effects = style.Effects
+	}
 	if local.Type == "BOOLEAN_OPERATION" && len(local.FillGeometry) > 0 {
 		children = nil
 	}
 	if len(local.FillPaints) == 0 {
 		local.FillPaints = local.BackgroundPaints
 	}
-	if len(local.FillPaints) == 0 && !node.InheritFillStyle.IsZero() {
+	if !node.InheritFillStyle.IsUnset() {
 		style := scene.doc.ByID[node.InheritFillStyle.String()]
 		if style == nil || len(style.FillPaints) == 0 {
 			return nil, 0, 0, fmt.Errorf("%w：缺少引用的填充样式", ErrGoRenderUnsupported)
@@ -492,14 +525,18 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 			if groupOutline != nil {
 				groupOutline.Rect = groupOutline.Rect.Sub(image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale))))
 			}
-			err = applyEffectShadow(ctx, pixels, local.Effects[0], scene.scale, groupOutline)
+			err = applyEffectShadow(ctx, pixels, local.Effects[0], scene.scale, groupOutline, nil)
 		} else if (local.Type == "GROUP" || left == 0 && top == 0) && largeForegroundBlur(local.Effects, scene.scale) {
 			origin := image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale)))
 			window.clip = window.clip.Sub(origin)
 			window.canvas = window.canvas.Sub(origin)
 			pixels, err = scene.blurForeground(ctx, pixels, &local, window)
 		} else {
-			pixels, err = applyGoEffects(ctx, pixels, local.Effects, scene.scale)
+			var shape *image.Alpha
+			if mask != nil && mask.Bounds() == pixels.Bounds() {
+				shape = mask
+			}
+			pixels, err = applyGoEffectsShape(ctx, pixels, local.Effects, scene.scale, shape)
 		}
 		if pixels != prevPixels {
 			scene.pool.releaseNRGBA(prevPixels)
@@ -538,7 +575,7 @@ func (scene *kiwiScene) groupOutline(ctx context.Context, group *KiwiNode, child
 
 func hasForegroundEffect(effects []KiwiEffect) bool {
 	for _, effect := range effects {
-		if (!effect.HasVisible || effect.Visible) && effect.Type != effectBackdropBlur {
+		if (!effect.HasVisible || effect.Visible) && effect.Type != effectBackdropBlur && effect.Type != effectGlass {
 			return true
 		}
 	}
@@ -684,6 +721,15 @@ func (scene *kiwiScene) mask(ctx context.Context, node *KiwiNode) (*image.Alpha,
 	case "RECTANGLE", "ROUNDED_RECTANGLE", "FRAME", "GROUP", "ELLIPSE", "INSTANCE", "SYMBOL", "COMPONENT", "SECTION":
 		mask, err := shapeMaskPool(ctx, node, scene.scale, scene.pool)
 		return mask, 0, 0, err
+	case "BOOLEAN_OPERATION":
+		if len(scene.doc.Children[node.ID()]) == 0 {
+			w, h := int(math.Ceil(node.Size.X*scene.scale)), int(math.Ceil(node.Size.Y*scene.scale))
+			if w < 0 || h < 0 {
+				w, h = 0, 0
+			}
+			return scene.pool.allocAlpha(image.Rect(0, 0, w, h)), 0, 0, nil
+		}
+		return nil, 0, 0, fmt.Errorf("%w：%s 缺少轮廓", ErrGoRenderUnsupported, node.Type)
 	default:
 		return nil, 0, 0, fmt.Errorf("%w：%s 缺少轮廓", ErrGoRenderUnsupported, node.Type)
 	}

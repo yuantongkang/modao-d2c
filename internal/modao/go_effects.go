@@ -18,6 +18,7 @@ const (
 	effectLumaGreen       = 0.7152
 	effectLumaBlue        = 0.0722
 	effectDropShadow      = "DROP_SHADOW"
+	effectGlass           = "GLASS"
 	effectInnerShadow     = "INNER_SHADOW"
 	effectForegroundBlur  = "FOREGROUND_BLUR"
 	effectLayerBlur       = "LAYER_BLUR"
@@ -28,6 +29,12 @@ const (
 )
 
 func applyGoEffects(ctx context.Context, img *image.NRGBA, effects []KiwiEffect, scale float64) (*image.NRGBA, error) {
+	return applyGoEffectsShape(ctx, img, effects, scale, nil)
+}
+
+// applyGoEffectsShape 在已知几何轮廓时用完整形状覆盖率作为内阴影遮罩，
+// 避免半透明填充降低轮廓 Alpha 后把整块内阴影染到内部。
+func applyGoEffectsShape(ctx context.Context, img *image.NRGBA, effects []KiwiEffect, scale float64, shape *image.Alpha) (*image.NRGBA, error) {
 	if ctx == nil {
 		return nil, errors.New("缺少渲染上下文")
 	}
@@ -50,9 +57,11 @@ func applyGoEffects(ctx context.Context, img *image.NRGBA, effects []KiwiEffect,
 		}
 		switch effect.Type {
 		case effectDropShadow, effectInnerShadow:
-			if err := applyEffectShadow(ctx, result, effect, scale, nil); err != nil {
+			if err := applyEffectShadow(ctx, result, effect, scale, nil, shape); err != nil {
 				return nil, fmt.Errorf("效果 %d：%w", index, err)
 			}
+		case effectGlass:
+			// GLASS 是背景液体玻璃效果，统一在合成阶段读取父画布背景后处理。
 		case effectForegroundBlur, effectLayerBlur:
 			if err := validateEffectRadius(effect.Radius, scale); err != nil {
 				return nil, fmt.Errorf("效果 %d：%w", index, err)
@@ -69,10 +78,11 @@ func applyGoEffects(ctx context.Context, img *image.NRGBA, effects []KiwiEffect,
 		case effectBackdropBlur:
 			continue
 		case effectSaturation:
-			if !effectFinite(effect.Saturation) || effect.Saturation < -1 {
+			saturation := normalizedEffectSaturation(effect.Saturation)
+			if !effectFinite(saturation) || saturation < -1 {
 				return nil, fmt.Errorf("效果 %d：饱和度调整无效", index)
 			}
-			if err := adjustForegroundSaturation(ctx, result, effect.Saturation); err != nil {
+			if err := adjustForegroundSaturation(ctx, result, saturation); err != nil {
 				return nil, fmt.Errorf("效果 %d：%w", index, err)
 			}
 		default:
@@ -108,7 +118,7 @@ func applyGoBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, e
 		if effect.HasVisible && !effect.Visible {
 			continue
 		}
-		if effect.Type != effectBackdropBlur {
+		if effect.Type != effectBackdropBlur && effect.Type != effectGlass {
 			continue
 		}
 		if err := validateEffectRadius(effect.Radius, scale); err != nil {
@@ -118,7 +128,7 @@ func applyGoBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, e
 			return fmt.Errorf("效果 %d：%w", index, err)
 		}
 		sigma := effectRadiusSigma(effect.Radius, scale)
-		saturation := effect.Saturation
+		saturation := normalizedEffectSaturation(effect.Saturation)
 		if !effectFinite(saturation) || saturation < -1 {
 			return fmt.Errorf("效果 %d：饱和度调整无效", index)
 		}
@@ -143,6 +153,15 @@ func applyGoBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, e
 		}
 	}
 	return nil
+}
+
+// Kiwi 效果中的饱和度字段使用百分数（如 20 表示 +20%），而底层滤镜接口使用归一化值。
+// 兼容旧测试直接传入 [-1,1] 归一化值。
+func normalizedEffectSaturation(value float64) float64 {
+	if math.Abs(value) > 1 {
+		return value / 100
+	}
+	return value
 }
 
 func validateEffectCanvas(img *image.NRGBA) error {
@@ -212,7 +231,7 @@ func blurEffectLayer(ctx context.Context, img *image.NRGBA, sigma float64) (*ima
 	return blurPremultiplied(ctx, expanded, sigma)
 }
 
-func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffect, scale float64, outline *image.Alpha) error {
+func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffect, scale float64, outline *image.Alpha, shape *image.Alpha) error {
 	if err := validateEffectRadius(effect.Radius, scale); err != nil {
 		return err
 	}
@@ -243,6 +262,11 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 	}
 	spread := effect.Spread * scale
 	alphaMask := outline
+	independentOutline := outline != nil
+	if effect.Type == effectInnerShadow && outline == nil && shape != nil && shape.Bounds() == target.Bounds() {
+		alphaMask = shape
+		independentOutline = false
+	}
 	if alphaMask == nil {
 		alphaMask = effectAlphaMask(target)
 	}
@@ -283,7 +307,7 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 		return nil
 	}
 	if effect.Radius*scale >= 1 && spread == 0 {
-		return gaussianInnerShadow(ctx, target, alphaMask, outline != nil, image.Pt(shiftX, shiftY), effect.Radius*scale, scale, [3]float64{red, green, blue}, alpha)
+		return gaussianInnerShadow(ctx, target, alphaMask, independentOutline, image.Pt(shiftX, shiftY), effect.Radius*scale, scale, [3]float64{red, green, blue}, alpha, effect.BlendMode)
 	}
 	if outline != nil {
 		// 先模糊完整轮廓再反相，边界以外也是阴影的采样区域。
@@ -303,7 +327,7 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 			for x := area.Min.X; x < area.Max.X; x++ {
 				shade := 1 - effectSampleMaskAlpha(blurred, x-shiftX, y-shiftY)
 				if shade > 0 {
-					blendNRGBA(target, x, y, red, green, blue, shade*alpha*effectSampleMaskAlpha(outline, x, y))
+					blendInnerShadowTarget(target, x, y, [3]float64{red, green, blue}, shade*alpha*effectSampleMaskAlpha(outline, x, y), effect.BlendMode, false)
 				}
 			}
 		}
@@ -329,9 +353,8 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 				continue
 			}
 			// 内阴影只在原有覆盖范围内着色，不能给半透明渐变额外叠加不透明度。
-			for c, channel := range [3]float64{red, green, blue} {
-				target.Pix[offset+c] = paintClampByte(paintMix(float64(target.Pix[offset+c]), channel, shade*alpha))
-			}
+			_ = offset
+			blendInnerShadowTarget(target, x, y, [3]float64{red, green, blue}, shade*alpha, effect.BlendMode, true)
 		}
 	}
 	return nil
@@ -827,4 +850,39 @@ func compositeBackdropCPU(ctx context.Context, dst, blurred *image.NRGBA, mask *
 		}
 	}
 	return nil
+}
+
+// blendInnerShadowTarget 按效果声明的混合模式把阴影色写入目标像素。
+// preserveAlpha 用于节点自身填充的内阴影：只染色，不改变原有透明度。
+func blendInnerShadowTarget(target *image.NRGBA, x, y int, rgb [3]float64, sa float64, mode string, preserveAlpha bool) {
+	if sa <= 0 || target == nil || !image.Pt(x, y).In(target.Rect) {
+		return
+	}
+	offset := target.PixOffset(x, y)
+	if innerShadowUseBlendMode(mode) && !isNormalBlendMode(mode) {
+		if !isSupportedBlendMode(mode) {
+			mode = "NORMAL"
+		}
+		oldAlpha := target.Pix[offset+3]
+		blendNRGBAMode(target.Pix[offset:offset+4], rgb[0], rgb[1], rgb[2], sa, mode)
+		if preserveAlpha {
+			target.Pix[offset+3] = oldAlpha
+		}
+		return
+	}
+	if preserveAlpha {
+		for c, channel := range rgb {
+			target.Pix[offset+c] = paintClampByte(paintMix(float64(target.Pix[offset+c]), channel, sa))
+		}
+		return
+	}
+	blendNRGBA(target, x, y, rgb[0], rgb[1], rgb[2], sa)
+}
+
+func innerShadowUseBlendMode(mode string) bool {
+	switch mode {
+	case "LINEAR_BURN", "MULTIPLY", "LINEAR_DODGE", "OVERLAY":
+		return true
+	}
+	return false
 }
