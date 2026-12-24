@@ -2,7 +2,6 @@ package modao
 
 import (
 	"context"
-	"os"
 	"errors"
 	"fmt"
 	"image"
@@ -11,25 +10,15 @@ import (
 	"golang.org/x/image/math/f64"
 )
 
-// glassBlurSigma converts the Kiwi GLASS blur radius to a Gaussian sigma.
-// FusionCore derives the backdrop snapshot blur from Skia's radius-to-sigma
-// conversion (roughly radius*0.57735 + 0.5) and the snapshot is sampled at
-// half density when composited back to the export scale.
-func glassBlurSigma(effect KiwiEffect, scale float64) float64 {
-	radius := math.Abs(effect.Radius)
-	if radius <= 0 {
-		return 0
-	}
-	return (radius*0.5773502691896258 + 0.5) * 0.5 * scale
-}
-
+// glassColorMatrix 对齐 FusionCore/Skia 的 SkColorFilter::Matrix（Rec.709 0.213/0.715/0.072）。
+// 仅在 Liquid Glass Pass 0 末尾作用于反预乘颜色；Pass 1 高光覆盖层不经过该矩阵。
 func glassColorMatrix(red, green, blue, saturation, brightness float64) (float64, float64, float64) {
 	gain := 1 + brightness*0.0085
 	factor := 1 + saturation/100
 	const (
-		lumaR = 0.2126
-		lumaG = 0.7152
-		lumaB = 0.0722
+		lumaR = 0.213
+		lumaG = 0.715
+		lumaB = 0.072
 	)
 	r := gain * ((lumaR+factor*(1-lumaR))*red + lumaG*(1-factor)*green + lumaB*(1-factor)*blue)
 	g := gain * (lumaR*(1-factor)*red + (lumaG+factor*(1-lumaG))*green + lumaB*(1-factor)*blue)
@@ -136,8 +125,7 @@ func squaredDistanceTransform(inside []bool, width, height int, targetInside boo
 	rows := make([]float64, total)
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
-			isTarget := inside[y*width+x] == targetInside
-			if isTarget {
+			if inside[y*width+x] == targetInside {
 				rows[y*width+x] = 0
 			} else {
 				rows[y*width+x] = inf
@@ -146,7 +134,6 @@ func squaredDistanceTransform(inside []bool, width, height int, targetInside boo
 	}
 	lineIn := make([]float64, max(width, height))
 	lineOut := make([]float64, max(width, height))
-	// 先按列做一维距离变换，再按行做第二维。
 	for x := 0; x < width; x++ {
 		for y := 0; y < height; y++ {
 			lineIn[y] = rows[y*width+x]
@@ -216,26 +203,23 @@ func dt1dSquared(source, destination []float64) {
 }
 
 func sampleMaskBilinear(mask *image.Alpha, x, y float64) float64 {
-	// x,y 使用像素中心为 index+0.5 的连续坐标。
 	bounds := mask.Bounds()
-	maxX, maxY := bounds.Dx()-1, bounds.Dy()-1
-	fx := x - 0.5 + float64(bounds.Min.X)
-	fy := y - 0.5 + float64(bounds.Min.Y)
-	x0, y0 := int(math.Floor(fx)), int(math.Floor(fy))
-	x1, y1 := min(max(x0+1, 0), maxX), min(max(y0+1, 0), maxY)
-	x0, y0 = min(max(x0, 0), maxX), min(max(y0, 0), maxY)
-	dx, dy := fx-float64(int(math.Floor(fx))), fy-float64(int(math.Floor(fy)))
-	if fx < 0 {
-		dx = 0
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return 0
 	}
-	if fy < 0 {
-		dy = 0
+	fx := x - 0.5
+	fy := y - 0.5
+	x0f, y0f := math.Floor(fx), math.Floor(fy)
+	x0, y0 := int(x0f), int(y0f)
+	dx, dy := fx-x0f, fy-y0f
+	at := func(px, py int) float64 {
+		if px < 0 || py < 0 || px >= w || py >= h {
+			return 0
+		}
+		return float64(mask.Pix[py*mask.Stride+px])
 	}
-	a00 := float64(mask.AlphaAt(bounds.Min.X+x0, bounds.Min.Y+y0).A)
-	a10 := float64(mask.AlphaAt(bounds.Min.X+x1, bounds.Min.Y+y0).A)
-	a01 := float64(mask.AlphaAt(bounds.Min.X+x0, bounds.Min.Y+y1).A)
-	a11 := float64(mask.AlphaAt(bounds.Min.X+x1, bounds.Min.Y+y1).A)
-	return (a00*(1-dx)*(1-dy) + a10*dx*(1-dy) + a01*(1-dx)*dy + a11*dx*dy) / 255
+	return (at(x0, y0)*(1-dx)*(1-dy) + at(x0+1, y0)*dx*(1-dy) + at(x0, y0+1)*(1-dx)*dy + at(x0+1, y0+1)*dx*dy) / 255
 }
 
 func samplePremultipliedBilinear(img *image.NRGBA, x, y float64) (r, g, b, a float64) {
@@ -249,16 +233,14 @@ func samplePremultipliedBilinear(img *image.NRGBA, x, y float64) (r, g, b, a flo
 	if x0 < 0 {
 		x0 = 0
 		dx = 0
+	} else if x0 > maxX {
+		x0 = maxX
+		dx = 0
 	}
 	if y0 < 0 {
 		y0 = 0
 		dy = 0
-	}
-	if x0 > maxX {
-		x0 = maxX
-		dx = 0
-	}
-	if y0 > maxY {
+	} else if y0 > maxY {
 		y0 = maxY
 		dy = 0
 	}
@@ -297,44 +279,83 @@ func smoothstep(edge0, edge1, value float64) float64 {
 }
 
 type glassBoxGeometry struct {
-	halfW, halfH float64
-	corners      [4]float64 // TL, TR, BR, BL，设计坐标单位
-	smoothing    float64
-	analytic     bool
+	analytic bool
+	halfW    float64
+	halfH    float64
+	// corners 按 FusionCore shader 顺时针顺序存放：[TL, TR, BR, BL]。
+	corners [4]float64
 }
 
 func glassGeometryForNode(node *KiwiNode) glassBoxGeometry {
 	if node == nil || node.Size == nil || !isFinitePositive(node.Size.X) || !isFinitePositive(node.Size.Y) {
 		return glassBoxGeometry{}
 	}
-	geom := glassBoxGeometry{halfW: node.Size.X * 0.5, halfH: node.Size.Y * 0.5, smoothing: node.CornerSmoothing}
+	if node.CornerSmoothing != 0 {
+		return glassBoxGeometry{}
+	}
+	halfW, halfH := node.Size.X*0.5, node.Size.Y*0.5
 	switch node.Type {
-	case "ELLIPSE":
-		r := min(geom.halfW, geom.halfH)
-		geom.corners = [4]float64{r, r, r, r}
-		geom.analytic = true
-		return geom
 	case "FRAME", "RECTANGLE", "ROUNDED_RECTANGLE":
-	default:
-		return geom
-	}
-	rx := min(node.CornerRadius, min(geom.halfW, geom.halfH))
-	radii := [4]float64{rx, rx, rx, rx}
-	if node.CornerIndependent || node.CornerToolIndependent {
-		radii = [4]float64{}
-	}
-	for index, has := range []bool{node.HasCornerTopLeft, node.HasCornerTopRight, node.HasCornerBottomLeft, node.HasCornerBottomRight} {
-		if has {
-			value := [4]float64{node.CornerTopLeft, node.CornerTopRight, node.CornerBottomLeft, node.CornerBottomRight}[index]
-			if paintFinite(value) && value >= 0 {
-				radii[index] = min(value, min(geom.halfW, geom.halfH))
-			}
+		r := max(0.0, node.CornerRadius)
+		radii := [4]float64{r, r, r, r}
+		if node.CornerIndependent || node.CornerToolIndependent {
+			radii = [4]float64{}
 		}
+		if node.HasCornerTopLeft {
+			radii[0] = max(0.0, node.CornerTopLeft)
+		}
+		if node.HasCornerTopRight {
+			radii[1] = max(0.0, node.CornerTopRight)
+		}
+		if node.HasCornerBottomLeft {
+			radii[2] = max(0.0, node.CornerBottomLeft)
+		}
+		if node.HasCornerBottomRight {
+			radii[3] = max(0.0, node.CornerBottomRight)
+		}
+		// Kiwi 顺序 [TL, TR, BL, BR] -> shader 顺时针 [TL, TR, BR, BL]。
+		return glassBoxGeometry{
+			analytic: true,
+			halfW:    halfW,
+			halfH:    halfH,
+			corners:  [4]float64{radii[0], radii[1], radii[3], radii[2]},
+		}
+	case "ELLIPSE":
+		if math.Abs(node.Size.X-node.Size.Y) > 1e-2 || hasActiveArcData(node.ArcData) {
+			return glassBoxGeometry{}
+		}
+		r := min(halfW, halfH)
+		return glassBoxGeometry{
+			analytic: true,
+			halfW:    halfW,
+			halfH:    halfH,
+			corners:  [4]float64{r, r, r, r},
+		}
+	default:
+		return glassBoxGeometry{}
 	}
-	// Kiwi 圆角顺序 TL/TR/BL/BR，着色器角点顺序 (x,y) 象限为 TL/TR/BR/BL。
-	geom.corners = [4]float64{radii[0], radii[1], radii[3], radii[2]}
-	geom.analytic = geom.smoothing == 0
-	return geom
+}
+
+func glassSelectCorner(pX, pY float64, corners [4]float64) float64 {
+	if pX > 0 {
+		if pY > 0 {
+			return corners[2]
+		}
+		return corners[1]
+	}
+	if pY > 0 {
+		return corners[3]
+	}
+	return corners[0]
+}
+
+func glassSafeNormalize(vx, vy, fallbackX, fallbackY float64) (float64, float64) {
+	len2 := vx*vx + vy*vy
+	if len2 <= 1e-8 {
+		return fallbackX, fallbackY
+	}
+	inv := 1 / math.Sqrt(len2)
+	return vx * inv, vy * inv
 }
 
 func glassSign(v float64) float64 {
@@ -347,29 +368,7 @@ func glassSign(v float64) float64 {
 	return 0
 }
 
-func glassSelectCorner(pX, pY float64, corners [4]float64) float64 {
-	var r0, r1 float64
-	if pX > 0 {
-		r0, r1 = corners[1], corners[2]
-	} else {
-		r0, r1 = corners[0], corners[3]
-	}
-	if pY > 0 {
-		return r1
-	}
-	return r0
-}
-
-func glassSafeNormalize(x, y, fallbackX, fallbackY float64) (float64, float64) {
-	len2 := x*x + y*y
-	if len2 <= 1e-8 {
-		return fallbackX, fallbackY
-	}
-	inv := 1 / math.Sqrt(len2)
-	return x * inv, y * inv
-}
-
-// glassNormalWithInset 对齐 FusionCore shader 的 getGlassRectNormalWithInset。
+// glassNormalWithInset 对齐 FusionCore shader111 中的 getGlassRectNormalWithInset。
 func glassNormalWithInset(pX, pY, halfW, halfH float64, corners [4]float64, flatInset, localPixelSize float64) (float64, float64) {
 	cornerRad := glassSelectCorner(pX, pY, corners)
 	r := min(min(halfW, halfH), cornerRad)
@@ -422,25 +421,44 @@ func glassSpecularLight(cornerRad, nx, ny, lx, ly, falloff float64) float64 {
 	return ySpec + (xSpec-ySpec)*(math.Abs(nx)/normalWeight)
 }
 
-func (scene *kiwiScene) glassBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha, placement f64.Aff3, active *image.Alpha, effect KiwiEffect, scale float64, canvas image.Rectangle, node *KiwiNode) error {
-	if os.Getenv("DEBUG_NO_GLASS") != "" {
-		return nil
-	}
+type glassEvalParams struct {
+	visible        image.Rectangle
+	geom           glassBoxGeometry
+	clampedCorners [4]float64
+	sdf            *glassSDF
+	shapeW, shapeH float64
+	halfW, halfH   float64
+	minHalf        float64
+	invDet         float64
+	localPixelSize float64
+	bevelSize      float64
+	refractionDist float64
+	refractionSign float64
+	refractionStr  float64
+	splay          float64
+	dispersion     float64
+	rimStart       float64
+	rimEnd         float64
+	specularInset  float64
+	lightIntensity float64
+	lightDirX      float64
+	lightDirY      float64
+	uniformLight   bool
+}
+
+func prepareGlassParams(dst *image.NRGBA, shape *image.Alpha, placement f64.Aff3, effect KiwiEffect, scale float64, node *KiwiNode) (glassEvalParams, error) {
 	if err := validateEffectRadius(effect.Radius, scale); err != nil {
-		return err
+		return glassEvalParams{}, err
 	}
 	if err := validateEffectBlurOp(effect.BlurOpType); err != nil {
-		return err
-	}
-	if effect.HasVisible && !effect.Visible {
-		return nil
+		return glassEvalParams{}, err
 	}
 	if !effectFinite(scale) || scale <= 0 || scale > 1024 {
-		return errors.New("渲染倍率必须是有限正数")
+		return glassEvalParams{}, errors.New("渲染倍率必须是有限正数")
 	}
 	det := placement[0]*placement[4] - placement[1]*placement[3]
 	if math.Abs(det) < 1e-12 {
-		return errors.New("玻璃图层变换不可逆")
+		return glassEvalParams{}, errors.New("玻璃图层变换不可逆")
 	}
 	w, h := float64(shape.Rect.Dx()), float64(shape.Rect.Dy())
 	x0 := placement[2] + min(0.0, placement[0]*w) + min(0.0, placement[1]*h)
@@ -448,16 +466,121 @@ func (scene *kiwiScene) glassBackdrop(ctx context.Context, dst *image.NRGBA, sha
 	x1 := placement[2] + max(0.0, placement[0]*w) + max(0.0, placement[1]*h)
 	y1 := placement[5] + max(0.0, placement[3]*w) + max(0.0, placement[4]*h)
 	visible := image.Rect(int(math.Floor(x0-1e-4)), int(math.Floor(y0-1e-4)), int(math.Ceil(x1+1e-4)), int(math.Ceil(y1+1e-4))).Intersect(dst.Rect)
-	if !canvas.Empty() {
-		// 画布内部裁剪不改变背景采样，但可减少最终写回范围。
-		_ = canvas
+
+	geom := glassGeometryForNode(node)
+	halfW, halfH := w*0.5/scale, h*0.5/scale
+	if geom.analytic {
+		halfW, halfH = geom.halfW, geom.halfH
+	} else {
+		geom = glassBoxGeometry{halfW: halfW, halfH: halfH}
 	}
-	if visible.Empty() {
+	minHalf := min(halfW, halfH)
+	clampedCorners := geom.corners
+	for i := range clampedCorners {
+		clampedCorners[i] = min(clampedCorners[i], minHalf)
+	}
+	xAxis := math.Hypot(placement[0]*scale, placement[3]*scale)
+	yAxis := math.Hypot(placement[1]*scale, placement[4]*scale)
+	minDeviceScale := max(min(xAxis, yAxis), 1e-4)
+	localPixelSize := 1 / minDeviceScale
+
+	bevelSize := effect.BevelSize
+	if !effectFinite(bevelSize) || bevelSize <= 0 {
+		// FusionCore 对未显式设置 bevelSize 的液态玻璃默认按 1 处理。
+		bevelSize = 1
+	}
+	bevelSize = min(bevelSize, max(0, minHalf))
+	depth := math.Abs(effect.RefractionRadius)
+	if !effectFinite(depth) || depth < 0 {
+		depth = 0
+	}
+	refractionDist := min(minHalf, depth)
+	refractionSign := 1.0
+	if effect.RefractionIntensity < 0 {
+		refractionSign = -1
+	}
+	rimStart := -bevelSize - 0.001
+	rimEnd := -bevelSize * 0.2
+	if bevelSize > 0.0001 {
+		rimStart = min(rimStart, rimEnd-1.1*localPixelSize)
+	}
+	// 对齐 GLSL 列主序 atan(uinverseMatrix[1].x, uinverseMatrix[0].x) = atan2(M01, M00)。
+	frameRot := math.Atan2(placement[1], placement[0])
+	specularAngle := effect.SpecularAngle*(2*math.Pi/360) + frameRot + math.Pi/2
+
+	return glassEvalParams{
+		visible:        visible,
+		geom:           geom,
+		clampedCorners: clampedCorners,
+		shapeW:         w,
+		shapeH:         h,
+		halfW:          halfW,
+		halfH:          halfH,
+		minHalf:        minHalf,
+		invDet:         1 / det,
+		localPixelSize: localPixelSize,
+		bevelSize:      bevelSize,
+		refractionDist: refractionDist,
+		refractionSign: refractionSign,
+		refractionStr:  math.Abs(effect.RefractionIntensity),
+		splay:          max(0, min(1, effect.Splay)),
+		dispersion:     math.Abs(effect.ChromaticAberration) * 10,
+		rimStart:       rimStart,
+		rimEnd:         rimEnd,
+		specularInset:  max(bevelSize, -rimStart),
+		lightIntensity: effect.SpecularIntensity,
+		lightDirX:      math.Cos(specularAngle),
+		lightDirY:      math.Sin(specularAngle),
+		uniformLight:   effect.UniformLight,
+	}, nil
+}
+
+func (p *glassEvalParams) evalHighlightAndShade(pBoxX, pBoxY, boxDist, glassNx, glassNy float64) (highlight, shade float64) {
+	rim := smoothstep(p.rimStart, p.rimEnd, boxDist)
+	if p.uniformLight {
+		return rim * p.lightIntensity, 0
+	}
+	dot := glassNx*p.lightDirX + glassNy*p.lightDirY
+	specularLight := 0.0
+	if p.geom.analytic {
+		specNx, specNy := glassNormalWithInset(pBoxX, pBoxY, p.halfW, p.halfH, p.clampedCorners, p.specularInset, p.localPixelSize)
+		cornerRad := glassSelectCorner(pBoxX, pBoxY, p.clampedCorners)
+		specularLight = glassSpecularLight(cornerRad, specNx, specNy, p.lightDirX, p.lightDirY, 0.35)
+	} else {
+		specularLight = smoothstep(0.35, 1, math.Abs(dot))
+	}
+	highlight = specularLight * rim * p.lightIntensity
+	shadeSize := p.refractionDist
+	denom := max(1e-6, (-p.bevelSize+0.0001)-(-shadeSize))
+	shadeMult := math.Pow(max(0, min(1, (boxDist-(-shadeSize))/denom)), 2)
+	shade = dot * p.refractionSign * shadeMult * 0.05 * p.lightIntensity
+	return highlight, shade
+}
+
+// glassBackdropPass0 执行 FusionCore Liquid Glass Pass 0（upassMode=0）：
+// 1) 截取父画布背景并用 Skia 精确高斯模糊（radius * scale * gaussianSigmaFactor）；
+// 2) 按解析圆角 SDF 或距离场计算折射与矩阵变换后的 8-tap 色散采样；
+// 3) 叠加 dish shade 与 rim highlight 后经过 Rec.709 SkColorFilter::Matrix（亮度+饱和度）；
+// 4) 按形状覆盖率写回 dst。
+// Pass 1（高光覆盖层）在填充、子图层、内阴影与描边全部绘完后由 glassHighlightPass1 单独执行。
+func (scene *kiwiScene) glassBackdropPass0(ctx context.Context, dst *image.NRGBA, shape *image.Alpha, placement f64.Aff3, active *image.Alpha, effect KiwiEffect, scale float64, node *KiwiNode) error {
+	if effect.HasVisible && !effect.Visible {
 		return nil
 	}
-	sigma := glassBlurSigma(effect, scale)
-	padding := int(math.Ceil(sigma*3)) + 2
-	region := visible.Inset(-padding).Intersect(dst.Rect)
+	params, err := prepareGlassParams(dst, shape, placement, effect, scale, node)
+	if err != nil {
+		return err
+	}
+	if params.visible.Empty() {
+		return nil
+	}
+	sigma := math.Abs(effect.Radius) * scale * gaussianSigmaFactor
+	extraRefr := 0
+	if effect.RefractionIntensity < 0 || params.dispersion >= 0.001 {
+		extraRefr = int(math.Ceil(params.refractionDist*scale*0.35)) + 2
+	}
+	padding := int(math.Ceil(sigma*3)) + extraRefr + 2
+	region := params.visible.Inset(-padding).Intersect(dst.Rect)
 	if region.Empty() {
 		return nil
 	}
@@ -467,364 +590,264 @@ func (scene *kiwiScene) glassBackdrop(ctx context.Context, dst *image.NRGBA, sha
 	local := allocNRGBARaw(image.Rect(0, 0, region.Dx(), region.Dy()))
 	copyNRGBARect(local, dst, local.Rect, region.Min)
 	defer releaseNRGBA(local)
-	blurred, err := blurGlassPremultiplied(ctx, local, sigma)
+	blurred, err := blurPremultipliedGaussian(ctx, local, sigma, gaussianForeground)
 	if err != nil {
 		return err
 	}
+	defer releaseNRGBA(blurred)
 
-	geom := glassGeometryForNode(node)
-	shapeW, shapeH := float64(shape.Rect.Dx()), float64(shape.Rect.Dy())
-	halfW, halfH := shapeW*0.5/scale, shapeH*0.5/scale
-	if geom.analytic {
-		halfW, halfH = geom.halfW, geom.halfH
-	} else {
-		geom = glassBoxGeometry{halfW: halfW, halfH: halfH}
+	if !params.geom.analytic {
+		params.sdf = buildGlassSDF(shape, scale)
 	}
-	minHalf := min(halfW, halfH)
-	var sdf *glassSDF
-	if !geom.analytic {
-		sdf = buildGlassSDF(shape, scale)
-	}
-	clampedCorners := geom.corners
-	for i := range clampedCorners {
-		clampedCorners[i] = min(clampedCorners[i], minHalf)
+	effCorners := params.clampedCorners
+	for i := range effCorners {
+		effCorners[i] = max(effCorners[i], params.refractionDist)
 	}
 
-	invDet := 1 / det
-	for py := visible.Min.Y; py < visible.Max.Y; py++ {
-		if py&7 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	vis := params.visible
+	renderRows := func(start, end int) error {
+		for row := start; row < end; row++ {
+			if row&7 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
-		}
-		dy := float64(py) + 0.5
-		for px := visible.Min.X; px < visible.Max.X; px++ {
-			dx := float64(px) + 0.5
-			// placement 将形状像素连续坐标映射到目标画布像素连续坐标。
-			localPixelX := (placement[4]*(dx-placement[2]) - placement[1]*(dy-placement[5])) * invDet
-			localPixelY := (-placement[3]*(dx-placement[2]) + placement[0]*(dy-placement[5])) * invDet
-			if localPixelX < 0 || localPixelY < 0 || localPixelX >= shapeW || localPixelY >= shapeH {
-				continue
-			}
-			coverage := sampleMaskBilinear(shape, localPixelX, localPixelY)
-			if coverage <= 0 {
-				continue
-			}
-			if active != nil {
-				if !image.Pt(px, py).In(active.Rect) {
+			py := vis.Min.Y + row
+			dy := float64(py) + 0.5
+			for px := vis.Min.X; px < vis.Max.X; px++ {
+				dx := float64(px) + 0.5
+				localPixelX := (placement[4]*(dx-placement[2]) - placement[1]*(dy-placement[5])) * params.invDet
+				localPixelY := (-placement[3]*(dx-placement[2]) + placement[0]*(dy-placement[5])) * params.invDet
+				if localPixelX < 0 || localPixelY < 0 || localPixelX > params.shapeW || localPixelY > params.shapeH {
 					continue
 				}
-				coverage *= float64(active.AlphaAt(px, py).A) / 255
-			}
-			if coverage <= 0 {
-				continue
-			}
-			localXDesign := localPixelX / scale
-			localYDesign := localPixelY / scale
-			pBoxX := localXDesign - halfW
-			pBoxY := localYDesign - halfH
-			var boxDist, edgeNx, edgeNy float64
-			if geom.analytic {
-				boxDist = glassBoxDistance(pBoxX, pBoxY, halfW, halfH, clampedCorners)
-			} else {
-				boxDist, edgeNx, edgeNy = sdf.lookup(localPixelX-0.5, localPixelY-0.5)
-			}
-			depth := math.Abs(effect.RefractionRadius)
-			if depth <= 0 {
-				depth = 0
-			}
-			refractionDistance := min(minHalf, depth)
-			bevelSize := effect.BevelSize
-			if !effectFinite(bevelSize) || bevelSize <= 0 {
-				// FusionCore 对未显式设置 bevelSize 的液态玻璃默认按 1 处理。
-				bevelSize = 1
-			}
-			bevelSize = min(bevelSize, max(0, minHalf))
-			if geom.analytic {
-				effCorners := clampedCorners
-				for i := range effCorners {
-					effCorners[i] = max(effCorners[i], refractionDistance)
-				}
-				edgeNx, edgeNy = glassNormalWithInset(pBoxX, pBoxY, halfW, halfH, effCorners, bevelSize, 1/scale)
-			} else {
-				radialLength := math.Hypot(pBoxX, pBoxY)
-				radialNx, radialNy := 0.0, 0.0
-				if radialLength > 1e-6 {
-					radialNx, radialNy = pBoxX/radialLength, pBoxY/radialLength
-				} else {
-					radialNx, radialNy = edgeNx, edgeNy
-				}
-				if edgeNx == 0 && edgeNy == 0 {
-					edgeNx, edgeNy = radialNx, radialNy
-				}
-			}
-			radialNx, radialNy := glassSafeNormalize(pBoxX, pBoxY, edgeNx, edgeNy)
-			splay := max(0, min(1, effect.Splay))
-			glassNx := edgeNx*(1-splay) + radialNx*splay
-			glassNy := edgeNy*(1-splay) + radialNy*splay
-			refractionStrength := math.Abs(effect.RefractionIntensity)
-			refractionSign := 1.0
-			if effect.RefractionIntensity < 0 {
-				refractionSign = -1
-			}
-			bevelA := -refractionDistance - bevelSize
-			refractionArea := 0.0
-			if denom := -bevelSize - bevelA; denom > 0 {
-				refractionArea = max(0, min(1, (boxDist-bevelA)/denom))
-			}
-			dishMult := math.Pow(refractionArea, 3.5) * refractionDistance
-			maxOffset := 0.999 * refractionDistance
-			dishOffset := max(-maxOffset, min(maxOffset, dishMult*refractionStrength))
-			bevelOffset := refractionStrength * 0.2 * maxOffset
-			isBevel := 0.0
-			if denom := max(0, -bevelSize*0.3-(-bevelSize-0.0001)); denom > 0 {
-				isBevel = max(0, min(1, (boxDist-(-bevelSize-0.0001))/denom))
-			}
-			refractionOffset := dishOffset*(1-isBevel) + bevelOffset*isBevel
-			refrDirX := -glassNx * refractionOffset * refractionSign
-			refrDirY := -glassNy * refractionOffset * refractionSign
-
-			sampleDesignX := localXDesign + refrDirX
-			sampleDesignY := localYDesign + refrDirY
-			sampleDstX := placement[0]*(sampleDesignX*scale) + placement[1]*(sampleDesignY*scale) + placement[2]
-			sampleDstY := placement[3]*(sampleDesignX*scale) + placement[4]*(sampleDesignY*scale) + placement[5]
-			sx := sampleDstX - float64(region.Min.X)
-			sy := sampleDstY - float64(region.Min.Y)
-			dispersion := math.Abs(effect.ChromaticAberration) * 10
-			var sampledR, sampledG, sampledB, sampledA float64
-			if dispersion < 0.001 {
-				sampledR, sampledG, sampledB, sampledA = samplePremultipliedBilinear(blurred, sx, sy)
-			} else {
-				chromaAmt := dispersion * 0.02
-				const invKernel = 0.142857149
-				var accumR, accumG, accumB, accumA, sum float64
-				for i := 0; i < 8; i++ {
-					fi := float64(i)*invKernel - 0.5
-					window := 1 - math.Abs(fi*2)
-					rr, _, _, ra := samplePremultipliedBilinear(blurred, sx+((fi+0.5)*chromaAmt)*refrDirX*scale, sy+((fi+0.5)*chromaAmt)*refrDirY*scale)
-					_, gg, _, ga := samplePremultipliedBilinear(blurred, sx+(fi*chromaAmt)*refrDirX*scale, sy+(fi*chromaAmt)*refrDirY*scale)
-					_, _, bb, ba := samplePremultipliedBilinear(blurred, sx+((fi-0.5)*chromaAmt)*refrDirX*scale, sy+((fi-0.5)*chromaAmt)*refrDirY*scale)
-					alpha := max(max(ra, ga), ba)
-					if alpha == 0 && (rr+gg+bb) == 0 {
+				coverage := sampleMaskBilinear(shape, localPixelX, localPixelY)
+				if active != nil {
+					if !image.Pt(px, py).In(active.Rect) {
 						continue
 					}
-					accumR += rr * window
-					accumG += gg * window
-					accumB += bb * window
-					accumA += alpha * window
-					sum += window
+					coverage *= float64(active.AlphaAt(px, py).A) / 255
 				}
-				if sum > 0 {
-					sampledR, sampledG, sampledB, sampledA = accumR/sum, accumG/sum, accumB/sum, accumA/sum
-				}
-			}
-
-			rimStart := -bevelSize - 0.001
-			rimEnd := -bevelSize * 0.2
-			localPixelSize := 1 / scale
-			if bevelSize > 0.0001 {
-				rimStart = min(rimStart, rimEnd-1.1*localPixelSize)
-			}
-			rim := smoothstep(rimStart, rimEnd, boxDist)
-			lightIntensity := effect.SpecularIntensity
-			highlight := 0.0
-			shade := 0.0
-			if effect.UniformLight {
-				highlight = rim * lightIntensity
-			} else {
-				frameRot := math.Atan2(placement[3], placement[0])
-				specularAngle := effect.SpecularAngle*(2*math.Pi/360) + frameRot + math.Pi/2
-				lightDirX, lightDirY := math.Cos(specularAngle), math.Sin(specularAngle)
-				dot := glassNx*lightDirX + glassNy*lightDirY
-				specularLight := 0.0
-				if geom.analytic {
-					specularInset := max(bevelSize, -rimStart)
-					specNx, specNy := glassNormalWithInset(pBoxX, pBoxY, halfW, halfH, clampedCorners, specularInset, localPixelSize)
-					cornerRad := glassSelectCorner(pBoxX, pBoxY, clampedCorners)
-					specularLight = glassSpecularLight(cornerRad, specNx, specNy, lightDirX, lightDirY, 0.35)
-				} else {
-					specularLight = smoothstep(0.35, 1, math.Abs(dot))
-				}
-				highlight = specularLight * rim * lightIntensity
-				shadeSize := refractionDistance
-				denom := max(1e-6, (-bevelSize+0.0001)-(-shadeSize))
-				shadeMult := math.Pow(max(0, min(1, (boxDist-(-shadeSize))/denom)), 2)
-				shadeAmt := dot * refractionSign
-				shade = shadeAmt * shadeMult * 0.05 * lightIntensity
-			}
-			// pass 0: refracted backdrop + dish shade + rim contribution, then color matrix.
-			baseR := sampledR + shade + highlight
-			baseG := sampledG + shade + highlight
-			baseB := sampledB + shade + highlight
-			baseA := sampledA
-			if baseA < 1e-6 {
-				baseR, baseG, baseB = 0, 0, 0
-			} else {
-				baseR /= baseA
-				baseG /= baseA
-				baseB /= baseA
-			}
-			baseR, baseG, baseB = glassColorMatrix(baseR, baseG, baseB, effect.Saturation, effect.Brightness)
-			baseR = max(0, min(1, baseR)) * baseA
-			baseG = max(0, min(1, baseG)) * baseA
-			baseB = max(0, min(1, baseB)) * baseA
-
-			// pass 1: highlight overlay with alpha = max(rgb), blended ONE, ONE_MINUS_SRC_ALPHA.
-			overlayRaw := max(0, min(1, highlight))
-			overlayA := overlayRaw
-			overlayR, overlayG, overlayB := overlayRaw, overlayRaw, overlayRaw
-			if overlayA > 1e-6 {
-				ur := overlayR / overlayA
-				ug := overlayG / overlayA
-				ub := overlayB / overlayA
-				ur, ug, ub = glassColorMatrix(ur, ug, ub, effect.Saturation, effect.Brightness)
-				overlayR = max(0, min(1, ur)) * overlayA
-				overlayG = max(0, min(1, ug)) * overlayA
-				overlayB = max(0, min(1, ub)) * overlayA
-			}
-			finalR := overlayR + baseR*(1-overlayA)
-			finalG := overlayG + baseG*(1-overlayA)
-			finalB := overlayB + baseB*(1-overlayA)
-			finalA := overlayA + baseA*(1-overlayA)
-
-			off := dst.PixOffset(px, py)
-			dstA := float64(dst.Pix[off+3]) / 255
-			dstR := float64(dst.Pix[off]) / 255 * dstA
-			dstG := float64(dst.Pix[off+1]) / 255 * dstA
-			dstB := float64(dst.Pix[off+2]) / 255 * dstA
-			invCov := 1 - coverage
-			outA := coverage*finalA + invCov*dstA
-			if outA <= 0 {
-				dst.Pix[off], dst.Pix[off+1], dst.Pix[off+2], dst.Pix[off+3] = 0, 0, 0, 0
-				continue
-			}
-			outR := (coverage*finalR + invCov*dstR) / outA
-			outG := (coverage*finalG + invCov*dstG) / outA
-			outB := (coverage*finalB + invCov*dstB) / outA
-			dst.Pix[off] = uint8(math.Round(max(0, min(1, outR)) * 255))
-			dst.Pix[off+1] = uint8(math.Round(max(0, min(1, outG)) * 255))
-			dst.Pix[off+2] = uint8(math.Round(max(0, min(1, outB)) * 255))
-			dst.Pix[off+3] = uint8(math.Round(max(0, min(1, outA)) * 255))
-		}
-	}
-	return nil
-}
-
-// blurGlassPremultiplied 使用精确的可分离高斯核处理玻璃背景快照。
-// 整数 box 近似在极小半径下会把 sigma=0.8 放大到 1.4，导致 ultra-thin 材质失去折射细节。
-func blurGlassPremultiplied(ctx context.Context, img *image.NRGBA, sigma float64) (*image.NRGBA, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if sigma <= 1e-6 {
-		return cloneEffectImage(img), nil
-	}
-	width, height := img.Bounds().Dx(), img.Bounds().Dy()
-	radius := int(math.Ceil(sigma * 3))
-	if radius < 1 {
-		radius = 1
-	}
-	if radius > 128 {
-		return nil, fmt.Errorf("%w：玻璃模糊半径过大", ErrGoRenderUnsupported)
-	}
-	kernel := make([]float64, radius*2+1)
-	sum := 0.0
-	inv2Sigma2 := 1 / (2 * sigma * sigma)
-	for i := -radius; i <= radius; i++ {
-		w := math.Exp(-float64(i*i) * inv2Sigma2)
-		kernel[i+radius] = w
-		sum += w
-	}
-	for i := range kernel {
-		kernel[i] /= sum
-	}
-	bounds := img.Bounds()
-	src := make([]float64, width*height*4)
-	for y := 0; y < height; y++ {
-		row := img.Pix[img.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
-		base := y * width * 4
-		for x := 0; x < width; x++ {
-			off := x * 4
-			alpha := float64(row[off+3]) / 255
-			src[base+off] = float64(row[off]) / 255 * alpha
-			src[base+off+1] = float64(row[off+1]) / 255 * alpha
-			src[base+off+2] = float64(row[off+2]) / 255 * alpha
-			src[base+off+3] = alpha
-		}
-	}
-	temp := make([]float64, width*height*4)
-	horizontal := func(start, end int) error {
-		for y := start; y < end; y++ {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			rowBase := y * width * 4
-			for x := 0; x < width; x++ {
-				var r, g, b, a float64
-				for k := -radius; k <= radius; k++ {
-					sx := x + k
-					if sx < 0 {
-						sx = 0
-					} else if sx >= width {
-						sx = width - 1
-					}
-					weight := kernel[k+radius]
-					off := rowBase + sx*4
-					r += src[off] * weight
-					g += src[off+1] * weight
-					b += src[off+2] * weight
-					a += src[off+3] * weight
-				}
-				off := rowBase + x*4
-				temp[off], temp[off+1], temp[off+2], temp[off+3] = r, g, b, a
-			}
-		}
-		return nil
-	}
-	if width*height >= 128<<10 {
-		if err := parallelRanges(height, horizontal); err != nil {
-			return nil, err
-		}
-	} else if err := horizontal(0, height); err != nil {
-		return nil, err
-	}
-	out := make([]uint8, width*height*4)
-	vertical := func(start, end int) error {
-		for y := start; y < end; y++ {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			for x := 0; x < width; x++ {
-				var r, g, b, a float64
-				for k := -radius; k <= radius; k++ {
-					sy := y + k
-					if sy < 0 {
-						sy = 0
-					} else if sy >= height {
-						sy = height - 1
-					}
-					weight := kernel[k+radius]
-					off := (sy*width + x) * 4
-					r += temp[off] * weight
-					g += temp[off+1] * weight
-					b += temp[off+2] * weight
-					a += temp[off+3] * weight
-				}
-				off := (y*width + x) * 4
-				if a <= 1e-8 {
-					out[off], out[off+1], out[off+2], out[off+3] = 0, 0, 0, 0
+				if coverage <= 0 {
 					continue
 				}
-				out[off] = byte(math.Round(max(0, min(1, r/a)) * 255))
-				out[off+1] = byte(math.Round(max(0, min(1, g/a)) * 255))
-				out[off+2] = byte(math.Round(max(0, min(1, b/a)) * 255))
-				out[off+3] = byte(math.Round(max(0, min(1, a)) * 255))
+				localXDesign := localPixelX / scale
+				localYDesign := localPixelY / scale
+				pBoxX := localXDesign - params.halfW
+				pBoxY := localYDesign - params.halfH
+
+				var boxDist, edgeNx, edgeNy float64
+				if params.geom.analytic {
+					boxDist = glassBoxDistance(pBoxX, pBoxY, params.halfW, params.halfH, params.clampedCorners)
+					edgeNx, edgeNy = glassNormalWithInset(pBoxX, pBoxY, params.halfW, params.halfH, effCorners, params.bevelSize, params.localPixelSize)
+				} else {
+					boxDist, edgeNx, edgeNy = params.sdf.lookup(localPixelX-0.5, localPixelY-0.5)
+					if edgeNx == 0 && edgeNy == 0 {
+						edgeNx, edgeNy = glassSafeNormalize(pBoxX, pBoxY, 0, 0)
+					}
+				}
+				radialNx, radialNy := glassSafeNormalize(pBoxX, pBoxY, edgeNx, edgeNy)
+				glassNx := edgeNx*(1-params.splay) + radialNx*params.splay
+				glassNy := edgeNy*(1-params.splay) + radialNy*params.splay
+
+				bevelA := -params.refractionDist - params.bevelSize
+				refractionArea := 0.0
+				if denom := -params.bevelSize - bevelA; denom > 0 {
+					refractionArea = max(0, min(1, (boxDist-bevelA)/denom))
+				}
+				dishMult := math.Pow(refractionArea, 3.5) * params.refractionDist
+				maxOffset := 0.999 * params.refractionDist
+				dishOffset := max(-maxOffset, min(maxOffset, dishMult*params.refractionStr))
+				bevelOffset := params.refractionStr * 0.2 * maxOffset
+				isBevel := 0.0
+				if denom := max(0, -params.bevelSize*0.3-(-params.bevelSize-0.0001)); denom > 0 {
+					isBevel = max(0, min(1, (boxDist-(-params.bevelSize-0.0001))/denom))
+				}
+				refractionOffset := dishOffset*(1-isBevel) + bevelOffset*isBevel
+				refrDirX := -glassNx * refractionOffset * params.refractionSign
+				refrDirY := -glassNy * refractionOffset * params.refractionSign
+
+				sampleDesignX := localXDesign + refrDirX
+				sampleDesignY := localYDesign + refrDirY
+				// 将设计空间折射向量通过 placement 仿射矩阵映射到快照空间，兼容旋转/翻转/错切图层。
+				refrSnapX := (placement[0]*refrDirX + placement[1]*refrDirY) * scale
+				refrSnapY := (placement[3]*refrDirX + placement[4]*refrDirY) * scale
+				sx := placement[0]*(sampleDesignX*scale) + placement[1]*(sampleDesignY*scale) + placement[2] - float64(region.Min.X)
+				sy := placement[3]*(sampleDesignX*scale) + placement[4]*(sampleDesignY*scale) + placement[5] - float64(region.Min.Y)
+
+				var sampledR, sampledG, sampledB, sampledA float64
+				if params.dispersion < 0.001 {
+					sampledR, sampledG, sampledB, sampledA = samplePremultipliedBilinear(blurred, sx, sy)
+				} else {
+					chromaAmt := params.dispersion * 0.02
+					const invKernel = 0.142857149
+					var accumR, accumG, accumB, accumA, sum float64
+					for i := 0; i < 8; i++ {
+						fi := float64(i)*invKernel - 0.5
+						window := 1 - math.Abs(fi*2)
+						rr, _, _, ra := samplePremultipliedBilinear(blurred, sx+((fi+0.5)*chromaAmt)*refrSnapX, sy+((fi+0.5)*chromaAmt)*refrSnapY)
+						_, gg, _, ga := samplePremultipliedBilinear(blurred, sx+(fi*chromaAmt)*refrSnapX, sy+(fi*chromaAmt)*refrSnapY)
+						_, _, bb, ba := samplePremultipliedBilinear(blurred, sx+((fi-0.5)*chromaAmt)*refrSnapX, sy+((fi-0.5)*chromaAmt)*refrSnapY)
+						alpha := max(max(ra, ga), ba)
+						accumR += rr * window
+						accumG += gg * window
+						accumB += bb * window
+						accumA += alpha * window
+						sum += window
+					}
+					if sum > 0 {
+						sampledR, sampledG, sampledB, sampledA = accumR/sum, accumG/sum, accumB/sum, accumA/sum
+					}
+				}
+
+				highlight, shade := params.evalHighlightAndShade(pBoxX, pBoxY, boxDist, glassNx, glassNy)
+				// Pass 0：折射背景 + dish shade + highlight，经 Rec.709 SkColorFilter::Matrix 处理。
+				baseR := sampledR + shade + highlight
+				baseG := sampledG + shade + highlight
+				baseB := sampledB + shade + highlight
+				baseA := sampledA
+				if baseA < 1e-4 {
+					baseR, baseG, baseB = 0, 0, 0
+				} else {
+					baseR /= baseA
+					baseG /= baseA
+					baseB /= baseA
+				}
+				baseR, baseG, baseB = glassColorMatrix(baseR, baseG, baseB, effect.Saturation, effect.Brightness)
+				baseR = max(0, min(1, baseR)) * baseA
+				baseG = max(0, min(1, baseG)) * baseA
+				baseB = max(0, min(1, baseB)) * baseA
+
+				off := dst.PixOffset(px, py)
+				dstA := float64(dst.Pix[off+3]) / 255
+				dstR := float64(dst.Pix[off]) / 255 * dstA
+				dstG := float64(dst.Pix[off+1]) / 255 * dstA
+				dstB := float64(dst.Pix[off+2]) / 255 * dstA
+				invCov := 1 - coverage
+				outA := coverage*baseA + invCov*dstA
+				if outA <= 0 {
+					dst.Pix[off], dst.Pix[off+1], dst.Pix[off+2], dst.Pix[off+3] = 0, 0, 0, 0
+					continue
+				}
+				outR := (coverage*baseR + invCov*dstR) / outA
+				outG := (coverage*baseG + invCov*dstG) / outA
+				outB := (coverage*baseB + invCov*dstB) / outA
+				dst.Pix[off] = uint8(math.Round(max(0, min(1, outR)) * 255))
+				dst.Pix[off+1] = uint8(math.Round(max(0, min(1, outG)) * 255))
+				dst.Pix[off+2] = uint8(math.Round(max(0, min(1, outB)) * 255))
+				dst.Pix[off+3] = uint8(math.Round(max(0, min(1, outA)) * 255))
 			}
 		}
 		return nil
 	}
-	if err := vertical(0, height); err != nil {
-		return nil, err
+	if vis.Dx()*vis.Dy() >= 32<<10 {
+		return parallelRanges(vis.Dy(), renderRows)
 	}
-	return &image.NRGBA{Pix: out, Stride: width * 4, Rect: bounds}, nil
+	return renderRows(0, vis.Dy())
+}
+
+// glassHighlightPass1 执行 FusionCore Liquid Glass Pass 1（upassMode=1）：
+// 在填充、子图层、内阴影与描边全部绘制完成后，将高光覆盖层（不经过 SkColorFilter::Matrix）
+// 经形状遮罩裁切后以 SrcOver (ONE, ONE_MINUS_SRC_ALPHA) 叠加到 dst 顶层。
+func (scene *kiwiScene) glassHighlightPass1(ctx context.Context, dst *image.NRGBA, shape *image.Alpha, placement f64.Aff3, active *image.Alpha, effect KiwiEffect, scale float64, node *KiwiNode) error {
+	if effect.HasVisible && !effect.Visible {
+		return nil
+	}
+	if effect.SpecularIntensity <= 1e-6 {
+		return nil
+	}
+	params, err := prepareGlassParams(dst, shape, placement, effect, scale, node)
+	if err != nil {
+		return err
+	}
+	if params.visible.Empty() {
+		return nil
+	}
+	if !params.geom.analytic {
+		params.sdf = buildGlassSDF(shape, scale)
+	}
+	effCorners := params.clampedCorners
+	for i := range effCorners {
+		effCorners[i] = max(effCorners[i], params.refractionDist)
+	}
+
+	vis := params.visible
+	renderRows := func(start, end int) error {
+		for row := start; row < end; row++ {
+			if row&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			py := vis.Min.Y + row
+			dy := float64(py) + 0.5
+			for px := vis.Min.X; px < vis.Max.X; px++ {
+				dx := float64(px) + 0.5
+				localPixelX := (placement[4]*(dx-placement[2]) - placement[1]*(dy-placement[5])) * params.invDet
+				localPixelY := (-placement[3]*(dx-placement[2]) + placement[0]*(dy-placement[5])) * params.invDet
+				if localPixelX < 0 || localPixelY < 0 || localPixelX > params.shapeW || localPixelY > params.shapeH {
+					continue
+				}
+				coverage := sampleMaskBilinear(shape, localPixelX, localPixelY)
+				if active != nil {
+					if !image.Pt(px, py).In(active.Rect) {
+						continue
+					}
+					coverage *= float64(active.AlphaAt(px, py).A) / 255
+				}
+				if coverage <= 0 {
+					continue
+				}
+				pBoxX := localPixelX/scale - params.halfW
+				pBoxY := localPixelY/scale - params.halfH
+
+				var boxDist, edgeNx, edgeNy float64
+				if params.geom.analytic {
+					boxDist = glassBoxDistance(pBoxX, pBoxY, params.halfW, params.halfH, params.clampedCorners)
+					if boxDist < params.rimStart {
+						continue
+					}
+					edgeNx, edgeNy = glassNormalWithInset(pBoxX, pBoxY, params.halfW, params.halfH, effCorners, params.bevelSize, params.localPixelSize)
+				} else {
+					boxDist, edgeNx, edgeNy = params.sdf.lookup(localPixelX-0.5, localPixelY-0.5)
+					if boxDist < params.rimStart {
+						continue
+					}
+					if edgeNx == 0 && edgeNy == 0 {
+						edgeNx, edgeNy = glassSafeNormalize(pBoxX, pBoxY, 0, 0)
+					}
+				}
+				radialNx, radialNy := glassSafeNormalize(pBoxX, pBoxY, edgeNx, edgeNy)
+				glassNx := edgeNx*(1-params.splay) + radialNx*params.splay
+				glassNy := edgeNy*(1-params.splay) + radialNy*params.splay
+
+				highlight, _ := params.evalHighlightAndShade(pBoxX, pBoxY, boxDist, glassNx, glassNy)
+				overlay := max(0, min(1, highlight)) * coverage
+				if overlay <= 1e-6 {
+					continue
+				}
+				// Pass 1：白色预乘高光 overlayColor = (overlay, overlay, overlay), overlayA = overlay，
+				// 以 SrcOver (ONE, ONE_MINUS_SRC_ALPHA) 直接混合到 dst，不经过 ColorMatrix。
+				off := dst.PixOffset(px, py)
+				dstA := float64(dst.Pix[off+3]) / 255
+				inv := 1 - overlay
+				outA := overlay + dstA*inv
+				if outA <= 0 {
+					continue
+				}
+				dstR := float64(dst.Pix[off]) / 255 * dstA
+				dstG := float64(dst.Pix[off+1]) / 255 * dstA
+				dstB := float64(dst.Pix[off+2]) / 255 * dstA
+				dst.Pix[off] = uint8(math.Round(max(0, min(1, (overlay+dstR*inv)/outA)) * 255))
+				dst.Pix[off+1] = uint8(math.Round(max(0, min(1, (overlay+dstG*inv)/outA)) * 255))
+				dst.Pix[off+2] = uint8(math.Round(max(0, min(1, (overlay+dstB*inv)/outA)) * 255))
+				dst.Pix[off+3] = uint8(math.Round(max(0, min(1, outA)) * 255))
+			}
+		}
+		return nil
+	}
+	if vis.Dx()*vis.Dy() >= 32<<10 {
+		return parallelRanges(vis.Dy(), renderRows)
+	}
+	return renderRows(0, vis.Dy())
 }

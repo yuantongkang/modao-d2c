@@ -740,16 +740,17 @@ func (scene *kiwiScene) layoutTextParagraphs(
 				config.Truncator = truncator
 			}
 		}
-		// 文档里未安装的自定义字体按回退字体排版时会比设计宽度略宽几个百分点。
-		// 对只差一点就能放下的一段文字，不再硬折行，而是轻微横向压缩以贴合原文字盒，
-		// 与设计稿/浏览器的单行宽度和左右对齐保持一致。
+		// 仅对单行高度文本盒（放不下第二行或显式限 1 行）启用缺失字体轻微横向压缩，
+		// 避免正常多行段落被强行压成单行。
 		wrapWidth := maxWidth
 		scaleX := 1.0
 		naturalAdvance := fixed.Int26_6(0)
 		for _, output := range outputs {
 			naturalAdvance += output.Advance
 		}
-		if node.TextAutoResize != "WIDTH" && node.TextAutoResize != "WIDTH_AND_HEIGHT" && naturalAdvance > maxWidth && naturalAdvance <= fixed.Int26_6(float64(maxWidth)*1.25) {
+		estLineH := scene.textLineHeight(node.Size.Y, paragraphRunes, styles, paragraph.start, paragraph.end)
+		singleLineBox := (node.MaxLines == 1) || (estLineH > 0 && node.Size.Y*scene.scale < estLineH*1.65)
+		if singleLineBox && node.TextAutoResize != "WIDTH" && node.TextAutoResize != "WIDTH_AND_HEIGHT" && naturalAdvance > maxWidth && naturalAdvance <= fixed.Int26_6(float64(maxWidth)*1.25) {
 			wrapWidth = naturalAdvance + 64
 			if naturalAdvance > 0 {
 				scaleX = float64(maxWidth) / float64(naturalAdvance)

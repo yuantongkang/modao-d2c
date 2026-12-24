@@ -643,7 +643,7 @@ func (scene *kiwiScene) preRenderIndependentChildren(ctx context.Context, parent
 		if _, ok := canDirectSolidFrame(scene, child, grandChildren, matrix, sx, sy, nil, depth, nested, childWindow); ok {
 			continue
 		}
-		if _, _, ok := scene.resolveDirectGlass(child, matrix, sx, sy, nil); ok {
+		if res, err := scene.resolveNode(ctx, child, depth+1, nested, childWindow); err == nil && scene.canDrawDirectOnCanvas(res, depth+1, childWindow) {
 			continue
 		}
 		// 需要读取父画布不透明底色的文字/编组/渐变不参与并行预渲染。
@@ -791,12 +791,12 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 				continue
 			}
 		}
-		if local, effects, ok := scene.resolveDirectGlass(child, matrix, sx, sy, active); ok {
+		if res, rErr := scene.resolveNode(ctx, child, depth+1, nested, childWindow); rErr == nil && scene.canDrawDirectOnCanvas(res, depth+1, childWindow) {
 			if preRendered != nil && preRendered[step] != nil && preRendered[step].part != nil {
 				scene.pool.releaseNRGBA(preRendered[step].part)
 				preRendered[step].part = nil
 			}
-			if err := scene.compositeDirectGlass(ctx, dst, local, effects, matrix, active, window, canExpand); err != nil {
+			if err := scene.drawNodeDirect(ctx, dst, res, matrix, sx, sy, active, depth+1, window, childWindow, canExpand); err != nil {
 				return fmt.Errorf("图层 %s：%w", child.ID(), err)
 			}
 			continue
@@ -921,14 +921,18 @@ func (scene *kiwiScene) applyBackdrop(ctx context.Context, dst *image.NRGBA, chi
 		placement[2] += (placement[0]*(left-x) + placement[1]*(top-y)) * scene.scale
 		placement[5] += (placement[3]*(left-x) + placement[4]*(top-y)) * scene.scale
 		if effect.Type == effectGlass {
-			if err := scene.glassBackdrop(ctx, dst, shape, placement, active, effect, scene.scale, canvas, child); err != nil {
+			if err := scene.glassBackdropPass0(ctx, dst, shape, placement, active, effect, scene.scale, child); err != nil {
 				return err
 			}
-			continue
+			if err := scene.glassHighlightPass1(ctx, dst, shape, placement, active, effect, scene.scale, child); err != nil {
+				return err
+			}
+			break
 		}
 		if err := blurLayerBackdrop(ctx, dst, shape, placement, active, effect, scene.scale, canvas); err != nil {
 			return err
 		}
+		break
 	}
 	return nil
 }
@@ -973,8 +977,8 @@ func blurLayerBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha
 		drawLayer(area, shape, m, active)
 		return gaussianBackdrop(ctx, dst, area, canvas, effect.Radius*scale*gaussianSigmaFactor)
 	}
-	sigma := effectRadiusSigma(effect.Radius, scale)
-	padding := effectBlurPasses * effectBoxRadius(sigma/math.Sqrt(effectBlurPasses))
+	sigma := effect.Radius * scale * gaussianSigmaFactor
+	padding := int(math.Ceil(sigma*3)) + 2
 	region := visible.Inset(-padding).Intersect(dst.Rect)
 	if int64(region.Dx())*int64(region.Dy()) > effectMaxPixels {
 		return fmt.Errorf("%w：背景模糊范围过大", ErrGoRenderUnsupported)

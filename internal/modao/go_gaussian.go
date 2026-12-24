@@ -45,6 +45,242 @@ func gaussianInnerShadow(ctx context.Context, target *image.NRGBA, mask *image.A
 	return nil
 }
 
+// blurPremultipliedGaussian 使用与 FusionCore/Skia Ganesh 一致的分级降采样 + 1D 分离高斯卷积，
+// 对任意半径（含 sigma > 4.0）的非预乘 NRGBA 图像做预乘高斯模糊。
+func blurPremultipliedGaussian(ctx context.Context, src *image.NRGBA, sigma float64, mode gaussianMode) (*image.NRGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if sigma <= 1e-6 {
+		return cloneEffectImage(src), nil
+	}
+	bounds := src.Rect
+	localRect := bounds.Sub(bounds.Min)
+	input := allocRGBA(localRect)
+	defer releaseRGBA(input)
+	premulNRGBAToRGBA(input, src)
+	result := allocNRGBARaw(bounds)
+	if err := gaussianOutput(ctx, input, result, bounds, bounds, sigma, mode); err != nil {
+		releaseNRGBA(result)
+		return nil, err
+	}
+	return result, nil
+}
+
+func sampleAlphaBilinear(mask *image.Alpha, x, y float64) float64 {
+	bounds := mask.Rect
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	fx := x - float64(bounds.Min.X)
+	fy := y - float64(bounds.Min.Y)
+	x0f, y0f := math.Floor(fx), math.Floor(fy)
+	x0, y0 := int(x0f), int(y0f)
+	dx, dy := fx-x0f, fy-y0f
+	at := func(px, py int) float64 {
+		if px < 0 || py < 0 || px >= w || py >= h {
+			return 0
+		}
+		return float64(mask.Pix[py*mask.Stride+px])
+	}
+	return (at(x0, y0)*(1-dx)*(1-dy) + at(x0+1, y0)*dx*(1-dy) + at(x0, y0+1)*(1-dx)*dy + at(x0+1, y0+1)*dx*dy) / 255
+}
+
+// renderInnerShadowLayer 对齐 FusionCore/Skia 的内阴影离屏合成管线：
+// 以完整形状轮廓为遮罩，按 Skia 高斯半径（radius * scale * gaussianSigmaFactor）模糊反相轮廓，
+// 并以浮点亚像素偏移采样后按形状覆盖率裁切，输出独立的非预乘 NRGBA 阴影层供目标画布直接按混合模式合成。
+func renderInnerShadowLayer(ctx context.Context, shape *image.Alpha, offsetX, offsetY, radius, spread, scale float64, rgb [3]float64, opacity float64) (*image.NRGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if shape == nil || opacity <= 0 {
+		return nil, nil
+	}
+	morphed := shape
+	if math.Abs(spread) > 1e-6 {
+		var err error
+		morphed, err = applyEffectMaskSpread(ctx, shape, -spread)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := allocNRGBA(shape.Rect)
+	rByte, gByte, bByte := paintClampByte(rgb[0]), paintClampByte(rgb[1]), paintClampByte(rgb[2])
+	offX, offY := offsetX*scale, offsetY*scale
+	sigma := radius * scale * gaussianSigmaFactor
+	if sigma <= 1e-6 {
+		for y := shape.Rect.Min.Y; y < shape.Rect.Max.Y; y++ {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					releaseNRGBA(out)
+					return nil, err
+				}
+			}
+			di := out.PixOffset(shape.Rect.Min.X, y)
+			for x := shape.Rect.Min.X; x < shape.Rect.Max.X; x++ {
+				cov := shape.AlphaAt(x, y).A
+				if cov > 0 {
+					inside := sampleAlphaBilinear(morphed, float64(x)-offX, float64(y)-offY)
+					shade := (1 - inside) * opacity * (float64(cov) / 255)
+					if a := paintClampByte(shade * 255); a > 0 {
+						out.Pix[di], out.Pix[di+1], out.Pix[di+2], out.Pix[di+3] = rByte, gByte, bByte, a
+					}
+				}
+				di += 4
+			}
+		}
+		return out, nil
+	}
+	pad := int(math.Ceil(radius*scale + scale + math.Abs(spread)))
+	bounds := morphed.Rect.Inset(-pad)
+	if int64(bounds.Dx())*int64(bounds.Dy()) > effectMaxPixels {
+		releaseNRGBA(out)
+		return nil, fmt.Errorf("%w：内阴影画布面积超出限制", ErrGoRenderUnsupported)
+	}
+	filtered, err := filterShadowMask(ctx, morphed, bounds, radius*scale)
+	if err != nil {
+		releaseNRGBA(out)
+		return nil, err
+	}
+	sx, sy := float64(filtered.Rect.Dx()-2)/float64(bounds.Dx()), float64(filtered.Rect.Dy()-2)/float64(bounds.Dy())
+	renderRows := func(start, end int) error {
+		for row := start; row < end; row++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			y := shape.Rect.Min.Y + row
+			v := (float64(y)-offY-float64(bounds.Min.Y)+.5)*sy + .5
+			di := out.PixOffset(shape.Rect.Min.X, y)
+			for x := shape.Rect.Min.X; x < shape.Rect.Max.X; x++ {
+				cov := shape.AlphaAt(x, y).A
+				if cov > 0 {
+					u := (float64(x)-offX-float64(bounds.Min.X)+.5)*sx + .5
+					shade := float64(255-sampleTexture(filtered, u, v, 3)[3]) / 255 * opacity * (float64(cov) / 255)
+					if a := paintClampByte(shade * 255); a > 0 {
+						out.Pix[di], out.Pix[di+1], out.Pix[di+2], out.Pix[di+3] = rByte, gByte, bByte, a
+					}
+				}
+				di += 4
+			}
+		}
+		return nil
+	}
+	if shape.Rect.Dx()*shape.Rect.Dy() >= 64<<10 {
+		err = parallelRanges(shape.Rect.Dy(), renderRows)
+	} else {
+		err = renderRows(0, shape.Rect.Dy())
+	}
+	if err != nil {
+		releaseNRGBA(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// renderDropShadowLayer 对齐 FusionCore/Skia 的外阴影离屏渲染：
+// 按 Skia 高斯半径模糊形状蒙版并偏移，非 ShowShadowBehindNode 时使用抗锯齿 (1 - shapeAlpha) 剔除形状内部。
+func renderDropShadowLayer(ctx context.Context, shape *image.Alpha, offsetX, offsetY, radius, spread, scale float64, rgb [3]float64, opacity float64, showBehind bool) (*image.NRGBA, int, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, err
+	}
+	if shape == nil || opacity <= 0 {
+		return nil, 0, 0, nil
+	}
+	morphed := shape
+	if math.Abs(spread) > 1e-6 {
+		var err error
+		morphed, err = applyEffectMaskSpread(ctx, shape, spread)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	offX, offY := offsetX*scale, offsetY*scale
+	sigma := radius * scale * gaussianSigmaFactor
+	pad := int(math.Ceil(radius * scale))
+	if sigma <= 1e-6 {
+		pad = 1
+	}
+	shiftPt := image.Pt(int(math.Round(offX)), int(math.Round(offY)))
+	shadowRect := morphed.Rect.Inset(-pad).Add(shiftPt)
+	if int64(shadowRect.Dx())*int64(shadowRect.Dy()) > effectMaxPixels {
+		return nil, 0, 0, fmt.Errorf("%w：阴影画布面积超出限制", ErrGoRenderUnsupported)
+	}
+	out := allocNRGBA(image.Rect(0, 0, shadowRect.Dx(), shadowRect.Dy()))
+	rByte, gByte, bByte := paintClampByte(rgb[0]), paintClampByte(rgb[1]), paintClampByte(rgb[2])
+
+	var filtered *image.RGBA
+	var bounds image.Rectangle
+	var sx, sy float64
+	if sigma > 1e-6 {
+		bounds = morphed.Rect.Inset(-pad - int(math.Ceil(scale)))
+		if int64(bounds.Dx())*int64(bounds.Dy()) > effectMaxPixels {
+			releaseNRGBA(out)
+			return nil, 0, 0, fmt.Errorf("%w：阴影画布面积超出限制", ErrGoRenderUnsupported)
+		}
+		var err error
+		filtered, err = filterShadowMask(ctx, morphed, bounds, radius*scale)
+		if err != nil {
+			releaseNRGBA(out)
+			return nil, 0, 0, err
+		}
+		sx, sy = float64(filtered.Rect.Dx()-2)/float64(bounds.Dx()), float64(filtered.Rect.Dy()-2)/float64(bounds.Dy())
+	}
+
+	renderRows := func(start, end int) error {
+		for row := start; row < end; row++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			y := shadowRect.Min.Y + row
+			di := row * out.Stride
+			var v float64
+			if filtered != nil {
+				v = (float64(y)-offY-float64(bounds.Min.Y)+.5)*sy + .5
+			}
+			for col := 0; col < shadowRect.Dx(); col++ {
+				x := shadowRect.Min.X + col
+				var shade float64
+				if filtered != nil {
+					u := (float64(x)-offX-float64(bounds.Min.X)+.5)*sx + .5
+					shade = float64(float32(sampleTexture(filtered, u, v, 3)[3]) * float32(opacity))
+				} else {
+					shade = sampleAlphaBilinear(morphed, float64(x)-offX, float64(y)-offY) * opacity * 255
+				}
+				if !showBehind && image.Pt(x, y).In(shape.Rect) {
+					cov := shape.AlphaAt(x, y).A
+					if cov == 255 {
+						di += 4
+						continue
+					}
+					if cov > 0 {
+						shade *= float64(255-cov) / 255
+					}
+				}
+				if a := int(math.Ceil(shade - .5)); a > 0 {
+					if a > 255 {
+						a = 255
+					}
+					out.Pix[di], out.Pix[di+1], out.Pix[di+2], out.Pix[di+3] = rByte, gByte, bByte, byte(a)
+				}
+				di += 4
+			}
+		}
+		return nil
+	}
+	var err error
+	if shadowRect.Dx()*shadowRect.Dy() >= 64<<10 {
+		err = parallelRanges(shadowRect.Dy(), renderRows)
+	} else {
+		err = renderRows(0, shadowRect.Dy())
+	}
+	if err != nil {
+		releaseNRGBA(out)
+		return nil, 0, 0, err
+	}
+	return out, shadowRect.Min.X, shadowRect.Min.Y, nil
+}
+
 func filterShadowMask(ctx context.Context, mask *image.Alpha, bounds image.Rectangle, radius float64) (*image.RGBA, error) {
 	input := allocRGBA(bounds.Sub(bounds.Min))
 	defer releaseRGBA(input)

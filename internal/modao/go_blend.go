@@ -54,13 +54,11 @@ func blendChannel(mode string, cb, cs float64) float64 {
 	case "MULTIPLY":
 		return cb * cs
 	case "COLOR_BURN":
+		// 对齐 FusionCore 自定义平滑版 Color Burn SkSL 着色器（epsilon=0.02 防止分母趋零断层）。
 		if cb >= 1 {
 			return 1
 		}
-		if cs <= 0 {
-			return 0
-		}
-		return 1 - min(1.0, (1-cb)/cs)
+		return 1 - min(1.0, (1-cb)/max(cs, 0.02))
 	case "LINEAR_BURN":
 		return max(0, cb+cs-1)
 	case "LIGHTEN":
@@ -68,13 +66,11 @@ func blendChannel(mode string, cb, cs float64) float64 {
 	case "SCREEN":
 		return cb + cs - cb*cs
 	case "COLOR_DODGE":
+		// 对齐 FusionCore 自定义平滑版 Color Dodge SkSL 着色器（epsilon=0.03 防止高光断层）。
 		if cb <= 0 {
 			return 0
 		}
-		if cs >= 1 {
-			return 1
-		}
-		return min(1.0, cb/(1-cs))
+		return min(1.0, cb/max(1-cs, 0.03))
 	case "LINEAR_DODGE":
 		return min(1.0, cb+cs)
 	case "OVERLAY":

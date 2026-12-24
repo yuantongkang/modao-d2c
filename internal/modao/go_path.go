@@ -143,7 +143,7 @@ func (p *pathParser) parseWithClose(ctx context.Context, closeOpen bool) error {
 			}
 			p.active = false
 		case 1:
-			if p.active {
+			if closeOpen && p.active {
 				if err := p.addLine(p.current, p.start); err != nil {
 					return err
 				}

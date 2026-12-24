@@ -1,6 +1,6 @@
 {
   "name": "@yuantongkang/modao-d2c",
-  "version": "0.24.2",
+  "version": "0.25.0",
   "description": "墨刀设计稿、墨刀原型、Pixso 图层与 Figma REST JSON 采集及离线 D2C 工具，提供 MCP 服务与 HTTP API，支持 12 种 Web/移动端代码生成、Starter 工程打包、PNG/SVG 切图与历史差异。",
   "keywords": [
     "modao",
@@ -50,11 +50,11 @@
     "bin/modao-d2c.cjs"
   ],
   "optionalDependencies": {
-    "@yuantongkang/modao-d2c-darwin-arm64": "0.24.2",
-    "@yuantongkang/modao-d2c-darwin-x64": "0.24.2",
-    "@yuantongkang/modao-d2c-linux-arm64": "0.24.2",
-    "@yuantongkang/modao-d2c-linux-x64": "0.24.2",
-    "@yuantongkang/modao-d2c-win32-x64": "0.24.2"
+    "@yuantongkang/modao-d2c-darwin-arm64": "0.25.0",
+    "@yuantongkang/modao-d2c-darwin-x64": "0.25.0",
+    "@yuantongkang/modao-d2c-linux-arm64": "0.25.0",
+    "@yuantongkang/modao-d2c-linux-x64": "0.25.0",
+    "@yuantongkang/modao-d2c-win32-x64": "0.25.0"
   },
   "engines": { "node": ">=22" },
   "publishConfig": {

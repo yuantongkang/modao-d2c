@@ -14,9 +14,9 @@ const (
 	effectMaxPixels       = 16_777_216
 	effectBlurPasses      = 3
 	effectColorTolerance  = 1.0 / 255.0
-	effectLumaRed         = 0.2126
-	effectLumaGreen       = 0.7152
-	effectLumaBlue        = 0.0722
+	effectLumaRed         = 0.213
+	effectLumaGreen       = 0.715
+	effectLumaBlue        = 0.072
 	effectDropShadow      = "DROP_SHADOW"
 	effectGlass           = "GLASS"
 	effectInnerShadow     = "INNER_SHADOW"
@@ -127,28 +127,24 @@ func applyGoBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, e
 		if err := validateEffectBlurOp(effect.BlurOpType); err != nil {
 			return fmt.Errorf("效果 %d：%w", index, err)
 		}
-		sigma := effectRadiusSigma(effect.Radius, scale)
+		sigma := effect.Radius * scale * gaussianSigmaFactor
 		saturation := normalizedEffectSaturation(effect.Saturation)
 		if !effectFinite(saturation) || saturation < -1 {
 			return fmt.Errorf("效果 %d：饱和度调整无效", index)
 		}
-		if math.Abs(saturation) <= effectColorTolerance && sigma > 1e-9 {
-			if radius := effectBoxRadius(sigma / math.Sqrt(float64(effectBlurPasses))); radius > 0 {
-				if gpuBackdropBlurComposite(dst, mask, radius) {
-					continue
-				}
-			}
-		}
-		blurred, err := blurPremultiplied(ctx, dst, sigma)
+		blurred, err := blurPremultipliedGaussian(ctx, dst, sigma, gaussianBackground)
 		if err != nil {
 			return fmt.Errorf("效果 %d：%w", index, err)
 		}
 		if math.Abs(saturation) > effectColorTolerance {
 			if err := adjustBlurSaturation(ctx, blurred, mask, saturation); err != nil {
+				releaseNRGBA(blurred)
 				return fmt.Errorf("效果 %d：%w", index, err)
 			}
 		}
-		if err := compositeBackdrop(ctx, dst, blurred, mask); err != nil {
+		err = compositeBackdrop(ctx, dst, blurred, mask)
+		releaseNRGBA(blurred)
+		if err != nil {
 			return err
 		}
 	}
@@ -859,7 +855,7 @@ func blendInnerShadowTarget(target *image.NRGBA, x, y int, rgb [3]float64, sa fl
 		return
 	}
 	offset := target.PixOffset(x, y)
-	if innerShadowUseBlendMode(mode) && !isNormalBlendMode(mode) {
+	if !isNormalBlendMode(mode) {
 		if !isSupportedBlendMode(mode) {
 			mode = "NORMAL"
 		}
@@ -877,12 +873,4 @@ func blendInnerShadowTarget(target *image.NRGBA, x, y int, rgb [3]float64, sa fl
 		return
 	}
 	blendNRGBA(target, x, y, rgb[0], rgb[1], rgb[2], sa)
-}
-
-func innerShadowUseBlendMode(mode string) bool {
-	switch mode {
-	case "LINEAR_BURN", "MULTIPLY", "LINEAR_DODGE", "OVERLAY":
-		return true
-	}
-	return false
 }
