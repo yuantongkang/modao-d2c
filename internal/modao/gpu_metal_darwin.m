@@ -16,7 +16,11 @@ static const char* kModaoMetalSource =
 "    int32_t width;\n"
 "    int32_t height;\n"
 "    int32_t radius;\n"
-"    int32_t _pad;\n"
+"    float rcpSpan;\n"
+"    int32_t boxMode;\n"
+"    int32_t _p0;\n"
+"    int32_t _p1;\n"
+"    int32_t _p2;\n"
 "};\n"
 "\n"
 "struct ResizeParams {\n"
@@ -84,22 +88,100 @@ static const char* kModaoMetalSource =
 "    return uchar4((val + 8) >> 4);\n"
 "}\n"
 "\n"
-"kernel void box_premul(device const uchar4* src [[buffer(0)]],\n"
-"                       device uchar4* dst [[buffer(1)]],\n"
-"                       constant SizeParams& p [[buffer(2)]],\n"
-"                       uint2 gid [[thread_position_in_grid]]) {\n"
-"    if (int32_t(gid.x) >= p.width || int32_t(gid.y) >= p.height) return;\n"
-"    uint idx = gid.y * uint(p.width) + gid.x;\n"
-"    uint4 c = uint4(src[idx]);\n"
+"static inline uint4 premul_u4(uint4 c) {\n"
 "    uint a = c.w;\n"
-"    uint3 rgb = (c.xyz * a + 127u) / 255u;\n"
-"    dst[idx] = uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), uchar(a));\n"
+"    uint3 t = c.xyz * a + 128u;\n"
+"    uint3 rgb = (t + (t >> 8)) >> 8;\n"
+"    return uint4(rgb, a);\n"
+"}\n"
+"\n"
+"static inline uchar4 pack_unpremul_u4(uint4 c) {\n"
+"    uint a = c.w;\n"
+"    if (a == 255u) {\n"
+"        return uchar4(c);\n"
+"    }\n"
+"    if (a == 0u) {\n"
+"        return uchar4(0);\n"
+"    }\n"
+"    uint3 rgb = min(uint3(255u), (c.xyz * 255u + (a >> 1)) / a);\n"
+"    return uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), uchar(a));\n"
 "}\n"
 "\n"
 "kernel void box_blur_h(device const uchar4* src [[buffer(0)]],\n"
 "                       device uchar4* dst [[buffer(1)]],\n"
 "                       constant BoxParams& p [[buffer(2)]],\n"
-"                       uint2 gid [[thread_position_in_grid]]) {\n"
+"                       uint tid [[thread_index_in_threadgroup]],\n"
+"                       uint simdLane [[thread_index_in_simdgroup]],\n"
+"                       uint simdId [[simdgroup_index_in_threadgroup]],\n"
+"                       uint simdWidth [[threads_per_simdgroup]],\n"
+"                       uint2 grp [[threadgroup_position_in_grid]]) {\n"
+"    int32_t y = int32_t(grp.y);\n"
+"    int32_t x0 = int32_t(grp.x) * 256;\n"
+"    if (y >= p.height || x0 >= p.width) return;\n"
+"    threadgroup uint4 hPrefix[513];\n"
+"    threadgroup uint4 simdTotals[32];\n"
+"    int32_t w = p.width;\n"
+"    int32_t r = p.radius;\n"
+"    int32_t rowCount = min(256, w - x0);\n"
+"    int32_t tileLen = rowCount + 2 * r;\n"
+"    int32_t base = y * w;\n"
+"    uint numSimd = 256u / simdWidth;\n"
+"    if (tid == 0u) {\n"
+"        hPrefix[0] = uint4(0u);\n"
+"    }\n"
+"    uint4 carry = uint4(0u);\n"
+"    for (int32_t chunk = 0; chunk < tileLen; chunk += 256) {\n"
+"        int32_t idx = chunk + int32_t(tid);\n"
+"        uint4 orig = uint4(0u);\n"
+"        if (idx < tileLen) {\n"
+"            orig = uint4(src[base + clamp(x0 - r + idx, 0, w - 1)]);\n"
+"            if (p.boxMode == 1) {\n"
+"                orig = premul_u4(orig);\n"
+"            }\n"
+"        }\n"
+"        uint4 laneSum = uint4(\n"
+"            simd_prefix_inclusive_sum(orig.x),\n"
+"            simd_prefix_inclusive_sum(orig.y),\n"
+"            simd_prefix_inclusive_sum(orig.z),\n"
+"            simd_prefix_inclusive_sum(orig.w)\n"
+"        );\n"
+"        if (simdLane == simdWidth - 1u) {\n"
+"            simdTotals[simdId] = laneSum;\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        if (simdId == 0u) {\n"
+"            uint4 st = (simdLane < numSimd) ? simdTotals[simdLane] : uint4(0u);\n"
+"            uint4 stScan = uint4(\n"
+"                simd_prefix_inclusive_sum(st.x),\n"
+"                simd_prefix_inclusive_sum(st.y),\n"
+"                simd_prefix_inclusive_sum(st.z),\n"
+"                simd_prefix_inclusive_sum(st.w)\n"
+"            );\n"
+"            if (simdLane < numSimd) {\n"
+"                simdTotals[simdLane] = stScan;\n"
+"            }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        uint4 simdOff = (simdId > 0u) ? simdTotals[simdId - 1u] : uint4(0u);\n"
+"        if (idx < tileLen) {\n"
+"            hPrefix[idx + 1] = carry + simdOff + laneSum;\n"
+"        }\n"
+"        carry += simdTotals[numSimd - 1u];\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    }\n"
+"    if (int32_t(tid) < rowCount) {\n"
+"        uint span = uint(r * 2 + 1);\n"
+"        uint halfSpan = span >> 1;\n"
+"        uint4 sums = hPrefix[tid + uint(2 * r + 1)] - hPrefix[tid];\n"
+"        uint4 c = uint4((float4(sums + halfSpan) + 0.25f) * p.rcpSpan);\n"
+"        dst[base + x0 + int32_t(tid)] = uchar4(c);\n"
+"    }\n"
+"}\n"
+"\n"
+"kernel void box_blur_h_large(device const uchar4* src [[buffer(0)]],\n"
+"                             device uchar4* dst [[buffer(1)]],\n"
+"                             constant BoxParams& p [[buffer(2)]],\n"
+"                             uint2 gid [[thread_position_in_grid]]) {\n"
 "    int32_t y = int32_t(gid.y);\n"
 "    int32_t x0 = int32_t(gid.x) * 64;\n"
 "    if (y >= p.height || x0 >= p.width) return;\n"
@@ -111,24 +193,34 @@ static const char* kModaoMetalSource =
 "    int32_t base = y * w;\n"
 "    uint4 sums = uint4(0u);\n"
 "    for (int32_t i = x0 - r; i <= x0 + r; ++i) {\n"
-"        sums += uint4(src[base + clamp(i, 0, w - 1)]);\n"
+"        uint4 v = uint4(src[base + clamp(i, 0, w - 1)]);\n"
+"        if (p.boxMode == 1) v = premul_u4(v);\n"
+"        sums += v;\n"
 "    }\n"
 "    for (int32_t x = x0; x < x1; ++x) {\n"
-"        dst[base + x] = uchar4((sums + halfSpan) / span);\n"
-"        sums = sums - uint4(src[base + clamp(x - r, 0, w - 1)]) + uint4(src[base + clamp(x + r + 1, 0, w - 1)]);\n"
+"        uint4 c = uint4((float4(sums + halfSpan) + 0.25f) * p.rcpSpan);\n"
+"        dst[base + x] = uchar4(c);\n"
+"        uint4 vOut = uint4(src[base + clamp(x - r, 0, w - 1)]);\n"
+"        uint4 vIn = uint4(src[base + clamp(x + r + 1, 0, w - 1)]);\n"
+"        if (p.boxMode == 1) {\n"
+"            vOut = premul_u4(vOut);\n"
+"            vIn = premul_u4(vIn);\n"
+"        }\n"
+"        sums = sums - vOut + vIn;\n"
 "    }\n"
 "}\n"
 "\n"
 "kernel void box_blur_v(device const uchar4* src [[buffer(0)]],\n"
 "                       device uchar4* dst [[buffer(1)]],\n"
 "                       constant BoxParams& p [[buffer(2)]],\n"
+"                       device const uchar* mask [[buffer(3)]],\n"
 "                       uint2 gid [[thread_position_in_grid]]) {\n"
 "    int32_t x = int32_t(gid.x);\n"
-"    int32_t y0 = int32_t(gid.y) * 64;\n"
+"    int32_t y0 = int32_t(gid.y) * 128;\n"
 "    if (x >= p.width || y0 >= p.height) return;\n"
 "    int32_t w = p.width;\n"
 "    int32_t h = p.height;\n"
-"    int32_t y1 = min(y0 + 64, h);\n"
+"    int32_t y1 = min(y0 + 128, h);\n"
 "    int32_t r = p.radius;\n"
 "    uint span = uint(r * 2 + 1);\n"
 "    uint halfSpan = span >> 1;\n"
@@ -137,29 +229,39 @@ static const char* kModaoMetalSource =
 "        sums += uint4(src[clamp(i, 0, h - 1) * w + x]);\n"
 "    }\n"
 "    for (int32_t y = y0; y < y1; ++y) {\n"
-"        dst[y * w + x] = uchar4((sums + halfSpan) / span);\n"
-"        sums = sums - uint4(src[clamp(y - r, 0, h - 1) * w + x]) + uint4(src[clamp(y + r + 1, 0, h - 1) * w + x]);\n"
+"        uint4 c = uint4((float4(sums + halfSpan) + 0.25f) * p.rcpSpan);\n"
+"        uint idx = uint(y * w + x);\n"
+"        if (p.boxMode == 3) {\n"
+"            uint cov = uint(mask[idx]);\n"
+"            if (cov != 0u) {\n"
+"                uchar4 b = pack_unpremul_u4(c);\n"
+"                if (cov == 255u && b.w != 0) {\n"
+"                    dst[idx] = b;\n"
+"                } else {\n"
+"                    uchar4 d = dst[idx];\n"
+"                    uint wDst = uint(d.w) * (255u - cov);\n"
+"                    uint wSrc = uint(b.w) * cov;\n"
+"                    uint wTot = wDst + wSrc;\n"
+"                    if (wTot == 0u) {\n"
+"                        dst[idx] = uchar4(0);\n"
+"                    } else {\n"
+"                        float invTot = 1.0f / float(wTot);\n"
+"                        float3 rgb = (float3(d.xyz) * float(wDst) + float3(b.xyz) * float(wSrc)) * invTot;\n"
+"                        uchar3 outRGB = uchar3(clamp(floor(rgb + 0.5f), 0.0f, 255.0f));\n"
+"                        uchar outA = uchar(clamp(floor(float(wTot) / 255.0f + 0.5f), 0.0f, 255.0f));\n"
+"                        dst[idx] = uchar4(outRGB.x, outRGB.y, outRGB.z, outA);\n"
+"                    }\n"
+"                }\n"
+"            }\n"
+"        } else if (p.boxMode == 2) {\n"
+"            dst[idx] = pack_unpremul_u4(c);\n"
+"        } else {\n"
+"            dst[idx] = uchar4(c);\n"
+"        }\n"
+"        if (y + 1 < y1) {\n"
+"            sums = sums - uint4(src[clamp(y - r, 0, h - 1) * w + x]) + uint4(src[clamp(y + r + 1, 0, h - 1) * w + x]);\n"
+"        }\n"
 "    }\n"
-"}\n"
-"\n"
-"kernel void box_unpremul(device const uchar4* src [[buffer(0)]],\n"
-"                         device uchar4* dst [[buffer(1)]],\n"
-"                         constant SizeParams& p [[buffer(2)]],\n"
-"                         uint2 gid [[thread_position_in_grid]]) {\n"
-"    if (int32_t(gid.x) >= p.width || int32_t(gid.y) >= p.height) return;\n"
-"    uint idx = gid.y * uint(p.width) + gid.x;\n"
-"    uchar4 px = src[idx];\n"
-"    uint a = uint(px.w);\n"
-"    if (a == 255u) {\n"
-"        dst[idx] = px;\n"
-"        return;\n"
-"    }\n"
-"    if (a == 0u) {\n"
-"        dst[idx] = uchar4(0);\n"
-"        return;\n"
-"    }\n"
-"    uint3 rgb = min(uint3(255u), (uint3(px.xyz) * 255u + (a >> 1)) / a);\n"
-"    dst[idx] = uchar4(uchar(rgb.x), uchar(rgb.y), uchar(rgb.z), uchar(a));\n"
 "}\n"
 "\n"
 "kernel void gauss_downsample2(device const uchar4* src [[buffer(0)]],\n"
@@ -328,7 +430,11 @@ typedef struct {
     int32_t width;
     int32_t height;
     int32_t radius;
-    int32_t _pad;
+    float rcpSpan;
+    int32_t boxMode;
+    int32_t _p0;
+    int32_t _p1;
+    int32_t _p2;
 } BoxParams;
 
 typedef struct {
@@ -374,10 +480,9 @@ typedef struct {
 struct ModaoMetalCtx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pBoxPremul;
     id<MTLComputePipelineState> pBoxBlurH;
+    id<MTLComputePipelineState> pBoxBlurHLarge;
     id<MTLComputePipelineState> pBoxBlurV;
-    id<MTLComputePipelineState> pBoxUnpremul;
     id<MTLComputePipelineState> pGaussDown2;
     id<MTLComputePipelineState> pGaussResizePad;
     id<MTLComputePipelineState> pGaussAxis;
@@ -604,10 +709,9 @@ ModaoMetalCtx* modao_metal_create(char* device_name_buf, size_t device_name_len,
             [ad release];
         }
 
-        ctx->pBoxPremul = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_premul", err_buf, err_len);
         ctx->pBoxBlurH = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_blur_h", err_buf, err_len);
+        ctx->pBoxBlurHLarge = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_blur_h_large", err_buf, err_len);
         ctx->pBoxBlurV = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_blur_v", err_buf, err_len);
-        ctx->pBoxUnpremul = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"box_unpremul", err_buf, err_len);
         ctx->pGaussDown2 = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_downsample2", err_buf, err_len);
         ctx->pGaussResizePad = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_resize_pad", err_buf, err_len);
         ctx->pGaussAxis = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_axis", err_buf, err_len);
@@ -621,7 +725,7 @@ ModaoMetalCtx* modao_metal_create(char* device_name_buf, size_t device_name_len,
         [archive release];
         [lib release];
 
-        if (!ctx->pBoxPremul || !ctx->pBoxBlurH || !ctx->pBoxBlurV || !ctx->pBoxUnpremul ||
+        if (!ctx->pBoxBlurH || !ctx->pBoxBlurHLarge || !ctx->pBoxBlurV ||
             !ctx->pGaussDown2 || !ctx->pGaussResizePad || !ctx->pGaussAxis || !ctx->pGaussOutput ||
             !ctx->pCompositeOver || !ctx->pCompositeBackdrop) {
             modao_metal_destroy(ctx);
@@ -638,10 +742,9 @@ void modao_metal_destroy(ModaoMetalCtx* ctx) {
             [ctx->pool[i] release];
         }
         pthread_mutex_destroy(&ctx->poolLock);
-        [ctx->pBoxPremul release];
         [ctx->pBoxBlurH release];
+        [ctx->pBoxBlurHLarge release];
         [ctx->pBoxBlurV release];
-        [ctx->pBoxUnpremul release];
         [ctx->pGaussDown2 release];
         [ctx->pGaussResizePad release];
         [ctx->pGaussAxis release];
@@ -654,6 +757,77 @@ void modao_metal_destroy(ModaoMetalCtx* ctx) {
     }
 }
 
+static void encode_box_blur3(
+    ModaoMetalCtx* ctx,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> srcBuf,
+    id<MTLBuffer> bufA,
+    id<MTLBuffer> bufB,
+    id<MTLBuffer> maskBuf,
+    id<MTLBuffer> finalDst,
+    int32_t finalMode,
+    int32_t width,
+    int32_t height,
+    int32_t radius
+) {
+    float rcpSpan = (float)(1.0 / (double)(radius * 2 + 1));
+    BOOL useSharedH = (radius <= 128);
+    int32_t hGroupsX = (width + 255) / 256;
+    int32_t hChunks = (width + 63) / 64;
+    int32_t vChunks = (height + 127) / 128;
+    MTLSize tgH = MTLSizeMake(256, 1, 1);
+    MTLSize gridH = MTLSizeMake((NSUInteger)hGroupsX, (NSUInteger)height, 1);
+    MTLSize tgV = MTLSizeMake(64, 1, 1);
+    MTLSize gridV = MTLSizeMake((NSUInteger)((width + 63) / 64), (NSUInteger)vChunks, 1);
+    id<MTLBuffer> bindMask = maskBuf ? maskBuf : bufA;
+
+    // Pass 0 H: fused premul + horizontal blur (srcBuf -> bufA)
+    BoxParams bp = {width, height, radius, rcpSpan, 1, 0, 0, 0};
+    if (useSharedH) {
+        [enc setComputePipelineState:ctx->pBoxBlurH];
+        [enc setBuffer:srcBuf offset:0 atIndex:0];
+        [enc setBuffer:bufA offset:0 atIndex:1];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+        [enc dispatchThreadgroups:gridH threadsPerThreadgroup:tgH];
+    } else {
+        [enc setComputePipelineState:ctx->pBoxBlurHLarge];
+        [enc setBuffer:srcBuf offset:0 atIndex:0];
+        [enc setBuffer:bufA offset:0 atIndex:1];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+        dispatch_2d(enc, ctx->pBoxBlurHLarge, hChunks, height);
+    }
+
+    // Pass 0 V, Pass 1 H/V, Pass 2 H: normal mode
+    bp.boxMode = 0;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass > 0) {
+            if (useSharedH) {
+                [enc setComputePipelineState:ctx->pBoxBlurH];
+                [enc setBuffer:bufB offset:0 atIndex:0];
+                [enc setBuffer:bufA offset:0 atIndex:1];
+                [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+                [enc dispatchThreadgroups:gridH threadsPerThreadgroup:tgH];
+            } else {
+                [enc setComputePipelineState:ctx->pBoxBlurHLarge];
+                [enc setBuffer:bufB offset:0 atIndex:0];
+                [enc setBuffer:bufA offset:0 atIndex:1];
+                [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+                dispatch_2d(enc, ctx->pBoxBlurHLarge, hChunks, height);
+            }
+        }
+        id<MTLBuffer> vDst = (pass == 2) ? finalDst : bufB;
+        if (pass == 2) {
+            bp.boxMode = finalMode;
+        }
+        [enc setComputePipelineState:ctx->pBoxBlurV];
+        [enc setBuffer:bufA offset:0 atIndex:0];
+        [enc setBuffer:vDst offset:0 atIndex:1];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+        [enc setBuffer:bindMask offset:0 atIndex:3];
+        [enc dispatchThreadgroups:gridV threadsPerThreadgroup:tgV];
+    }
+}
+
 int modao_metal_box_blur3(
     ModaoMetalCtx* ctx,
     const uint8_t* src, int32_t src_stride,
@@ -663,49 +837,21 @@ int modao_metal_box_blur3(
 ) {
     @autoreleasepool {
         NSUInteger bytes = (NSUInteger)width * (NSUInteger)height * 4;
+        id<MTLBuffer> bufOrig = acquire_buf(ctx, bytes);
         id<MTLBuffer> bufA = acquire_buf(ctx, bytes);
         id<MTLBuffer> bufB = acquire_buf(ctx, bytes);
-        if (!bufA || !bufB) {
+        if (!bufOrig || !bufA || !bufB) {
+            release_buf(ctx, bufOrig);
             release_buf(ctx, bufA);
             release_buf(ctx, bufB);
             write_err(err_buf, err_len, "allocate MTLBuffer failed");
             return -1;
         }
-        copy_rows_in((uint8_t*)bufA.contents, src, src_stride, width * 4, height);
+        copy_rows_in((uint8_t*)bufOrig.contents, src, src_stride, width * 4, height);
 
         id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-
-        SizeParams sp = {width, height};
-        [enc setComputePipelineState:ctx->pBoxPremul];
-        [enc setBuffer:bufA offset:0 atIndex:0];
-        [enc setBuffer:bufB offset:0 atIndex:1];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-        dispatch_2d(enc, ctx->pBoxPremul, width, height);
-
-        BoxParams bp = {width, height, radius, 0};
-        int32_t hChunks = (width + 63) / 64;
-        int32_t vChunks = (height + 63) / 64;
-        for (int pass = 0; pass < 3; ++pass) {
-            [enc setComputePipelineState:ctx->pBoxBlurH];
-            [enc setBuffer:bufB offset:0 atIndex:0];
-            [enc setBuffer:bufA offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            dispatch_2d(enc, ctx->pBoxBlurH, hChunks, height);
-
-            [enc setComputePipelineState:ctx->pBoxBlurV];
-            [enc setBuffer:bufA offset:0 atIndex:0];
-            [enc setBuffer:bufB offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            dispatch_2d(enc, ctx->pBoxBlurV, width, vChunks);
-        }
-
-        [enc setComputePipelineState:ctx->pBoxUnpremul];
-        [enc setBuffer:bufB offset:0 atIndex:0];
-        [enc setBuffer:bufA offset:0 atIndex:1];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-        dispatch_2d(enc, ctx->pBoxUnpremul, width, height);
-
+        encode_box_blur3(ctx, enc, bufOrig, bufA, bufB, nil, bufB, 2, width, height, radius);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -714,8 +860,9 @@ int modao_metal_box_blur3(
             write_err(err_buf, err_len, cmd.error ? [[cmd.error localizedDescription] UTF8String] : "Metal command failed");
             rc = -1;
         } else {
-            copy_rows_out(dst, dst_stride, (const uint8_t*)bufA.contents, width * 4, height);
+            copy_rows_out(dst, dst_stride, (const uint8_t*)bufB.contents, width * 4, height);
         }
+        release_buf(ctx, bufOrig);
         release_buf(ctx, bufA);
         release_buf(ctx, bufB);
         return rc;
@@ -749,44 +896,7 @@ int modao_metal_backdrop_blur_composite(
 
         id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-
-        SizeParams sp = {width, height};
-        [enc setComputePipelineState:ctx->pBoxPremul];
-        [enc setBuffer:bufDst offset:0 atIndex:0];
-        [enc setBuffer:bufB offset:0 atIndex:1];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-        dispatch_2d(enc, ctx->pBoxPremul, width, height);
-
-        BoxParams bp = {width, height, radius, 0};
-        int32_t hChunks = (width + 63) / 64;
-        int32_t vChunks = (height + 63) / 64;
-        for (int pass = 0; pass < 3; ++pass) {
-            [enc setComputePipelineState:ctx->pBoxBlurH];
-            [enc setBuffer:bufB offset:0 atIndex:0];
-            [enc setBuffer:bufA offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            dispatch_2d(enc, ctx->pBoxBlurH, hChunks, height);
-
-            [enc setComputePipelineState:ctx->pBoxBlurV];
-            [enc setBuffer:bufA offset:0 atIndex:0];
-            [enc setBuffer:bufB offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            dispatch_2d(enc, ctx->pBoxBlurV, width, vChunks);
-        }
-
-        [enc setComputePipelineState:ctx->pBoxUnpremul];
-        [enc setBuffer:bufB offset:0 atIndex:0];
-        [enc setBuffer:bufA offset:0 atIndex:1];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-        dispatch_2d(enc, ctx->pBoxUnpremul, width, height);
-
-        [enc setComputePipelineState:ctx->pCompositeBackdrop];
-        [enc setBuffer:bufDst offset:0 atIndex:0];
-        [enc setBuffer:bufA offset:0 atIndex:1];
-        [enc setBuffer:bufMask offset:0 atIndex:2];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-        dispatch_2d(enc, ctx->pCompositeBackdrop, width, height);
-
+        encode_box_blur3(ctx, enc, bufDst, bufA, bufB, bufMask, bufDst, 3, width, height, radius);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
