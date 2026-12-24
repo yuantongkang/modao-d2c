@@ -952,15 +952,17 @@ func blurLayerBackdrop(ctx context.Context, dst *image.NRGBA, shape *image.Alpha
 	if effect.Saturation == 0 && validateEffectBlurOp(effect.BlurOpType) == nil && uniformBackdrop(dst, region) {
 		return ctx.Err()
 	}
-	area := image.NewAlpha(region)
+	area := allocAlpha(region)
+	defer releaseAlpha(area)
 	drawLayer(area, shape, m, active)
 	area.Rect = region.Sub(region.Min)
-	local := image.NewNRGBA(area.Rect)
-	draw.Draw(local, local.Rect, dst, region.Min, draw.Src)
+	local := allocNRGBARaw(area.Rect)
+	defer releaseNRGBA(local)
+	copyNRGBARect(local, dst, local.Rect, region.Min)
 	if err := applyGoBackdrop(ctx, local, area, []KiwiEffect{effect}, scale); err != nil {
 		return err
 	}
-	draw.Draw(dst, visible, local, visible.Min.Sub(region.Min), draw.Src)
+	copyNRGBARect(dst, local, visible, visible.Min.Sub(region.Min))
 	return nil
 }
 

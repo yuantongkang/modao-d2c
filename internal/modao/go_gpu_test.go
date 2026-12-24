@@ -103,3 +103,47 @@ func TestGoGPUGaussianModesAndConcurrentParity(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestGoGPUBackdropBlurCompositeParity(t *testing.T) {
+	backend := activeGoGPU()
+	if backend == nil {
+		t.Skip("no hardware GPU backend available")
+	}
+	const w, h = 400, 260
+	base := image.NewNRGBA(image.Rect(0, 0, w, h))
+	mask := image.NewAlpha(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			i := y*base.Stride + x*4
+			base.Pix[i] = byte((x*5 + y*3) & 255)
+			base.Pix[i+1] = byte((x*7 + y*11 + 40) & 255)
+			base.Pix[i+2] = byte((x*13 + y*2 + 90) & 255)
+			base.Pix[i+3] = byte(60 + ((x + y*5) % 196))
+			switch (x + y) % 5 {
+			case 0:
+				mask.Pix[y*mask.Stride+x] = 0
+			case 1:
+				mask.Pix[y*mask.Stride+x] = 255
+			default:
+				mask.Pix[y*mask.Stride+x] = byte((x*3 + y*7) & 255)
+			}
+		}
+	}
+	for _, radius := range []int{12, 52, 140} {
+		gpuImg := cloneEffectImage(base)
+		if err := backend.BackdropBlurComposite(gpuImg.Pix, gpuImg.Stride, mask.Pix, mask.Stride, w, h, radius); err != nil {
+			t.Fatalf("radius=%d BackdropBlurComposite: %v", radius, err)
+		}
+		cpuBlur, err := blurPremultipliedCPU(context.Background(), base, radius)
+		if err != nil {
+			t.Fatalf("radius=%d blurPremultipliedCPU: %v", radius, err)
+		}
+		cpuImg := cloneEffectImage(base)
+		if err := compositeBackdropCPU(context.Background(), cpuImg, cpuBlur, mask); err != nil {
+			t.Fatalf("radius=%d compositeBackdropCPU: %v", radius, err)
+		}
+		if diff := maxByteDiff(cpuImg.Pix, gpuImg.Pix); diff > 1 {
+			t.Errorf("radius=%d BackdropBlurComposite maxDiff=%d > 1", radius, diff)
+		}
+	}
+}

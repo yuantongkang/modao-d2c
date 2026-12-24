@@ -544,17 +544,34 @@ func blurPremultipliedCPU(ctx context.Context, img *image.NRGBA, radius int) (*i
 				return nil, err
 			}
 		}
+		srcRow := img.Pix[img.PixOffset(bounds.Min.X, bounds.Min.Y+row):]
+		dstRow := pixels[row*width*4:]
 		for column := 0; column < width; column++ {
-			source := img.PixOffset(bounds.Min.X+column, bounds.Min.Y+row)
-			target := (row*width + column) * 4
-			alpha := int(img.Pix[source+3])
-			for channel := 0; channel < 3; channel++ {
-				pixels[target+channel] = uint8((int(img.Pix[source+channel])*alpha + 127) / 255)
+			off := column * 4
+			alpha := uint32(srcRow[off+3])
+			if alpha == 255 {
+				dstRow[off] = srcRow[off]
+				dstRow[off+1] = srcRow[off+1]
+				dstRow[off+2] = srcRow[off+2]
+				dstRow[off+3] = 255
+			} else if alpha == 0 {
+				dstRow[off] = 0
+				dstRow[off+1] = 0
+				dstRow[off+2] = 0
+				dstRow[off+3] = 0
+			} else {
+				t0 := uint32(srcRow[off])*alpha + 128
+				t1 := uint32(srcRow[off+1])*alpha + 128
+				t2 := uint32(srcRow[off+2])*alpha + 128
+				dstRow[off] = uint8((t0 + (t0 >> 8)) >> 8)
+				dstRow[off+1] = uint8((t1 + (t1 >> 8)) >> 8)
+				dstRow[off+2] = uint8((t2 + (t2 >> 8)) >> 8)
+				dstRow[off+3] = uint8(alpha)
 			}
-			pixels[target+3] = uint8(alpha)
 		}
 	}
-	temporary := make([]uint8, len(pixels))
+	temporary := acquirePixelBytes(len(pixels), false)
+	defer releasePixelBytes(temporary)
 	current, next := pixels, temporary
 	for pass := 0; pass < effectBlurPasses; pass++ {
 		if err := effectBlurPacked(ctx, current, next, width, height, radius, true); err != nil {
@@ -573,8 +590,9 @@ func blurPremultipliedCPU(ctx context.Context, img *image.NRGBA, radius int) (*i
 				return nil, err
 			}
 		}
+		base := row * width * 4
 		for column := 0; column < width; column++ {
-			source := (row*width + column) * 4
+			source := base + column*4
 			alpha := int(current[source+3])
 			if alpha == 255 {
 				continue
@@ -583,8 +601,9 @@ func blurPremultipliedCPU(ctx context.Context, img *image.NRGBA, radius int) (*i
 				clear(current[source : source+4])
 				continue
 			}
+			half := alpha / 2
 			for channel := 0; channel < 3; channel++ {
-				value := (int(current[source+channel])*255 + alpha/2) / alpha
+				value := (int(current[source+channel])*255 + half) / alpha
 				if value > 255 {
 					value = 255
 				}
@@ -601,27 +620,36 @@ func effectBlurPacked(ctx context.Context, source, destination []uint8, width, h
 		lines, length, lineStep, step = width, height, 4, 4*width
 	}
 	span := uint32(radius*2 + 1)
+	halfSpan := span / 2
+	mul := (uint64(1)<<32 + uint64(span) - 1) / uint64(span)
 	blur := func(start, end int) error {
 		for line := start; line < end; line++ {
-			if err := ctx.Err(); err != nil {
-				return err
+			if line&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
 			base := line * lineStep
-			var sums [4]uint32
+			var s0, s1, s2, s3 uint32
 			for index := -radius; index <= radius; index++ {
 				pixel := base + effectClampInt(index, length)*step
-				for channel := range sums {
-					sums[channel] += uint32(source[pixel+channel])
-				}
+				s0 += uint32(source[pixel])
+				s1 += uint32(source[pixel+1])
+				s2 += uint32(source[pixel+2])
+				s3 += uint32(source[pixel+3])
 			}
 			for pos := range length {
 				target := base + pos*step
+				destination[target] = uint8((uint64(s0+halfSpan) * mul) >> 32)
+				destination[target+1] = uint8((uint64(s1+halfSpan) * mul) >> 32)
+				destination[target+2] = uint8((uint64(s2+halfSpan) * mul) >> 32)
+				destination[target+3] = uint8((uint64(s3+halfSpan) * mul) >> 32)
 				out := base + effectClampInt(pos-radius, length)*step
 				in := base + effectClampInt(pos+radius+1, length)*step
-				for channel, sum := range sums {
-					destination[target+channel] = uint8((sum + span/2) / span)
-					sums[channel] = sum - uint32(source[out+channel]) + uint32(source[in+channel])
-				}
+				s0 = s0 - uint32(source[out]) + uint32(source[in])
+				s1 = s1 - uint32(source[out+1]) + uint32(source[in+1])
+				s2 = s2 - uint32(source[out+2]) + uint32(source[in+2])
+				s3 = s3 - uint32(source[out+3]) + uint32(source[in+3])
 			}
 		}
 		return nil
