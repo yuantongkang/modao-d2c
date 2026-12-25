@@ -164,7 +164,7 @@ func validateEffectCanvas(img *image.NRGBA) error {
 	if img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
 		return errors.New("画布必须非空")
 	}
-	if len(img.Pix) < img.Stride*img.Rect.Dy() {
+	if img.Stride < img.Rect.Dx()*4 || len(img.Pix) < img.Stride*img.Rect.Dy() {
 		return errors.New("画布像素缓冲被截断")
 	}
 	if uint64(img.Bounds().Dx())*uint64(img.Bounds().Dy()) > effectMaxPixels {

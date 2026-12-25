@@ -155,8 +155,11 @@ func drawProtoCartesianChartV2(dst *image.NRGBA, rect image.Rectangle, data prot
 	small := float64(rect.Dy()) < 70
 	dark := false
 	if !rect.Empty() {
-		bg := dst.NRGBAAt(rect.Min.X+2, rect.Min.Y+2)
-		dark = (float64(bg.R)+float64(bg.G)+float64(bg.B))/3 < 110
+		pt := image.Pt(min(rect.Min.X+2, rect.Max.X-1), min(rect.Min.Y+2, rect.Max.Y-1))
+		if pt.In(dst.Rect) {
+			bg := dst.NRGBAAt(pt.X, pt.Y)
+			dark = (float64(bg.R)+float64(bg.G)+float64(bg.B))/3 < 110
+		}
 	}
 	if dark {
 		grid := theme.axis

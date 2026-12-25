@@ -142,12 +142,14 @@ func fetchPrototypeArchive(ctx context.Context, source string) (string, []byte, 
 	if key == "" && (strings.Contains(path, "/p2mkt_view/") || strings.Contains(path, "/details/")) {
 		id := parts[len(parts)-1]
 		metaURL := "https://modao.cc/api/community/v1/market_template/" + url.PathEscape(id)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+		if reqErr != nil {
+			return "", nil, reqErr
+		}
 		resp, reqErr := client.Do(req)
 		if reqErr != nil {
 			return "", nil, reqErr
 		}
-		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
 			var payload struct {
 				ProjectMetas []struct {
@@ -158,12 +160,16 @@ func fetchPrototypeArchive(ctx context.Context, source string) (string, []byte, 
 				key = payload.ProjectMetas[0].CID
 			}
 		}
+		_ = resp.Body.Close()
 	}
 	if key == "" {
 		return "", nil, fmt.Errorf("无法从原型链接提取 flpakKey：%s", source)
 	}
 	archiveURL := "https://modao.cc/flpak/w-pakget/" + url.PathEscape(key)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, archiveURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, archiveURL, nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("构造原型下载请求失败：%w", err)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", nil, fmt.Errorf("下载原型数据失败：%w", err)
@@ -1156,7 +1162,10 @@ var prototypeHTTPClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect:
 }}
 
 func fetchPrototypeImage(ctx context.Context, u string) ([]byte, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("构造原型图片请求失败：%w", err)
+	}
 	resp, err := prototypeHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("下载原型图片失败：%w", err)

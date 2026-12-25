@@ -780,6 +780,9 @@ func (scene *kiwiScene) composite(ctx context.Context, dst *image.NRGBA, parent 
 					} else {
 						subClip = subClip.Intersect(nodeRect)
 					}
+					if subClip.Empty() {
+						continue
+					}
 				}
 				childWindow.clip = subClip.Sub(delta)
 				dst.Rect = dst.Rect.Sub(delta)
@@ -904,6 +907,7 @@ func (scene *kiwiScene) applyBackdrop(ctx context.Context, dst *image.NRGBA, chi
 		}
 	}
 	var shape *image.Alpha
+	defer func() { scene.pool.releaseAlpha(shape) }()
 	var left, top float64
 	for _, effect := range effects {
 		if (effect.Type != "BACKGROUND_BLUR" && effect.Type != effectGlass) || effect.HasVisible && !effect.Visible {

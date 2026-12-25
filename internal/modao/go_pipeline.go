@@ -87,6 +87,9 @@ func transformedRectBounds(m f64.Aff3, width, height float64) image.Rectangle {
 	minY := m[5] + min(0.0, m[3]*width) + min(0.0, m[4]*height)
 	maxX := m[2] + max(0.0, m[0]*width) + max(0.0, m[1]*height)
 	maxY := m[5] + max(0.0, m[3]*width) + max(0.0, m[4]*height)
+	if !paintFinite(minX) || !paintFinite(minY) || !paintFinite(maxX) || !paintFinite(maxY) {
+		return image.Rectangle{}
+	}
 	return image.Rect(int(math.Floor(minX)), int(math.Floor(minY)), int(math.Ceil(maxX)), int(math.Ceil(maxY)))
 }
 
@@ -263,28 +266,41 @@ func (scene *kiwiScene) drawNodeDirect(ctx context.Context, dst *image.NRGBA, re
 			delta := image.Pt(int(tx), int(ty))
 			subWin := childWindow
 			subWin.derivedInstance = res.derivedInstance
+			clippedOut := false
 			if !local.FrameMaskDisabled && local.Size != nil {
-				nodeRect := image.Rect(delta.X, delta.Y, delta.X+int(math.Ceil(local.Size.X*scene.scale)), delta.Y+int(math.Ceil(local.Size.Y*scene.scale)))
-				subClip := window.clip
-				if subClip.Empty() {
-					subClip = nodeRect
+				if !paintFinite(local.Size.X) || !paintFinite(local.Size.Y) || local.Size.X <= 0 || local.Size.Y <= 0 {
+					clippedOut = true
 				} else {
-					subClip = subClip.Intersect(nodeRect)
+					nodeRect := image.Rect(delta.X, delta.Y, delta.X+int(math.Ceil(local.Size.X*scene.scale)), delta.Y+int(math.Ceil(local.Size.Y*scene.scale)))
+					subClip := window.clip
+					if subClip.Empty() {
+						subClip = nodeRect
+					} else {
+						subClip = subClip.Intersect(nodeRect)
+					}
+					if subClip.Empty() {
+						clippedOut = true
+					} else {
+						subWin.clip = subClip.Sub(delta)
+					}
 				}
-				subWin.clip = subClip.Sub(delta)
 			} else if !window.clip.Empty() {
 				subWin.clip = window.clip.Sub(delta)
 			}
-			dst.Rect = dst.Rect.Sub(delta)
-			err := scene.composite(ctx, dst, local, res.children, depth+1, res.overrides, 1, 1, subWin, canExpand && local.FrameMaskDisabled && local.Type != "INSTANCE")
-			dst.Rect = dst.Rect.Add(delta)
-			if err != nil {
-				return err
+			if !clippedOut {
+				dst.Rect = dst.Rect.Sub(delta)
+				err := scene.composite(ctx, dst, local, res.children, depth+1, res.overrides, 1, 1, subWin, canExpand && local.FrameMaskDisabled && local.Type != "INSTANCE")
+				dst.Rect = dst.Rect.Add(delta)
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			var childRect image.Rectangle
+			var maskOrigin image.Point
 			if mask != nil {
-				childRect = mask.Rect
+				maskOrigin = image.Pt(int(math.Round(left*scene.scale)), int(math.Round(top*scene.scale)))
+				childRect = mask.Rect.Add(maskOrigin)
 			} else {
 				var err error
 				childRect, err = shapeRect(local, scene.scale)
@@ -303,8 +319,8 @@ func (scene *kiwiScene) drawNodeDirect(ctx context.Context, dst *image.NRGBA, re
 			if err := scene.composite(ctx, childBuf, local, res.children, depth+1, res.overrides, res.childScaleX, res.childScaleY, subWin, childCanExpand); err != nil {
 				return err
 			}
-			cLeft := left + float64(childBuf.Rect.Min.X)/scene.scale
-			cTop := top + float64(childBuf.Rect.Min.Y)/scene.scale
+			cLeft := left + float64(childBuf.Rect.Min.X-maskOrigin.X)/scene.scale
+			cTop := top + float64(childBuf.Rect.Min.Y-maskOrigin.Y)/scene.scale
 			childBuf.Rect = childBuf.Rect.Sub(childBuf.Rect.Min)
 			if !local.FrameMaskDisabled && mask != nil && mask.Rect == childBuf.Rect {
 				multiplyAlpha(childBuf, mask, 1)

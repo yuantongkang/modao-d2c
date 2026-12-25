@@ -191,9 +191,9 @@ func protoChartScalarNumber(value any) (float64, bool) {
 	switch v := value.(type) {
 	case string:
 		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		return parsed, err == nil && !math.IsNaN(parsed)
+		return parsed, err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0)
 	case float64:
-		return v, !math.IsNaN(v)
+		return v, !math.IsNaN(v) && !math.IsInf(v, 0)
 	case int:
 		return float64(v), true
 	}
@@ -201,7 +201,7 @@ func protoChartScalarNumber(value any) (float64, bool) {
 }
 
 func drawProtoChart(dst *image.NRGBA, rect image.Rectangle, node map[string]any, scale float64) {
-	if dst == nil || rect.Empty() || scale <= 0 || node == nil {
+	if dst == nil || rect.Empty() || !isFinitePositive(scale) || node == nil {
 		return
 	}
 	data, theme, ok := decodeProtoChart(node)
@@ -400,8 +400,11 @@ func drawProtoPieChart(dst *image.NRGBA, rect image.Rectangle, data protoChartDa
 	}
 	darkBackground := false
 	if !rect.Empty() {
-		bg := dst.NRGBAAt(rect.Min.X+2, rect.Min.Y+2)
-		darkBackground = (float64(bg.R)+float64(bg.G)+float64(bg.B))/3 < 70
+		pt := image.Pt(min(rect.Min.X+2, rect.Max.X-1), min(rect.Min.Y+2, rect.Max.Y-1))
+		if pt.In(dst.Rect) {
+			bg := dst.NRGBAAt(pt.X, pt.Y)
+			darkBackground = (float64(bg.R)+float64(bg.G)+float64(bg.B))/3 < 70
+		}
 	}
 	if darkBackground {
 		if (float64(theme.text.R)+float64(theme.text.G)+float64(theme.text.B))/3 < 110 {
@@ -612,18 +615,21 @@ func drawProtoCartesianChart(dst *image.NRGBA, rect image.Rectangle, data protoC
 	if plotRight <= plotLeft || plotBottom <= plotTop {
 		return
 	}
-	if !small {
-		bg := dst.NRGBAAt(rect.Min.X+2, rect.Min.Y+2)
-		if (float64(bg.R)+float64(bg.G)+float64(bg.B))/3 < 110 {
-			grid := theme.grid
-			if theme.axis.A > 0 {
-				grid = theme.axis
-			} else {
-				grid = color.NRGBA{R: 70, G: 90, B: 120, A: 255}
-			}
-			theme.grid = grid
-			if theme.text.R < 80 && theme.text.G < 80 && theme.text.B < 80 {
-				theme.text = color.NRGBA{R: 235, G: 240, B: 245, A: 255}
+	if !small && !rect.Empty() {
+		pt := image.Pt(min(rect.Min.X+2, rect.Max.X-1), min(rect.Min.Y+2, rect.Max.Y-1))
+		if pt.In(dst.Rect) {
+			bg := dst.NRGBAAt(pt.X, pt.Y)
+			if (float64(bg.R)+float64(bg.G)+float64(bg.B))/3 < 110 {
+				grid := theme.grid
+				if theme.axis.A > 0 {
+					grid = theme.axis
+				} else {
+					grid = color.NRGBA{R: 70, G: 90, B: 120, A: 255}
+				}
+				theme.grid = grid
+				if theme.text.R < 80 && theme.text.G < 80 && theme.text.B < 80 {
+					theme.text = color.NRGBA{R: 235, G: 240, B: 245, A: 255}
+				}
 			}
 		}
 	}

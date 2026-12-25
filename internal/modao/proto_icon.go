@@ -1097,7 +1097,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 			lexer.pos++
 			if command == 'Z' || command == 'z' {
 				if active {
-					_ = p.appendEdge(currentPoint(), startPoint())
+					if err := p.appendEdge(currentPoint(), startPoint()); err != nil {
+						return nil, err
+					}
 					active = false
 				}
 				current = start
@@ -1136,7 +1138,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 				next.y += current.y
 			}
 			if active && closeSubpaths {
-				_ = p.appendEdge(currentPoint(), startPoint())
+				if err := p.appendEdge(currentPoint(), startPoint()); err != nil {
+					return nil, err
+				}
 			}
 			start, current, active = next, next, true
 			if command == 'M' {
@@ -1157,7 +1161,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 			if !active {
 				start, current, active = next, next, true
 			} else {
-				_ = p.appendEdge(currentPoint(), toPoint(next.x, next.y))
+				if err := p.appendEdge(currentPoint(), toPoint(next.x, next.y)); err != nil {
+					return nil, err
+				}
 				current = next
 			}
 			lastCommand = command
@@ -1170,7 +1176,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 				value += current.x
 			}
 			next := pathPoint{x: value, y: current.y}
-			_ = p.appendEdge(currentPoint(), toPoint(next.x, next.y))
+			if err := p.appendEdge(currentPoint(), toPoint(next.x, next.y)); err != nil {
+				return nil, err
+			}
 			current = next
 			lastCommand = command
 		case 'V', 'v':
@@ -1182,7 +1190,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 				value += current.y
 			}
 			next := pathPoint{x: current.x, y: value}
-			_ = p.appendEdge(currentPoint(), toPoint(next.x, next.y))
+			if err := p.appendEdge(currentPoint(), toPoint(next.x, next.y)); err != nil {
+				return nil, err
+			}
 			current = next
 			lastCommand = command
 		case 'C', 'c':
@@ -1199,7 +1209,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 				}
 				points[i] = pathPoint{x: x, y: y}
 			}
-			_ = p.addCubic(currentPoint(), toPoint(points[0].x, points[0].y), toPoint(points[1].x, points[1].y), toPoint(points[2].x, points[2].y))
+			if err := p.addCubic(currentPoint(), toPoint(points[0].x, points[0].y), toPoint(points[1].x, points[1].y), toPoint(points[2].x, points[2].y)); err != nil {
+				return nil, err
+			}
 			current = points[2]
 			lastCubicControl = points[1]
 			lastCommand = command
@@ -1220,7 +1232,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 			if lastCommand == 'C' || lastCommand == 'c' || lastCommand == 'S' || lastCommand == 's' {
 				control1 = pathPoint{x: 2*current.x - lastCubicControl.x, y: 2*current.y - lastCubicControl.y}
 			}
-			_ = p.addCubic(currentPoint(), toPoint(control1.x, control1.y), toPoint(control2.x, control2.y), toPoint(end.x, end.y))
+			if err := p.addCubic(currentPoint(), toPoint(control1.x, control1.y), toPoint(control2.x, control2.y), toPoint(end.x, end.y)); err != nil {
+				return nil, err
+			}
 			current = end
 			lastCubicControl = control2
 			lastCommand = command
@@ -1237,7 +1251,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 				end.x += current.x
 				end.y += current.y
 			}
-			_ = p.addQuadratic(currentPoint(), toPoint(control.x, control.y), toPoint(end.x, end.y))
+			if err := p.addQuadratic(currentPoint(), toPoint(control.x, control.y), toPoint(end.x, end.y)); err != nil {
+				return nil, err
+			}
 			current = end
 			lastQuadControl = control
 			lastCommand = command
@@ -1254,7 +1270,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 			if lastCommand == 'Q' || lastCommand == 'q' || lastCommand == 'T' || lastCommand == 't' {
 				control = pathPoint{x: 2*current.x - lastQuadControl.x, y: 2*current.y - lastQuadControl.y}
 			}
-			_ = p.addQuadratic(currentPoint(), toPoint(control.x, control.y), toPoint(end.x, end.y))
+			if err := p.addQuadratic(currentPoint(), toPoint(control.x, control.y), toPoint(end.x, end.y)); err != nil {
+				return nil, err
+			}
 			current = end
 			lastQuadControl = control
 			lastCommand = command
@@ -1271,12 +1289,16 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 			rx, ry := math.Abs(values[0]), math.Abs(values[1])
 			if rx < 1e-9 || ry < 1e-9 {
 				next := pathPoint{x: x, y: y}
-				_ = p.appendEdge(currentPoint(), toPoint(next.x, next.y))
+				if err := p.appendEdge(currentPoint(), toPoint(next.x, next.y)); err != nil {
+					return nil, err
+				}
 				current = next
 			} else {
 				points := protoArcPoints(current.x, current.y, rx, ry, values[2], values[3] != 0, values[4] != 0, x, y)
 				for _, sample := range points {
-					_ = p.appendEdge(currentPoint(), toPoint(sample.x, sample.y))
+					if err := p.appendEdge(currentPoint(), toPoint(sample.x, sample.y)); err != nil {
+						return nil, err
+					}
 					current = sample
 				}
 				current = pathPoint{x: x, y: y}
@@ -1287,7 +1309,9 @@ func parseProtoIconPath(data string, minX, minY, scaleX, scaleY float64, rect, c
 		}
 	}
 	if active && closeSubpaths {
-		_ = p.appendEdge(currentPoint(), startPoint())
+		if err := p.appendEdge(currentPoint(), startPoint()); err != nil {
+			return nil, err
+		}
 	}
 	if len(p.edges) == 0 {
 		return nil, errors.New("SVG path 没有可填充区域")

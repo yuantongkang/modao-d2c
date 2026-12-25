@@ -289,13 +289,14 @@ func (a *Automation) ExportLayerWASM(ctx context.Context, guid string, opts WASM
 
 	    let buf = null;
 	    let lastErr = null;
+	    const fmtErr = (e) => (e && (e.error || e.message)) ? String(e.error || e.message) : String(e);
 	    for (let attempt = 0; attempt < 6; attempt++) {
 	      try {
 	        buf = await inst.exportLayerWithSettings(%q, [setting]);
 	        break;
 	      } catch (e) {
 	        lastErr = e;
-	        const msg = (e && (e.error || e.message)) ? String(e.error || e.message) : String(e);
+	        const msg = fmtErr(e);
 	        if (msg.includes('locked')) {
 	          await new Promise(r => setTimeout(r, 120 * (attempt + 1)));
 	          continue;
@@ -304,7 +305,7 @@ func (a *Automation) ExportLayerWASM(ctx context.Context, guid string, opts WASM
 	      }
 	    }
 	    if (!buf) {
-	      return JSON.stringify({ ok: false, error: 'export returned empty: ' + String(lastErr || 'no result') });
+	      return JSON.stringify({ ok: false, error: 'export returned empty: ' + (lastErr ? fmtErr(lastErr) : 'no result') });
 	    }
 	    const t3 = performance.now();
 	    const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -326,7 +327,7 @@ func (a *Automation) ExportLayerWASM(ctx context.Context, guid string, opts WASM
 	      b64: btoa(bin),
 	    });
 	  } catch (e) {
-	    return JSON.stringify({ ok: false, error: (e && e.message) ? e.message : String(e) });
+	    return JSON.stringify({ ok: false, error: (e && (e.error || e.message)) ? String(e.error || e.message) : String(e) });
 	  }
 	})()`,
 		string(hashesJSON),
@@ -364,8 +365,11 @@ func (a *Automation) ExportLayerWASM(ctx context.Context, guid string, opts WASM
 		return WASMExportResult{}, fmt.Errorf("WASM 导出失败：%s", resp.Error)
 	}
 	data, err := base64.StdEncoding.DecodeString(resp.B64)
-	if err != nil || len(data) == 0 {
-		return WASMExportResult{}, fmt.Errorf("WASM 导出 Base64 解码失败")
+	if err != nil {
+		return WASMExportResult{}, fmt.Errorf("WASM 导出 Base64 解码失败：%w", err)
+	}
+	if len(data) == 0 {
+		return WASMExportResult{}, fmt.Errorf("WASM 导出返回空数据")
 	}
 	return WASMExportResult{
 		Bytes:     data,
@@ -432,20 +436,27 @@ func (a *Automation) tryCaptureScreenshotWASM(ctx context.Context, target Target
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(rawPath, res.Bytes, 0o644); err != nil {
+	if err := os.WriteFile(rawPath, res.Bytes, 0o600); err != nil {
 		return "", err
 	}
+	cleanup := func() {
+		_ = os.Remove(rawPath)
+		_ = os.Remove(outPath)
+	}
 	if gotW == width && gotH == height {
-		if err := os.WriteFile(outPath, res.Bytes, 0o644); err != nil {
+		if err := os.WriteFile(outPath, res.Bytes, 0o600); err != nil {
+			cleanup()
 			return "", err
 		}
 	} else {
 		resized := imageops.Resize(img, width, height)
 		if err := imageops.WritePNG(outPath, resized); err != nil {
+			cleanup()
 			return "", err
 		}
 	}
 	if _, err := imageops.ValidatePNG(outPath, width, height); err != nil {
+		cleanup()
 		return "", err
 	}
 	return rawPath, nil

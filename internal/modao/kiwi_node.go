@@ -4,7 +4,27 @@ import (
 	"fmt"
 )
 
+const maxKiwiNodeDepth = 128
+
+func readKiwiArrayLen(bb *KiwiByteBuffer, field string) (int, error) {
+	n, err := bb.ReadVarUint()
+	if err != nil {
+		return 0, err
+	}
+	if uint64(n) > uint64(bb.Remaining()) {
+		return 0, fmt.Errorf("Kiwi 数组 %s 长度 %d 超出剩余字节 %d", field, n, bb.Remaining())
+	}
+	return int(n), nil
+}
+
 func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
+	return s.decodeNodeDepth(bb, 0)
+}
+
+func (s *KiwiSchema) decodeNodeDepth(bb *KiwiByteBuffer, depth int) (*KiwiNode, error) {
+	if depth > maxKiwiNodeDepth {
+		return nil, fmt.Errorf("PixsoNode 嵌套深度超过上限 %d", maxKiwiNodeDepth)
+	}
 	def := s.tPixsoNode
 	node := &KiwiNode{Visible: true, Opacity: 1}
 	for {
@@ -81,12 +101,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 			fv, e := bb.ReadVarFloat()
 			node.Opacity, node.HasOpacity, err = float64(fv), true, e
 		case "effects":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "effects")
 			if e != nil {
 				return nil, e
 			}
 			node.Effects = make([]KiwiEffect, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				ef, e2 := s.decodeEffect(bb)
 				if e2 != nil {
 					return nil, e2
@@ -118,12 +138,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 				}
 			}
 		case "fillGeometry":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "fillGeometry")
 			if e != nil {
 				return nil, e
 			}
 			node.FillGeometry = make([]KiwiPathRef, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				pr, e2 := s.decodePathRef(bb)
 				if e2 != nil {
 					return nil, e2
@@ -131,12 +151,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 				node.FillGeometry = append(node.FillGeometry, pr)
 			}
 		case "strokeGeometry":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "strokeGeometry")
 			if e != nil {
 				return nil, e
 			}
 			node.StrokeGeometry = make([]KiwiPathRef, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				pr, e2 := s.decodePathRef(bb)
 				if e2 != nil {
 					return nil, e2
@@ -144,12 +164,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 				node.StrokeGeometry = append(node.StrokeGeometry, pr)
 			}
 		case "fillPaints":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "fillPaints")
 			if e != nil {
 				return nil, e
 			}
 			node.FillPaints = make([]KiwiPaint, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				p, e2 := s.decodePaint(bb)
 				if e2 != nil {
 					return nil, e2
@@ -157,12 +177,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 				node.FillPaints = append(node.FillPaints, p)
 			}
 		case "strokePaints":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "strokePaints")
 			if e != nil {
 				return nil, e
 			}
 			node.StrokePaints = make([]KiwiPaint, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				p, e2 := s.decodePaint(bb)
 				if e2 != nil {
 					return nil, e2
@@ -170,12 +190,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 				node.StrokePaints = append(node.StrokePaints, p)
 			}
 		case "backgroundPaints":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "backgroundPaints")
 			if e != nil {
 				return nil, e
 			}
 			node.BackgroundPaints = make([]KiwiPaint, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				p, e2 := s.decodePaint(bb)
 				if e2 != nil {
 					return nil, e2
@@ -186,12 +206,12 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 			c, e := s.decodeColor(bb)
 			node.BackgroundColor, err = &c, e
 		case "dashPattern":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "dashPattern")
 			if e != nil {
 				return nil, e
 			}
 			node.DashPattern = make([]float64, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				fv, e2 := bb.ReadVarFloat()
 				if e2 != nil {
 					return nil, e2
@@ -350,27 +370,27 @@ func (s *KiwiSchema) decodeNode(bb *KiwiByteBuffer) (*KiwiNode, error) {
 			fv, e := bb.ReadVarFloat()
 			node.StarInnerScale, err = float64(fv), e
 		case "symbolData":
-			node.SymbolData, err = s.decodeSymbolData(bb)
+			node.SymbolData, err = s.decodeSymbolDataDepth(bb, depth+1)
 		case "derivedSymbolData":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "derivedSymbolData")
 			if e != nil {
 				return nil, e
 			}
 			node.DerivedSymbolData = make([]*KiwiNode, 0, n)
-			for i := uint32(0); i < n; i++ {
-				d, e2 := s.decodeNode(bb)
+			for i := 0; i < n; i++ {
+				d, e2 := s.decodeNodeDepth(bb, depth+1)
 				if e2 != nil {
 					return nil, e2
 				}
 				node.DerivedSymbolData = append(node.DerivedSymbolData, d)
 			}
 		case "exportSettings":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "exportSettings")
 			if e != nil {
 				return nil, e
 			}
 			node.ExportSettings = make([]KiwiExportSettings, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				es, e2 := s.decodeExportSettings(bb)
 				if e2 != nil {
 					return nil, e2

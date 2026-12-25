@@ -5,6 +5,13 @@ import (
 )
 
 func (s *KiwiSchema) decodeSymbolData(bb *KiwiByteBuffer) (*KiwiSymbolData, error) {
+	return s.decodeSymbolDataDepth(bb, 0)
+}
+
+func (s *KiwiSchema) decodeSymbolDataDepth(bb *KiwiByteBuffer, depth int) (*KiwiSymbolData, error) {
+	if depth > maxKiwiNodeDepth {
+		return nil, fmt.Errorf("SymbolData 嵌套深度超过上限 %d", maxKiwiNodeDepth)
+	}
 	def := s.ByName["SymbolData"]
 	sd := &KiwiSymbolData{UniformScaleFactor: 1}
 	for {
@@ -20,13 +27,13 @@ func (s *KiwiSchema) decodeSymbolData(bb *KiwiByteBuffer) (*KiwiSymbolData, erro
 		case "symbolID":
 			sd.SymbolID, err = s.decodeGUID(bb)
 		case "symbolOverrides":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "symbolOverrides")
 			if e != nil {
 				return sd, e
 			}
 			sd.SymbolOverrides = make([]*KiwiNode, 0, n)
-			for i := uint32(0); i < n; i++ {
-				ov, e2 := s.decodeNode(bb)
+			for i := 0; i < n; i++ {
+				ov, e2 := s.decodeNodeDepth(bb, depth+1)
 				if e2 != nil {
 					return sd, e2
 				}
@@ -157,12 +164,12 @@ func (s *KiwiSchema) decodeGUIDPath(bb *KiwiByteBuffer) ([]KiwiGUID, error) {
 			return out, fmt.Errorf("GUIDPath 未知字段 %d", id)
 		}
 		if f.Name == "guids" {
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "guids")
 			if e != nil {
 				return out, e
 			}
 			out = make([]KiwiGUID, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				g, e2 := s.decodeGUID(bb)
 				if e2 != nil {
 					return out, e2

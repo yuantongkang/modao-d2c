@@ -2,6 +2,7 @@ package modao
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 
@@ -62,14 +63,21 @@ func (store *fontStore) loadAll(path string) ([]*tfont.Font, error) {
 		return nil, errors.New("字体文件不含可用字形")
 	}
 	fonts := make([]*tfont.Font, 0, len(loaders))
+	var lastErr error
 	for _, loader := range loaders {
 		font, fontErr := tfont.NewFont(loader)
 		if fontErr != nil || font == nil {
+			if fontErr != nil {
+				lastErr = fontErr
+			}
 			continue
 		}
 		fonts = append(fonts, font)
 	}
 	if len(fonts) == 0 {
+		if lastErr != nil {
+			return nil, fmt.Errorf("字体文件不含可用字形：%w", lastErr)
+		}
 		return nil, errors.New("字体文件不含可用字形")
 	}
 	if len(fonts) == 1 {
@@ -81,7 +89,7 @@ func (store *fontStore) loadAll(path string) ([]*tfont.Font, error) {
 	if info.Size() > maxFileBytes {
 		return fonts, nil
 	}
-	for len(store.entries) >= 12 || store.bytes+info.Size() > maxFileBytes {
+	for len(store.entries) > 0 && (len(store.entries) >= 12 || store.bytes+info.Size() > maxFileBytes) {
 		last := len(store.entries) - 1
 		store.bytes -= store.entries[last].info.Size()
 		store.entries[last] = parsedFont{}

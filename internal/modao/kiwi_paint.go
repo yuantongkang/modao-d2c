@@ -128,12 +128,12 @@ func (s *KiwiSchema) decodePaint(bb *KiwiByteBuffer) (KiwiPaint, error) {
 		case "blendMode":
 			p.BlendMode, err = s.readEnum(bb, f.Type)
 		case "stops":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "stops")
 			if e != nil {
 				return p, e
 			}
 			p.Stops = make([]KiwiColorStop, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				st, e2 := s.decodeColorStop(bb)
 				if e2 != nil {
 					return p, e2

@@ -225,7 +225,10 @@ func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint Kiw
 		applyGoPaintFilter(layer, *paint.PaintFilter)
 	}
 	if opacity == 1 && mask.Opaque() && layer.Opaque() {
-		return layer, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return layer, nil
 	}
 	for y := 0; y < height; y++ {
 		if y&63 == 0 {

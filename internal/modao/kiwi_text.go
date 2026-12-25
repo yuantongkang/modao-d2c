@@ -128,12 +128,12 @@ func (s *KiwiSchema) decodeTextStyleOverride(bb *KiwiByteBuffer, typeName string
 			num, e := s.decodeNumber(bb)
 			ov.LineHeight, err = &num, e
 		case "fillPaints":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "fillPaints")
 			if e != nil {
 				return ov, e
 			}
 			ov.FillPaints = make([]KiwiPaint, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				p, e2 := s.decodePaint(bb)
 				if e2 != nil {
 					return ov, e2
@@ -169,24 +169,24 @@ func (s *KiwiSchema) decodeTextData(bb *KiwiByteBuffer) (*KiwiTextData, error) {
 		case "characters":
 			td.Characters, err = bb.ReadString()
 		case "characterStyleIDs":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "characterStyleIDs")
 			if e != nil {
 				return td, e
 			}
 			td.CharacterStyleIDs = make([]int32, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				td.CharacterStyleIDs[i], err = bb.ReadVarInt()
 				if err != nil {
 					return td, err
 				}
 			}
 		case "styleOverrideTable":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "styleOverrideTable")
 			if e != nil {
 				return td, e
 			}
 			td.StyleOverrideTable = make([]KiwiTextStyleOverride, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				ov, e2 := s.decodeTextStyleOverride(bb, f.Type)
 				if e2 != nil {
 					return td, e2
@@ -194,12 +194,12 @@ func (s *KiwiSchema) decodeTextData(bb *KiwiByteBuffer) (*KiwiTextData, error) {
 				td.StyleOverrideTable = append(td.StyleOverrideTable, ov)
 			}
 		case "fontMetaData":
-			n, e := bb.ReadVarUint()
+			n, e := readKiwiArrayLen(bb, "fontMetaData")
 			if e != nil {
 				return td, e
 			}
 			td.FontMetaData = make([]KiwiFontMetaData, 0, n)
-			for i := uint32(0); i < n; i++ {
+			for i := 0; i < n; i++ {
 				fm, e2 := s.decodeFontMetaData(bb)
 				if e2 != nil {
 					return td, e2

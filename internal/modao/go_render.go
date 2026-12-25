@@ -603,11 +603,17 @@ func (scene *kiwiScene) mask(ctx context.Context, node *KiwiNode) (*image.Alpha,
 		return mask, 0, 0, err
 	case "BOOLEAN_OPERATION":
 		if len(scene.doc.Children[node.ID()]) == 0 {
-			w, h := int(math.Ceil(node.Size.X*scene.scale)), int(math.Ceil(node.Size.Y*scene.scale))
-			if w < 0 || h < 0 {
-				w, h = 0, 0
+			if !paintFinite(node.Size.X) || !paintFinite(node.Size.Y) || !isFinitePositive(scene.scale) {
+				return nil, 0, 0, fmt.Errorf("%w：形状尺寸超出范围", ErrGoRenderUnsupported)
 			}
-			return scene.pool.allocAlpha(image.Rect(0, 0, w, h)), 0, 0, nil
+			if node.Size.X <= 0 || node.Size.Y <= 0 {
+				return scene.pool.allocAlpha(image.Rectangle{}), 0, 0, nil
+			}
+			rect, err := shapeRect(node, scene.scale)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			return scene.pool.allocAlpha(rect), 0, 0, nil
 		}
 		return nil, 0, 0, fmt.Errorf("%w：%s 缺少轮廓", ErrGoRenderUnsupported, node.Type)
 	default:
@@ -774,6 +780,7 @@ func shapeMaskPool(ctx context.Context, node *KiwiNode, scale float64, pool *pix
 		if has {
 			value := [4]float64{node.CornerTopLeft, node.CornerTopRight, node.CornerBottomLeft, node.CornerBottomRight}[index]
 			if !paintFinite(value) || value < 0 {
+				pool.releaseAlpha(mask)
 				return nil, errors.New("独立圆角无效")
 			}
 			radii[index] = min(value*scale, width/2, height/2)
@@ -795,7 +802,11 @@ func shapeMaskPool(ctx context.Context, node *KiwiNode, scale float64, pool *pix
 			}
 		}
 		if flatStart == 0 && flatEnd == mask.Rect.Dy() {
-			return mask, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				pool.releaseAlpha(mask)
+				return nil, err
+			}
+			return mask, nil
 		}
 	}
 	coverage := make([]float64, mask.Stride)
@@ -804,6 +815,7 @@ func shapeMaskPool(ctx context.Context, node *KiwiNode, scale float64, pool *pix
 			continue
 		}
 		if err := ctx.Err(); err != nil {
+			pool.releaseAlpha(mask)
 			return nil, err
 		}
 		clear(coverage)

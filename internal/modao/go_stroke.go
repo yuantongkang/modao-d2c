@@ -222,6 +222,9 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 		}
 		loX, loY := max(0, int(math.Floor(min(x0, x0+dx)-radius))), max(0, int(math.Floor(min(y0, y0+dy)-radius)))
 		hiX, hiY := min(int(width), int(math.Ceil(max(x0, x0+dx)+radius))), min(int(height), int(math.Ceil(max(y0, y0+dy)+radius)))
+		if hiX <= loX || hiY <= loY {
+			continue
+		}
 		work += (hiX - loX) * (hiY - loY)
 		if work > 64<<20 {
 			return nil, 0, 0, fmt.Errorf("%w：描边面积过大", ErrGoRenderUnsupported)
