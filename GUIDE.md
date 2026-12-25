@@ -1,8 +1,19 @@
 # modao-d2c 使用参考
 
-[快速开始](README.md) · [批量采稿](#批量采稿) · [MCP 服务](#mcp-服务) · [性能基准](#性能基准) · [使用提示](#使用提示)
+[快速开始](README.md) · [工作流总览](#工作流总览) · [批量采稿](#批量采稿) · [MCP 服务](#mcp-服务) · [性能基准](#性能基准) · [使用提示](#使用提示)
 
 以下示例使用 fish。将 `$url` 设为有权访问的墨刀分享链接，节点 ID 和尺寸请用实际值替换。
+
+## 工作流总览
+
+```mermaid
+flowchart LR
+    SRC["设计稿链接 / 本地快照"] --> BOARDS["boards<br/>定位画板 / 分区与批注"]
+    BOARDS --> READ["inspect / capture<br/>规范 · 参考代码 · PNG 证据包"]
+    READ --> ASSETS["slice / assets / svg<br/>切图 · 原图 · 矢量"]
+    READ --> CODEGEN["codegen<br/>离线多目标代码 / Starter 工程"]
+    READ --> VERSION["check / history / diff<br/>版本与改版对比"]
+```
 
 ## 多环境配置
 
@@ -233,7 +244,15 @@ modao-d2c capture --url "$url" --manifest boards.yaml --pack-dir ./out/review
 
 `modao-d2c mcp` 内置标准 Model Context Protocol 服务，支持 `stdio`（默认）和 `Streamable HTTP` 两种传输方式，可在 Codex、Claude Code、Cursor 等客户端中直接调用墨刀采稿能力。首次使用前先在终端完成一次 `modao-d2c auth login`。
 
-在对话里直接给出墨刀分享链接，Agent 可以按 `modao_status` → `modao_boards`（定位画板/看走查分区）→ `modao_inspect` 或 `modao_capture`（取规范/代码/PNG）→ `modao_slice`（切图对照）→ `modao_diff`（复核改版）的流程工作，不需要手工导出文件。
+在对话里直接给出墨刀分享链接，Agent 无需手工导出文件，可按以下链路工作：
+
+```mermaid
+flowchart LR
+    STATUS["modao_status<br/>检查登录态与渲染环境"] --> BOARDS["modao_boards<br/>定位画板与分区"]
+    BOARDS --> READ["modao_inspect / modao_capture<br/>规范 / 代码 / PNG"]
+    READ --> SLICE["modao_slice<br/>切图对照"]
+    READ --> DIFF["modao_diff<br/>复核改版"]
+```
 
 ### 工具清单
 

@@ -6,7 +6,7 @@
 
 零浏览器纯 Go 单二进制引擎（Go 1.27+），内置原生 Metal / Direct3D 11 GPU 加速渲染与离线多目标 D2C 代码生成，面向前端开发者与 AI 编程助手（Codex / Claude Code / Cursor / OpenCode）。
 
-[npm](https://www.npmjs.com/package/@yuantongkang/modao-d2c) · [AI 助手与 MCP](#面向-ai-助手与开发者) · [输出目标矩阵](#输出目标矩阵) · [响应式变体](#响应式断点变体) · [使用参考](GUIDE.md) · [已知边界](KNOWN_GAPS.md) · [远程采稿](SERVER.md) · [反馈问题](https://github.com/yuantongkang/modao-d2c/issues)
+[npm](https://www.npmjs.com/package/@yuantongkang/modao-d2c) · [AI 助手与 MCP](#面向-ai-助手与开发者) · [架构与流程](#工作原理与架构) · [输出目标矩阵](#输出目标矩阵) · [响应式变体](#响应式断点变体) · [使用参考](GUIDE.md) · [已知边界](KNOWN_GAPS.md) · [远程采稿](SERVER.md) · [反馈问题](https://github.com/yuantongkang/modao-d2c/issues)
 
 ---
 
@@ -151,19 +151,86 @@ modao-d2c image crop --in ./out/board.png --roi 20,30,48,48 --out ./out/detail.p
 
 ## 工作原理与架构
 
-```text
-墨刀 Kiwi 快照 / 墨刀原型 / Pixso / Figma REST JSON
-        │
-        ├──► 纯 Go 零浏览器渲染管线 (Metal / D3D11 GPU) ──► 1×/2×/3× PNG & 无损 SVG
-        │
-        └──► 统一规范树 (DesignSpec / SpecNode)
-                ├──► 量化巡检与 Token 提取 (layers / palette / contrast / diagnostics)
-                ├──► 12 目标代码生成器 (Web / Tailwind / Flutter / SwiftUI / Compose)
-                └──► Starter 工程与 ZIP 打包器 (CLI / MCP / HTTP /api/v1)
+```mermaid
+flowchart TB
+    subgraph SRC["数据来源"]
+        A1["墨刀设计<br/>Kiwi 快照 / design-spec / dsl"]
+        A2["墨刀原型与公开原型<br/>网页链接 / .flpak / .pak"]
+        A3["Pixso<br/>网页图层 / .pix / .pixkw / 远程 MCP"]
+        A4["Figma<br/>REST JSON / 带 node-id 链接"]
+    end
+
+    subgraph LOCAL["本地纯 Go 引擎（零浏览器）"]
+        B1["解析与统一规范树<br/>DesignSpec / SpecNode"]
+        B2["渲染管线<br/>矢量光栅化 / 文本塑形 / 阴影与模糊 / GPU 加速"]
+        B3["巡检与提取<br/>layers / palette / tokens / diagnostics"]
+        B4["离线 D2C 生成器<br/>12 目标 · 10 种 Starter 工程模板"]
+        B1 --> B2
+        B1 --> B3
+        B1 --> B4
+    end
+
+    CLOUD["墨刀官方 dsl2code 云端服务"]
+
+    subgraph OUT["输出"]
+        O1["PNG 1×/2×/3× 与无损 SVG"]
+        O2["design-spec.json / design-spec.md / dsl.json"]
+        O3["前端代码 / Starter ZIP"]
+        O4["官方参考代码<br/>raw.txt / raw.css"]
+    end
+
+    A1 --> B1
+    A2 --> B1
+    A3 --> B1
+    A4 --> B1
+    A1 -->|联网| CLOUD
+    CLOUD --> O4
+    B2 --> O1
+    B3 --> O2
+    B4 --> O3
 ```
 
 - **多源读取**：支持墨刀设计分享稿、墨刀原型编辑链接（默认纯 Go 零浏览器解析）、Pixso 网页图层/官方远程 MCP/`.pix`/`.pixkw`、以及 Figma REST JSON/URL。
+- **双路径 D2C**：`codegen` 的 12 目标与 Starter 工程在本地纯 Go 离线完成；`inspect --code` / `capture` 需要的墨刀官方参考代码由云端 `dsl2code` 接口生成（需联网与登录态）。
 - **上线前核对**：请结合回执中的 `diagnostics`、目标浏览器或移动端模拟器实测结果，补充真实交互状态、无障碍语义与业务组件复用。详细能力边界见 [KNOWN_GAPS.md](KNOWN_GAPS.md)。
+
+### 离线 D2C 代码生成流程
+
+```mermaid
+flowchart LR
+    IN["输入<br/>design-spec.json / dsl.json / Figma REST JSON / stdin -"]
+    PARSE["ParseDesignInput<br/>解析与校验"]
+    SPEC["SpecNode 规范树"]
+    TARGET{"选择 --target"}
+    META["元数据提取<br/>layers / components / assets / tokens / palette"]
+    DIAG["转换诊断<br/>diagnostics"]
+    WEB["Web / Rich<br/>html / react / vue / svelte / styled-components"]
+    TW["Tailwind<br/>tailwind / react-tailwind / vue-tailwind / twig"]
+    FL["Flutter"]
+    SW["SwiftUI"]
+    CO["Jetpack Compose"]
+    PROJ["Starter 工程<br/>--project · --zip"]
+    RESULT["ConvertResult<br/>code / css / files / diagnostics"]
+
+    IN --> PARSE --> SPEC
+    SPEC --> META --> RESULT
+    SPEC --> DIAG --> RESULT
+    SPEC --> TARGET
+    TARGET --> WEB --> RESULT
+    TARGET --> TW --> RESULT
+    TARGET --> FL --> RESULT
+    TARGET --> SW --> RESULT
+    TARGET --> CO --> RESULT
+    WEB --> PROJ
+    TW --> PROJ
+    FL --> PROJ
+    SW --> PROJ
+    CO --> PROJ
+    PROJ --> RESULT
+```
+
+> [!NOTE]
+> 本地 `codegen` 不调用墨刀云端接口；未传 `--asset` 的图片填充使用占位地址，复杂遮罩、多层样式等限制会进入 `diagnostics`，详见 [KNOWN_GAPS.md](KNOWN_GAPS.md)。
 
 ---
 

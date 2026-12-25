@@ -2,6 +2,21 @@
 
 `server` 在 Windows x64 等主机上常驻，使用该主机的墨刀登录态、文档缓存与渲染环境。Mac 上的 `remote` 仅需配对文件。下文以 Windows x64 和 Apple Silicon Mac 为例。两端的 `version` 应显示同一版号。使用源码构建时，在对应平台执行 `go build -o modao-d2c ./cmd/modao-d2c`，Windows 输出名加 `.exe`。
 
+## 连接架构
+
+```mermaid
+flowchart LR
+    subgraph MAC["Mac 客户端（remote）"]
+        C1["modao-d2c remote<br/>校验 ZIP 并发布到本地"]
+    end
+    subgraph WIN["Windows 主机（server）"]
+        S1["modao-d2c server<br/>登录态 / 文档缓存 / 纯 Go 渲染"]
+        S2["墨刀文档 / 图片 / 字体服务"]
+    end
+    C1 -->|HTTPS + Bearer| S1
+    S1 -->|按需拉取| S2
+```
+
 ## 在 Windows 上启动
 
 将 `modao-d2c.exe` 放到当前 Windows 用户的独立目录。使用该用户的 PowerShell，在程序所在目录执行以下命令。将示例 IP 替换为 Mac 可达的 Windows 网卡地址，分享链接替换为实际地址。登录时在独立 Chrome 中完成扫码或帐号登录，按终端提示确认。
