@@ -165,6 +165,18 @@ func paintKiwiMaskPool(ctx context.Context, node *KiwiNode, mask *image.Alpha, l
 	if len(paints) == 1 && paints[0].kind == "SOLID" {
 		fill := paints[0].color
 		opacity := layerOpacity * paints[0].alpha
+		if activeGoGPU() != nil {
+			result := pool.allocNRGBARaw(bounds)
+			fill.A = 255
+			if gpuFill(result, bounds, fill, true, mask, opacity) {
+				if err := ctx.Err(); err != nil {
+					pool.releaseNRGBA(result)
+					return nil, err
+				}
+				return result, nil
+			}
+			pool.releaseNRGBA(result)
+		}
 		if mask.Opaque() {
 			fill.A = paintClampByte(255 * opacity)
 			if fill.A > 0 {
@@ -210,6 +222,13 @@ func paintKiwiMaskPool(ctx context.Context, node *KiwiNode, mask *image.Alpha, l
 	width, height := bounds.Dx(), bounds.Dy()
 	if len(paints) == 1 {
 		source := paints[0]
+		if gpuGradient(result, mask, source, left, top, scale, layerOpacity) {
+			if err := ctx.Err(); err != nil {
+				pool.releaseNRGBA(result)
+				return nil, err
+			}
+			return result, nil
+		}
 		renderRows := func(start, end int) error {
 			for y := start; y < end; y++ {
 				if y&63 == 0 {

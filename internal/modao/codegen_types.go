@@ -270,24 +270,18 @@ type rgbaColor struct {
 }
 
 var (
-	reHex6 = regexp.MustCompile(`^#([0-9a-fA-F]{6})$`)
-	reHex8 = regexp.MustCompile(`^#([0-9a-fA-F]{8})$`)
 	reRGBA = regexp.MustCompile(`^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$`)
 )
 
 func parseColorString(s string) (rgbaColor, bool) {
 	s = strings.TrimSpace(s)
-	if m := reHex6.FindStringSubmatch(s); m != nil {
-		v, err := strconv.ParseUint(m[1], 16, 32)
+	if (len(s) == 7 || len(s) == 9) && s[0] == '#' {
+		v, err := strconv.ParseUint(s[1:], 16, 32)
 		if err != nil {
 			return rgbaColor{}, false
 		}
-		return rgbaColor{R: int((v >> 16) & 0xff), G: int((v >> 8) & 0xff), B: int(v & 0xff), A: 1}, true
-	}
-	if m := reHex8.FindStringSubmatch(s); m != nil {
-		v, err := strconv.ParseUint(m[1], 16, 32)
-		if err != nil {
-			return rgbaColor{}, false
+		if len(s) == 7 {
+			v = v<<8 | 255
 		}
 		return rgbaColor{
 			R: int((v >> 24) & 0xff),
@@ -321,11 +315,9 @@ func parseColorString(s string) (rgbaColor, bool) {
 }
 
 func (c rgbaColor) hex6() string {
-	return fmt.Sprintf("#%02X%02X%02X", clamp255(c.R), clamp255(c.G), clamp255(c.B))
-}
-
-func (c rgbaColor) hex6Lower() string {
-	return fmt.Sprintf("#%02x%02x%02x", clamp255(c.R), clamp255(c.G), clamp255(c.B))
+	const digits = "0123456789ABCDEF"
+	r, g, b := clamp255(c.R), clamp255(c.G), clamp255(c.B)
+	return string([]byte{'#', digits[r>>4], digits[r&15], digits[g>>4], digits[g&15], digits[b>>4], digits[b&15]})
 }
 
 func (c rgbaColor) css() string {
@@ -367,6 +359,9 @@ func fmtCodeNum(v float64) string {
 	r := round2(v)
 	if r == 0 {
 		return "0"
+	}
+	if r >= -1e9 && r <= 1e9 && r == math.Trunc(r) {
+		return strconv.Itoa(int(r))
 	}
 	return strconv.FormatFloat(r, 'f', -1, 64)
 }
@@ -437,13 +432,15 @@ func indentLines(s string, spaces int) string {
 		return s
 	}
 	pad := strings.Repeat(" ", spaces)
-	lines := strings.Split(s, "\n")
-	for i, l := range lines {
-		if l != "" {
-			lines[i] = pad + l
+	var out strings.Builder
+	out.Grow(len(s) + (strings.Count(s, "\n")+1)*spaces)
+	for line := range strings.SplitAfterSeq(s, "\n") {
+		if line != "" && line != "\n" {
+			out.WriteString(pad)
 		}
+		out.WriteString(line)
 	}
-	return strings.Join(lines, "\n")
+	return out.String()
 }
 
 func escapeQuotedString(s string) string {
@@ -451,8 +448,8 @@ func escapeQuotedString(s string) string {
 	return string(b)
 }
 
-func escapeDartString(s string) string {
-	r := strings.NewReplacer(
+var (
+	dartEscaper = strings.NewReplacer(
 		`\`, `\\`,
 		`'`, `\'`,
 		`$`, `\$`,
@@ -460,22 +457,14 @@ func escapeDartString(s string) string {
 		"\r", `\r`,
 		"\t", `\t`,
 	)
-	return "'" + r.Replace(s) + "'"
-}
-
-func escapeSwiftString(s string) string {
-	r := strings.NewReplacer(
+	swiftEscaper = strings.NewReplacer(
 		`\`, `\\`,
 		`"`, `\"`,
 		"\n", `\n`,
 		"\r", `\r`,
 		"\t", `\t`,
 	)
-	return `"` + r.Replace(s) + `"`
-}
-
-func escapeKotlinString(s string) string {
-	r := strings.NewReplacer(
+	kotlinEscaper = strings.NewReplacer(
 		`\`, `\\`,
 		`"`, `\"`,
 		`$`, `\$`,
@@ -483,7 +472,18 @@ func escapeKotlinString(s string) string {
 		"\r", `\r`,
 		"\t", `\t`,
 	)
-	return `"` + r.Replace(s) + `"`
+)
+
+func escapeDartString(s string) string {
+	return "'" + dartEscaper.Replace(s) + "'"
+}
+
+func escapeSwiftString(s string) string {
+	return `"` + swiftEscaper.Replace(s) + `"`
+}
+
+func escapeKotlinString(s string) string {
+	return `"` + kotlinEscaper.Replace(s) + `"`
 }
 
 func parseRadiusValues(radius string) (tl, tr, br, bl float64, uniform bool, ok bool) {

@@ -150,6 +150,7 @@ func glyphEdgesAnisotropic(outline tfont.GlyphOutline, origin pathPoint, scaleX,
 }
 
 type glyphSampling struct {
+	batch         *glyphBatch
 	quantizePaint bool
 	grid          int
 	levels        int // 独立分块切图用 8 位定点，画板内用归一化的 8 位通道。
@@ -219,21 +220,32 @@ func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) er
 			rows[i] = append(rows[i], crossing{x, cmp.Compare(e.y1, e.y0)})
 		}
 	}
-	for row, xs := range rows {
-		slices.SortFunc(xs, func(a, b crossing) int { return cmp.Compare(a.x, b.x) })
-		offset := [...]float64{0.375, 0.875, 0.125, 0.625}[row%4]
-		if sampling.regular {
-			offset = .5
-		}
-		wind := 0
-		base := row / ySamples * mask.Stride
-		for i := 0; i+1 < len(xs); i++ {
-			wind += xs[i].delta
-			if wind == 0 {
-				continue
+	spans := newCoverageSpans(mask.Rect.Dy())
+	if spans.data != nil {
+		for row, xs := range rows {
+			if row%ySamples == 0 {
+				spans.begin(row / ySamples)
 			}
-			lo := max(0, int(math.Ceil(xs[i].x*float64(xSamples)-offset)))
-			hi := min(mask.Rect.Dx()*xSamples, int(math.Ceil(xs[i+1].x*float64(xSamples)-offset)))
+			for lo, hi := range glyphIntervals(xs, row, xSamples, mask.Rect.Dx(), sampling.regular) {
+				spans.add(float64(lo)/float64(xSamples), float64(hi)/float64(xSamples))
+			}
+		}
+		if batch := sampling.batch; batch != nil {
+			spans.begin(spans.rows)
+			batch.add(mask.Rect, spans, float64(sampling.levels)/float64(ySamples))
+			return nil
+		}
+		if spans.rasterize(mask, float64(sampling.levels)/float64(ySamples)) {
+			return nil
+		}
+	}
+	if sampling.batch != nil {
+		sampling.batch.failed = true
+		return nil
+	}
+	for row, xs := range rows {
+		base := row / ySamples * mask.Stride
+		for lo, hi := range glyphIntervals(xs, row, xSamples, mask.Rect.Dx(), sampling.regular) {
 			for j := lo; j < hi; j++ {
 				mask.Pix[base+j/xSamples]++
 			}
@@ -244,4 +256,26 @@ func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) er
 		mask.Pix[i] = byte(min(255, (int(v)*sampling.levels+count/2)/count))
 	}
 	return nil
+}
+
+func glyphIntervals(xs []crossing, row, xSamples, width int, regular bool) func(func(int, int) bool) {
+	return func(yield func(int, int) bool) {
+		slices.SortFunc(xs, func(a, b crossing) int { return cmp.Compare(a.x, b.x) })
+		offset := [...]float64{0.375, 0.875, 0.125, 0.625}[row%4]
+		if regular {
+			offset = .5
+		}
+		wind := 0
+		for i := 0; i+1 < len(xs); i++ {
+			wind += xs[i].delta
+			if wind == 0 {
+				continue
+			}
+			lo := max(0, int(math.Ceil(xs[i].x*float64(xSamples)-offset)))
+			hi := min(width*xSamples, int(math.Ceil(xs[i+1].x*float64(xSamples)-offset)))
+			if hi > lo && !yield(lo, hi) {
+				return
+			}
+		}
+	}
 }

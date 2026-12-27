@@ -1,10 +1,51 @@
 package modao
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 )
+
+// 常驻服务中只保留最近一次无外部切图的成功转换。数据和选项必须逐项一致，
+// 不能按图层 ID 或输入切片地址复用，调用方也可能在返回后修改结果。
+type conversionSnapshot struct {
+	data   []byte
+	opts   CodegenOptions
+	result *ConvertResult
+}
+
+var lastConversion atomic.Pointer[conversionSnapshot]
+
+func (r *ConvertResult) clone() *ConvertResult {
+	c := *r
+	c.Files = slices.Clone(r.Files)
+	c.Layers = slices.Clone(r.Layers)
+	c.Components = slices.Clone(r.Components)
+	c.Assets = slices.Clone(r.Assets)
+	c.Tokens.Colors = slices.Clone(r.Tokens.Colors)
+	c.Tokens.Spacing = slices.Clone(r.Tokens.Spacing)
+	c.Tokens.Typography = slices.Clone(r.Tokens.Typography)
+	c.Tokens.Radii = slices.Clone(r.Tokens.Radii)
+	c.Tokens.Variables = maps.Clone(r.Tokens.Variables)
+	c.Palette.Colors = slices.Clone(r.Palette.Colors)
+	c.Palette.Gradients = slices.Clone(r.Palette.Gradients)
+	c.Diagnostics = slices.Clone(r.Diagnostics)
+	c.BinaryFiles = maps.Clone(r.BinaryFiles)
+	if r.Project != nil {
+		project := *r.Project
+		if project.Dependencies != nil {
+			deps := *project.Dependencies
+			project.Dependencies = &deps
+		}
+		c.Project = &project
+	}
+	return &c
+}
 
 // ConvertDesign converts any supported Modao (design-spec.json / dsl.json) or
 // Figma REST JSON input into code for any of the 12 supported targets.
@@ -17,6 +58,13 @@ func ConvertDesign(ctx context.Context, data []byte, opts CodegenOptions) (*Conv
 		return nil, err
 	}
 	opts.Target = target
+	cacheable := len(data) <= MaxHTTPConvertBytes && len(opts.Assets) == 0
+	if cacheable {
+		opts.Assets = nil
+		if prev := lastConversion.Load(); prev != nil && bytes.Equal(data, prev.data) && reflect.DeepEqual(opts, prev.opts) {
+			return prev.result.clone(), nil
+		}
+	}
 
 	roots, _, inputDiag, err := ParseDesignInput(data)
 	if err != nil {
@@ -29,7 +77,18 @@ func ConvertDesign(ctx context.Context, data []byte, opts CodegenOptions) (*Conv
 		}
 		roots = []*SpecNode{found}
 	}
-	return ConvertSpecNodes(ctx, roots, inputDiag, opts)
+	res, err := ConvertSpecNodes(ctx, roots, inputDiag, opts)
+	if err != nil {
+		return nil, err
+	}
+	if cacheable && len(res.BinaryFiles) == 0 && len(res.Layers) <= MaxConvertLayers && len(res.Code)+len(res.CSS)+len(res.TextStyles) <= 8<<20 {
+		if opts.TailwindV4 != nil {
+			v4 := *opts.TailwindV4
+			opts.TailwindV4 = &v4
+		}
+		lastConversion.Store(&conversionSnapshot{data: bytes.Clone(data), opts: opts, result: res.clone()})
+	}
+	return res, nil
 }
 
 func selectSingleLayer(roots []*SpecNode, id string) (*SpecNode, error) {
@@ -78,22 +137,7 @@ func ConvertSpecNodes(ctx context.Context, roots []*SpecNode, inputDiag []string
 		return nil, fmt.Errorf("请至少提供一个可见图层")
 	}
 
-	meta := extractInspectMetadata(roots, inputDiag)
-	convDiag := collectConvertDiagnostics(roots, opts)
-	diagnostics := append([]string(nil), meta.Diagnostics...)
-	diagSeen := map[string]bool{}
-	for _, d := range diagnostics {
-		diagSeen[d] = true
-	}
-	for _, d := range convDiag {
-		if !diagSeen[d] {
-			diagSeen[d] = true
-			diagnostics = append(diagnostics, d)
-		}
-	}
-	if diagnostics == nil {
-		diagnostics = []string{}
-	}
+	meta := extractInspectMetadata(roots, inputDiag, &opts)
 
 	res := &ConvertResult{
 		Target:      target,
@@ -103,8 +147,7 @@ func ConvertSpecNodes(ctx context.Context, roots []*SpecNode, inputDiag []string
 		Assets:      meta.Assets,
 		Tokens:      meta.Tokens,
 		Palette:     meta.Palette,
-		Diagnostics: diagnostics,
-		BinaryFiles: map[string][]byte{},
+		Diagnostics: meta.Diagnostics,
 	}
 
 	switch target {

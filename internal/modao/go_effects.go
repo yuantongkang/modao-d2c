@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/draw"
 	"math"
 )
 
@@ -108,6 +107,9 @@ func applyGoBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, e
 	if dst.Rect.Min != (image.Point{}) || mask.Bounds() != dst.Bounds() || mask.Rect.Min != (image.Point{}) {
 		return errors.New("背景遮罩必须与画布同尺寸且零原点")
 	}
+	if mask.Stride < mask.Rect.Dx() || len(mask.Pix) < (mask.Rect.Dy()-1)*mask.Stride+mask.Rect.Dx() {
+		return errors.New("背景遮罩缓冲被截断")
+	}
 	if !effectFinite(scale) || scale <= 0 || scale > 1024 {
 		return errors.New("渲染倍率必须是有限正数")
 	}
@@ -132,23 +134,31 @@ func applyGoBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, e
 		if !effectFinite(saturation) || saturation < -1 {
 			return fmt.Errorf("效果 %d：饱和度调整无效", index)
 		}
-		blurred, err := blurPremultipliedGaussian(ctx, dst, sigma, gaussianBackground)
-		if err != nil {
+		if emptyBackdropMask(mask) {
+			continue
+		}
+		if err := applyGaussianBackdrop(ctx, dst, mask, sigma, saturation); err != nil {
 			return fmt.Errorf("效果 %d：%w", index, err)
-		}
-		if math.Abs(saturation) > effectColorTolerance {
-			if err := adjustBlurSaturation(ctx, blurred, mask, saturation); err != nil {
-				releaseNRGBA(blurred)
-				return fmt.Errorf("效果 %d：%w", index, err)
-			}
-		}
-		err = compositeBackdrop(ctx, dst, blurred, mask)
-		releaseNRGBA(blurred)
-		if err != nil {
-			return err
 		}
 	}
 	return nil
+}
+
+func applyGaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, sigma, saturation float64) error {
+	if gpuGaussianBackdrop(dst, mask, sigma, saturation) {
+		return ctx.Err()
+	}
+	blurred, err := blurPremultipliedGaussian(ctx, dst, sigma, gaussianBackground)
+	if err != nil {
+		return err
+	}
+	defer releaseNRGBA(blurred)
+	if math.Abs(saturation) > effectColorTolerance {
+		if err := adjustBlurSaturation(ctx, blurred, mask, saturation); err != nil {
+			return err
+		}
+	}
+	return compositeBackdrop(ctx, dst, blurred, mask)
 }
 
 // Kiwi 效果中的饱和度字段使用百分数（如 20 表示 +20%），而底层滤镜接口使用归一化值。
@@ -223,7 +233,10 @@ func blurEffectLayer(ctx context.Context, img *image.NRGBA, sigma float64) (*ima
 		return nil, fmt.Errorf("%w：模糊画布面积超出限制", ErrGoRenderUnsupported)
 	}
 	expanded := image.NewNRGBA(bounds)
-	draw.Draw(expanded, img.Bounds(), img, img.Bounds().Min, draw.Src)
+	copyPass := pixelParams{op: pixelComposite, flags: pixelReplace}
+	if !copyPass.submit(colorPlane(expanded, img.Rect), colorPlane(img, img.Rect), pixelPlane{}) {
+		copyNRGBARect(expanded, img, img.Rect, img.Rect.Min)
+	}
 	return blurPremultiplied(ctx, expanded, sigma)
 }
 
@@ -298,7 +311,7 @@ func applyEffectShadow(ctx context.Context, target *image.NRGBA, effect KiwiEffe
 				blendNRGBA(output, x, y, red, green, blue, shade)
 			}
 		}
-		draw.Draw(output, targetBounds, target, targetBounds.Min, draw.Over)
+		compositePixels(output, target, targetBounds)
 		*target = *output
 		return nil
 	}
@@ -368,6 +381,9 @@ func validateEffectColor(value *KiwiColor) error {
 func effectAlphaMask(img *image.NRGBA) *image.Alpha {
 	bounds := img.Bounds()
 	mask := image.NewAlpha(bounds)
+	if gpuExtractMask(mask, img, false) {
+		return mask
+	}
 	for row := bounds.Min.Y; row < bounds.Max.Y; row++ {
 		for column := bounds.Min.X; column < bounds.Max.X; column++ {
 			mask.Pix[mask.PixOffset(column, row)] = img.Pix[img.PixOffset(column, row)+3]
@@ -486,6 +502,18 @@ func effectMorphology(ctx context.Context, mask *image.Alpha, radius int, dilate
 	bounds := mask.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	radius = min(radius, max(width, height))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if result := gpuMorphology(mask, radius, dilate); result != nil {
+		return result, ctx.Err()
+	}
+	return effectMorphologyCPU(ctx, mask, radius, dilate)
+}
+
+func effectMorphologyCPU(ctx context.Context, mask *image.Alpha, radius int, dilate bool) (*image.Alpha, error) {
+	bounds := mask.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
 	source := make([]float64, width*height)
 	for row := 0; row < height; row++ {
 		for column := 0; column < width; column++ {
@@ -777,6 +805,14 @@ func adjustBlurSaturation(ctx context.Context, img *image.NRGBA, mask *image.Alp
 func adjustForegroundSaturation(ctx context.Context, img *image.NRGBA, saturation float64) error {
 	if !effectFinite(saturation) || saturation < -1 {
 		return errors.New("饱和度调整无效")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p := pixelParams{op: pixelFilter, mode: 1}
+	p.extra[0] = float32(saturation)
+	if !img.Rect.Empty() && saturation <= 8 && p.submit(colorPlane(img, img.Rect), pixelPlane{}, pixelPlane{}) {
+		return ctx.Err()
 	}
 	factor := 1 + saturation
 	bounds := img.Bounds()

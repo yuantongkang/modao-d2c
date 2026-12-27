@@ -280,6 +280,66 @@ func TestTextPaintOpacityDoesNotMultiplyAlphaTwice(t *testing.T) {
 	}
 }
 
+func TestTextEmojiFallback(t *testing.T) {
+	for _, line := range []string{"图层 123 / Hello…", "文档，已保存。"} {
+		if needsEmojiFont([]rune(line), []string{"PingFang SC"}) {
+			t.Fatal("已覆盖的普通文案重复加载表情字体")
+		}
+	}
+	for _, line := range []string{"你好🙂", "1️⃣", "♥️", "👨‍👩‍👧"} {
+		if !needsEmojiFont([]rune(line), nil) {
+			t.Fatalf("遗漏表情序列 %q", line)
+		}
+	}
+	if !needsEmojiFont([]rune("123"), []string{"Apple Color Emoji"}) {
+		t.Fatal("显式指定的表情字体被忽略")
+	}
+}
+
+func TestTextMediumColorEmoji(t *testing.T) {
+	if _, err := os.Stat("/System/Library/Fonts/Apple Color Emoji.ttc"); err != nil {
+		t.Skip("本机没有 Apple Color Emoji 字体集合")
+	}
+	scene := testTextScene(t, 2)
+	name := KiwiFontName{Family: "Go", Style: "Medium"}
+	node := &KiwiNode{Type: "TEXT", Size: &KiwiVec2{X: 80, Y: 22}, TextAutoResize: "HEIGHT", FontSize: 20, FontName: &name,
+		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{A: 1}}},
+		TextData:   &KiwiTextData{Characters: "👋Go", FontMetaData: []KiwiFontMetaData{{Key: name, FontWeight: 500}}}}
+	img, err := scene.renderText(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scene.pool.releaseNRGBA(img)
+	var ink image.Rectangle
+	for y := range img.Rect.Dy() {
+		for x := range img.Rect.Dx() {
+			c := img.NRGBAAt(x, y)
+			if c.A > 32 && c.R > c.B {
+				ink = ink.Union(image.Rect(x, y, x+1, y+1))
+			}
+		}
+	}
+	if ink.Dx() < 20 || ink.Dy() < 20 || ink.Min.Y <= 0 || ink.Max.Y >= img.Rect.Max.Y {
+		t.Fatalf("Medium 正文中的彩色表情缺失或被裁切，范围 %v", ink)
+	}
+}
+
+func TestTextCollectionFallback(t *testing.T) {
+	scene := testTextScene(t, 1)
+	path := scene.fonts.paths["Go"]
+	if !collectionMayCover(path, map[rune]bool{'A': true}) || collectionMayCover(path, map[rune]bool{'👋': true}) {
+		t.Fatal("字体字符表未正确识别已覆盖和缺失的字符")
+	}
+	faces, err := scene.fonts.cachedFamilyFaces(path, "go", 400, "Regular")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := missingGlyphs(faces, []rune("A\n👋👋"), false)
+	if len(missing) != 1 || !missing['👋'] {
+		t.Fatalf("缺字集合有误 %v", missing)
+	}
+}
+
 func TestTextFontCacheReusesParsedFiles(t *testing.T) {
 	scene := testTextScene(t, 1)
 	first, err := scene.fonts.cachedTextFaces(scene.fonts.paths["Go"], 400, "Regular")

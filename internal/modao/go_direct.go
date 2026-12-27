@@ -106,37 +106,14 @@ func canDirectSolidFrame(scene *kiwiScene, child *KiwiNode, children []*KiwiNode
 }
 
 // drawDirectSolidNode 将纯色矩形或圆角矩形按解析扫描行直接合成到 dst，零离屏画布与零蒙版分配。
-func drawDirectSolidNode(scene *kiwiScene, dst *image.NRGBA, node *KiwiNode, origin image.Point, clip image.Rectangle, canExpand bool) (image.Rectangle, bool, error) {
-	width, height := node.Size.X*scene.scale, node.Size.Y*scene.scale
-	if math.Abs(width-math.Round(width)) < 1e-4 {
-		width = math.Round(width)
-	}
-	if math.Abs(height-math.Round(height)) < 1e-4 {
-		height = math.Round(height)
-	}
-	limit := maxRasterPixels
-	if node.Type == "FRAME" {
-		limit = 24 << 20
-	}
-	if !isFinitePositive(width) || !isFinitePositive(height) || max(width, height) > 32768 || math.Ceil(width)*math.Ceil(height) > float64(limit) {
+func drawDirectSolidNode(scene *kiwiScene, dst *image.NRGBA, node *KiwiNode, origin image.Point, clip image.Rectangle, canExpand bool, batch *canvasBatch) (image.Rectangle, bool, error) {
+	width, height, err := shapeDimensions(node, scene.scale)
+	if err != nil {
 		return image.Rectangle{}, false, nil
 	}
-	rx := min(node.CornerRadius*scene.scale, width/2, height/2)
-	if math.IsNaN(rx) || rx < 0 {
+	radii, err := shapeCorners(node, scene.scale, width, height)
+	if err != nil {
 		return image.Rectangle{}, false, nil
-	}
-	radii := [4]float64{rx, rx, rx, rx}
-	if node.CornerIndependent || node.CornerToolIndependent {
-		radii = [4]float64{}
-	}
-	for index, has := range []bool{node.HasCornerTopLeft, node.HasCornerTopRight, node.HasCornerBottomLeft, node.HasCornerBottomRight} {
-		if has {
-			value := [4]float64{node.CornerTopLeft, node.CornerTopRight, node.CornerBottomLeft, node.CornerBottomRight}[index]
-			if !paintFinite(value) || value < 0 {
-				return image.Rectangle{}, false, nil
-			}
-			radii[index] = min(value*scene.scale, width/2, height/2)
-		}
 	}
 	paints := node.FillPaints
 	if len(paints) == 0 {
@@ -167,6 +144,7 @@ func drawDirectSolidNode(scene *kiwiScene, dst *image.NRGBA, node *KiwiNode, ori
 	if canExpand {
 		union := dst.Rect.Union(nodeRect)
 		if union != dst.Rect {
+			batch.flush()
 			if union.Dx() > 32768 || union.Dy() > 32768 || union.Dx()*union.Dy() > maxRasterPixels {
 				return image.Rectangle{}, false, nil
 			}
@@ -189,6 +167,13 @@ func drawDirectSolidNode(scene *kiwiScene, dst *image.NRGBA, node *KiwiNode, ori
 	}
 
 	fillR, fillG, fillB := source.color.R, source.color.G, source.color.B
+	p := shapeParams(width, height, radii)
+	p.x[2], p.x[3] = float32(area.Min.X-origin.X), float32(area.Min.Y-origin.Y)
+	p.extra[3] = float32(totalOpacity)
+	p.color = packedColor(source.color)
+	if batch.enqueue(p, area, pixelPlane{}) || p.submit(colorPlane(dst, area), pixelPlane{}, pixelPlane{}) {
+		return nodeRect, true, nil
+	}
 	var alphaLUT [256]byte
 	for c := range alphaLUT {
 		alphaLUT[c] = paintClampByte(float64(c) * totalOpacity)

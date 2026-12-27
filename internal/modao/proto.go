@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/draw"
-	"image/png"
 	"io"
 	"math"
 	"net/http"
@@ -23,8 +21,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	xdraw "golang.org/x/image/draw"
 )
 
 // PrototypePage describes one renderable canvas in a Modao prototype.
@@ -653,10 +649,11 @@ func (p *Prototype) Render(ctx context.Context, id, path string, scale float64) 
 		}
 		imageArea += item.area
 	}
-	draw.Src.Draw(dst, dst.Bounds(), image.NewUniform(color.NRGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{})
+	background := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 	if fill := protoBackgroundFill(p.nodes[page.ID]); fill != nil {
-		draw.Src.Draw(dst, dst.Bounds(), image.NewUniform(*fill), image.Point{})
+		background = *fill
 	}
+	fillRenderRect(dst, dst.Rect, background, true)
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -679,7 +676,7 @@ func (p *Prototype) Render(ctx context.Context, id, path string, scale float64) 
 			if item.hasImageBox {
 				drawProtoImageBox(dst, rect, img, item, scale)
 			} else {
-				xdraw.BiLinear.Scale(dst, rect, img, img.Bounds(), xdraw.Over, nil)
+				scaleRenderImage(dst, rect, img, img.Bounds(), false)
 			}
 		case protoDrawSolid:
 			if str(item.node, "icP") != "" {
@@ -706,7 +703,7 @@ func (p *Prototype) Render(ctx context.Context, id, path string, scale float64) 
 			if item.gradient != nil || radius > 0 {
 				item.drawShape(dst, rect, radius)
 			} else {
-				draw.Draw(dst, rect, image.NewUniform(item.fill), image.Point{}, draw.Over)
+				fillRenderRect(dst, rect, item.fill, false)
 			}
 			if item.hasBorder {
 				drawProtoBorder(dst, rect, radius, item.borderColor, item.borderWidth*scale)
@@ -733,7 +730,7 @@ func (p *Prototype) Render(ctx context.Context, id, path string, scale float64) 
 	}
 	tmp := f.Name()
 	_ = f.Chmod(0o600)
-	encErr := png.Encode(f, dst)
+	encErr := encodeScenePNG(ctx, f, dst)
 	closeErr := f.Close()
 	if err := errors.Join(encErr, closeErr); err != nil {
 		_ = os.Remove(tmp)
@@ -909,11 +906,7 @@ func drawProtoImageBox(dst *image.NRGBA, rect image.Rectangle, img image.Image, 
 	if src.Empty() {
 		return
 	}
-	dstSub, _ := dst.SubImage(clip).(*image.NRGBA)
-	if dstSub == nil {
-		return
-	}
-	xdraw.BiLinear.Scale(dstSub, clip, img, src, xdraw.Over, nil)
+	scaleRenderImage(dst, clip, img, src, false)
 }
 
 func (p *Prototype) drawItems(canvasID string) []protoDrawItem {
@@ -1124,7 +1117,7 @@ func (p *Prototype) loadProtoImage(ctx context.Context, raw string) (image.Image
 	if int64(cfg.Width)*int64(cfg.Height) > maxPrototypeImagePixels {
 		return nil, fmt.Errorf("原型图片像素面积超过限制：%dx%d", cfg.Width, cfg.Height)
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, err := decodeRenderBitmap(data)
 	if err != nil {
 		return nil, fmt.Errorf("解码原型图片失败：%w", err)
 	}

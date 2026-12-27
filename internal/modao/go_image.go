@@ -102,21 +102,20 @@ func (cache *goImageCache) mipmap(ctx context.Context, source *image.NRGBA, rati
 		return layers[level-1], nil
 	}
 	var current *image.RGBA
-	var tempBase *image.RGBA
 	if len(layers) > 0 {
 		current = layers[len(layers)-1]
-	} else {
-		tempBase = allocRGBA(source.Rect.Sub(source.Rect.Min))
-		defer releaseRGBA(tempBase)
-		premulNRGBAToRGBA(tempBase, source)
-		current = tempBase
 	}
-	for i := len(layers); i < level && min(current.Rect.Dx(), current.Rect.Dy()) >= 2; i++ {
+	for i := len(layers); i < level; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		next := blurResize(current, current.Rect.Dx()/2, current.Rect.Dy()/2, nil)
-		current = next
+		if current == nil {
+			current = firstImageMip(source)
+		} else if min(current.Rect.Dx(), current.Rect.Dy()) >= 2 {
+			current = blurResize(current, current.Rect.Dx()/2, current.Rect.Dy()/2, nil)
+		} else {
+			break
+		}
 		area := int64(current.Rect.Dx()) * int64(current.Rect.Dy())
 		if cacheable && i == len(layers) && cache.area+area <= cache.pixelLimit() {
 			layers = append(layers, current)
@@ -124,7 +123,22 @@ func (cache *goImageCache) mipmap(ctx context.Context, source *image.NRGBA, rati
 			cache.area += area
 		}
 	}
-	return current, nil
+	return current, ctx.Err()
+}
+
+func firstImageMip(source *image.NRGBA) *image.RGBA {
+	w, h := source.Rect.Dx(), source.Rect.Dy()
+	// 奇数边的纹理采样中心随位置变化，沿用双线性采样。
+	if w%2 == 0 && h%2 == 0 && w*h <= maxRasterPixels && activeGoGPU() != nil {
+		mip := image.NewRGBA(image.Rect(0, 0, w/2, h/2))
+		if gpuImageResample(source, mip.Pix, w/2, h/2, gpuImageMipmap) {
+			return mip
+		}
+	}
+	base := allocRGBA(source.Rect.Sub(source.Rect.Min))
+	defer releaseRGBA(base)
+	premulNRGBAToRGBA(base, source)
+	return blurResize(base, w/2, h/2, nil)
 }
 
 // premulNRGBAToRGBA 将非预乘 NRGBA 快速转换为预乘 RGBA，避免 stddraw.Draw 的通用路径开销。
@@ -224,6 +238,9 @@ func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint Kiw
 	if paint.PaintFilter != nil {
 		applyGoPaintFilter(layer, *paint.PaintFilter)
 	}
+	if gpuOpacity(layer, mask, opacity, true) {
+		return layer, ctx.Err()
+	}
 	if opacity == 1 && mask.Opaque() && layer.Opaque() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -250,45 +267,49 @@ func (scene *kiwiScene) imageFill(ctx context.Context, node *KiwiNode, paint Kiw
 	return layer, nil
 }
 
-// prefetchImages 并行预解码当前子树已缓存的嵌入图片，充分利用多核 CPU 缩短冷启动解码耗时。
-func (scene *kiwiScene) prefetchImages(ctx context.Context) {
-	if len(scene.imagePaths) <= 1 {
-		return
-	}
-	type item struct {
-		hash string
-		path string
-	}
-	items := make([]item, 0, len(scene.imagePaths))
-	for h, p := range scene.imagePaths {
-		if p != "" {
-			items = append(items, item{hash: h, path: p})
-		}
-	}
-	if len(items) <= 1 {
-		return
-	}
-	_ = parallelRanges(len(items), func(start, end int) error {
-		for _, it := range items[start:end] {
-			if ctx.Err() != nil {
-				return nil
-			}
-			cacheKey := "hash:" + it.hash
-			if _, ok := scene.imageCache().get(cacheKey); ok {
-				continue
-			}
-			encoded, err := securefs.ReadPrivateFile(it.path, goMaxEncodedImageBytes)
-			if err != nil {
-				continue
-			}
-			decoded, err := decodeSharedImage(ctx, "blob:"+SHA256Bytes(encoded), encoded)
-			if err != nil {
-				continue
-			}
-			scene.imageCache().put(cacheKey, decoded)
-		}
+// 图片解码和图层绘制并行。首次使用某张图片时，渲染线程只等待该图片，
+// 若后台还未开始则直接接手。场景退出时收回全部任务，包括取消和出错路径。
+func (scene *kiwiScene) prefetchImages(ctx context.Context) func() {
+	if len(scene.imagePaths) == 0 {
 		return nil
+	}
+	cache := scene.imageCache()
+	loads := make(map[string]func(), len(scene.imagePaths))
+	jobs := make([]func(), 0, len(scene.imagePaths))
+	for hash, path := range scene.imagePaths {
+		if path == "" {
+			continue
+		}
+		key := "hash:" + hash
+		if _, ok := cache.get(key); ok {
+			continue
+		}
+		load := sync.OnceFunc(func() {
+			if ctx.Err() == nil {
+				// 缺失或解码失败时由实际引用该图片的图层重试并返回错误。
+				_, _ = cache.loadFile(ctx, hash, path)
+			}
+		})
+		loads[hash] = load
+		jobs = append(jobs, load)
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	scene.imageLoads = loads
+	var group sync.WaitGroup
+	group.Go(func() {
+		_ = parallelRanges(len(jobs), func(start, end int) error {
+			for _, load := range jobs[start:end] {
+				load()
+			}
+			return nil
+		})
 	})
+	return func() {
+		group.Wait()
+		scene.imageLoads = nil
+	}
 }
 
 func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*image.NRGBA, error) {
@@ -316,6 +337,12 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 		return nil, errors.New("图片哈希格式无效")
 	}
 	cacheKey := "hash:" + hash
+	if load := scene.imageLoads[hash]; load != nil {
+		load()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if cached, ok := scene.imageCache().get(cacheKey); ok {
 		return cached, nil
 	}
@@ -326,6 +353,10 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 	if path == "" {
 		return nil, fmt.Errorf("图片资源未缓存或下载失败：%s", hash)
 	}
+	return scene.imageCache().loadFile(ctx, hash, path)
+}
+
+func (cache *goImageCache) loadFile(ctx context.Context, hash, path string) (*image.NRGBA, error) {
 	encoded, err := securefs.ReadPrivateFile(path, goMaxEncodedImageBytes)
 	if err != nil {
 		return nil, fmt.Errorf("读取图片资源 %s：%w", hash, err)
@@ -334,7 +365,7 @@ func (scene *kiwiScene) loadGoImage(ctx context.Context, paint KiwiPaint) (*imag
 	if err != nil {
 		return nil, fmt.Errorf("解码图片资源 %s：%w", hash, err)
 	}
-	scene.imageCache().put(cacheKey, decoded)
+	cache.put("hash:"+hash, decoded)
 	return decoded, nil
 }
 
@@ -376,7 +407,9 @@ func decodeGoImage(ctx context.Context, encoded []byte) (*image.NRGBA, error) {
 	}
 	var source image.Image
 	switch format {
-	case "png", "jpeg", "gif":
+	case "png":
+		source, err = decodeRenderBitmap(encoded)
+	case "jpeg", "gif":
 		source, format, err = image.Decode(bytes.NewReader(encoded))
 	case "webp":
 		source, err = webp.Decode(bytes.NewReader(encoded))
@@ -392,9 +425,19 @@ func decodeGoImage(ctx context.Context, encoded []byte) (*image.NRGBA, error) {
 	if pixels, ok := source.(*image.NRGBA); ok && pixels.Rect.Min == (image.Point{}) {
 		return pixels, ctx.Err()
 	}
-	pixels := image.NewNRGBA(image.Rect(0, 0, config.Width, config.Height))
+	return renderPixels(source), ctx.Err()
+}
+
+func renderPixels(source image.Image) *image.NRGBA {
+	if pixels, ok := source.(*image.NRGBA); ok {
+		return pixels
+	}
+	pixels := image.NewNRGBA(source.Bounds().Sub(source.Bounds().Min))
+	if gpuConvertImage(pixels, source) {
+		return pixels
+	}
 	stddraw.Draw(pixels, pixels.Bounds(), source, source.Bounds().Min, stddraw.Src)
-	return pixels, ctx.Err()
+	return pixels
 }
 
 func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA, width, height int, left, top float64, paint KiwiPaint) (*image.NRGBA, error) {
@@ -474,6 +517,21 @@ func (scene *kiwiScene) rasterizeImage(ctx context.Context, source *image.NRGBA,
 		if err != nil {
 			return nil, err
 		}
+	}
+	if texture == nil && rotation == 0 && !hasCropTransform && mode != "TILE" {
+		sampling := gpuImageStretch
+		switch mode {
+		case "FILL":
+			sampling = gpuImageFill
+		case "FIT":
+			sampling = gpuImageFit
+		}
+		if gpuImageResample(source, layer.Pix, width, height, sampling) {
+			return layer, ctx.Err()
+		}
+	}
+	if gpuTexture(layer, source, texture, mode, transform, cosine, sine, scale, left*scene.scale, top*scene.scale, tileWidth, tileHeight) {
+		return layer, ctx.Err()
 	}
 	// 共享纹理只读，各任务只写自己的行，保留原有采样顺序和精度。
 	rasterRows := func(start, end int) error {
@@ -627,7 +685,7 @@ func sampleGoImageBilinear(target, source *image.NRGBA, targetX, targetY int, so
 			}
 			sampleX := min(max(x0+xIndex, 0), source.Rect.Dx()-1)
 			sampleY := min(max(y0+yIndex, 0), source.Rect.Dy()-1)
-			offset := source.PixOffset(sampleX, sampleY)
+			offset := sampleY*source.Stride + sampleX*4
 			sampleAlpha := float64(source.Pix[offset+3]) / 255
 			weight := weightX * weightY
 			red += float64(source.Pix[offset]) * sampleAlpha * weight
@@ -647,6 +705,12 @@ func sampleGoImageBilinear(target, source *image.NRGBA, targetX, targetY int, so
 }
 
 func applyGoPaintFilter(target *image.NRGBA, filter KiwiPaintFilter) {
+	p := pixelParams{op: pixelFilter}
+	p.x = [4]float32{float32(math.Exp2(filter.Exposure)), float32(1 + filter.Contrast), float32(filter.Temperature * .15), float32(filter.Tint * .1)}
+	p.y = [4]float32{float32(filter.Shadows * .35), float32(filter.Highlights * .35), float32(filter.Vibrance), float32(filter.Hue / 2)}
+	if !target.Rect.Empty() && p.submit(colorPlane(target, target.Rect), pixelPlane{}, pixelPlane{}) {
+		return
+	}
 	for offset := 0; offset < len(target.Pix); offset += 4 {
 		if target.Pix[offset+3] == 0 {
 			continue

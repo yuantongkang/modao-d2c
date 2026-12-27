@@ -1,7 +1,6 @@
 package modao
 
 import (
-	"encoding/json"
 	"fmt"
 	"html"
 	"math"
@@ -154,7 +153,7 @@ func (g *richWebGen) renderNode(n, parent *SpecNode, parentFlow string, depth in
 	}
 	g.nodes++
 	indent := strings.Repeat("  ", depth)
-	var styles []string
+	styles := make([]string, 0, 16)
 	addStyle := func(k, v string) {
 		if v != "" {
 			styles = append(styles, k+": "+v)
@@ -369,11 +368,12 @@ func (g *richWebGen) renderNode(n, parent *SpecNode, parentFlow string, depth in
 
 	// Typography
 	if t := n.Text; t != nil {
-		var tStyles []string
+		tStyles := make([]string, 0, 10)
 		addT := func(k, v string) {
 			if v != "" {
-				styles = append(styles, k+": "+v)
-				tStyles = append(tStyles, k+": "+v)
+				decl := k + ": " + v
+				styles = append(styles, decl)
+				tStyles = append(tStyles, decl)
 			}
 		}
 		addT("white-space", "pre-wrap")
@@ -426,22 +426,90 @@ func (g *richWebGen) renderNode(n, parent *SpecNode, parentFlow string, depth in
 		}
 		g.textStyles = append(g.textStyles, "// "+truncateStr(t.Text, 40)+"\n"+strings.Join(tStyles, ";\n"))
 
-		body := html.EscapeString(t.Text)
-		if g.isJSX() {
-			q, _ := json.Marshal(t.Text)
-			body = "{" + string(q) + "}"
-		}
-		return g.emitElement(n, "div", indent, styles, body, "")
+		return g.emitElement(n, "div", indent, styles, g.textBody(t), "")
 	}
 
 	if len(kids) == 0 {
 		return g.emitElement(n, "div", indent, styles, "", "")
 	}
-	var childStrs []string
+	childStrs := make([]string, 0, len(kids))
 	for _, ch := range kids {
 		childStrs = append(childStrs, g.renderNode(ch, n, childFlow, depth+1, false))
 	}
 	return g.emitElement(n, "div", indent, styles, "\n"+strings.Join(childStrs, "\n")+"\n"+indent, "")
+}
+
+func webTextLiteral(s string, jsx bool) string {
+	if jsx {
+		return "{" + escapeQuotedString(s) + "}"
+	}
+	return html.EscapeString(s)
+}
+
+// 只输出片段相对父文本的变化，保持未覆盖的字体和排版继承。
+func (g *richWebGen) textBody(t *SpecText) string {
+	jsx := g.isJSX()
+	if len(t.Runs) == 0 {
+		return webTextLiteral(t.Text, jsx)
+	}
+	var out strings.Builder
+	consumed := 0
+	for _, run := range t.Runs {
+		if !strings.HasPrefix(t.Text[consumed:], run.Text) {
+			return webTextLiteral(t.Text, jsx)
+		}
+		consumed += len(run.Text)
+		var styles []string
+		add := func(prop, value string) {
+			if jsx {
+				styles = append(styles, cssPropToCamel(prop)+": "+escapeQuotedString(value))
+			} else {
+				styles = append(styles, prop+": "+value)
+			}
+		}
+		if run.Color != "" && run.Color != t.Color {
+			if _, ok := parseColorString(run.Color); ok {
+				add("color", run.Color)
+			}
+		}
+		if run.FontSize > 0 && run.FontSize != t.FontSize {
+			add("font-size", webPx(run.FontSize))
+		}
+		if run.FontWeight > 0 && run.FontWeight != t.FontWeight {
+			add("font-weight", fmtCodeNum(run.FontWeight))
+		}
+		if run.FontFamily != t.FontFamily && webFamily.MatchString(run.FontFamily) {
+			add("font-family", fmt.Sprintf("%q, sans-serif", run.FontFamily))
+		}
+		if run.Italic != t.Italic {
+			if run.Italic {
+				add("font-style", "italic")
+			} else {
+				add("font-style", "normal")
+			}
+		}
+		if run.Decoration != t.Decoration {
+			switch run.Decoration {
+			case "UNDERLINE":
+				add("text-decoration", "underline")
+			case "STRIKETHROUGH":
+				add("text-decoration", "line-through")
+			}
+		}
+		body := webTextLiteral(run.Text, jsx)
+		switch {
+		case len(styles) == 0:
+			out.WriteString(body)
+		case jsx:
+			fmt.Fprintf(&out, "<span style={{ %s }}>%s</span>", strings.Join(styles, ", "), body)
+		default:
+			fmt.Fprintf(&out, `<span style="%s">%s</span>`, html.EscapeString(strings.Join(styles, "; ")), body)
+		}
+	}
+	if consumed < len(t.Text) {
+		out.WriteString(webTextLiteral(t.Text[consumed:], jsx))
+	}
+	return out.String()
 }
 
 func (g *richWebGen) emitElement(n *SpecNode, tag, indent string, styles []string, inner, extraAttrs string) string {

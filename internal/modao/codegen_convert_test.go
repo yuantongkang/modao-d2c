@@ -3,9 +3,12 @@ package modao
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -46,6 +49,93 @@ const figmaSampleStatusJSON = `{
     }
   ]
 }`
+
+func TestConvertDesignSnapshotIsolation(t *testing.T) {
+	data := []byte(figmaSampleStatusJSON)
+	v4 := true
+	opts := CodegenOptions{Target: "react-tailwind", TailwindV4: &v4, TailwindPrefix: "tw-"}
+	convert := func(data []byte, opts CodegenOptions) *ConvertResult {
+		t.Helper()
+		res, err := ConvertDesign(t.Context(), data, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	first := convert(data, opts)
+	first.Layers[0].Name = "修改后的图层"
+	first.Tokens.Colors[0] = "修改后的颜色"
+	first.Tokens.Variables["--test"] = "#112233"
+	first.Palette.Colors[0].Hex = "#123456"
+	first.BinaryFiles["extra"] = []byte{1}
+	second := convert(data, opts)
+	if second.Layers[0].Name != "Status" || second.Tokens.Colors[0] == first.Tokens.Colors[0] || len(second.Tokens.Variables) != 0 || second.Palette.Colors[0].Hex == "#123456" || len(second.BinaryFiles) != 0 {
+		t.Fatal("上次调用的修改泄漏到下一次生成")
+	}
+	v4 = false
+	if got := convert(data, opts); !strings.Contains(second.Code, "tw:flex") || !strings.Contains(got.Code, "tw-flex") {
+		t.Fatal("Tailwind 版本变更后仍命中旧代码")
+	}
+	copy(data[bytes.Index(data, []byte("Available")):], "Different")
+	if got := convert(data, opts); !strings.Contains(got.Code, "Different") {
+		t.Fatal("原地编辑 JSON 后仍命中旧文本")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := ConvertDesign(ctx, data, opts); err != context.Canceled {
+		t.Fatalf("已取消的转换返回 %v", err)
+	}
+	opts.Assets = map[string][]byte{"1:2": {1, 2, 3}}
+	if got := convert(data, opts); len(got.BinaryFiles) != 1 {
+		t.Fatal("外部切图未生效")
+	}
+}
+
+func TestConvertDesignConcurrentTargets(t *testing.T) {
+	spec, data := buildBenchmarkSpec(2)
+	var wg sync.WaitGroup
+	for _, target := range CodegenTargets {
+		wg.Go(func() {
+			opts := CodegenOptions{Target: target}
+			want, err := ConvertSpecNodes(t.Context(), []*SpecNode{spec.Tree}, nil, opts)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for range 3 {
+				got, err := ConvertDesign(t.Context(), data, opts)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Errorf("%s 并发生成结果不一致，错误 %v", target, err)
+					return
+				}
+				got.Layers[0].Name = "此修改只应影响当前调用"
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestConvertMixedTypography(t *testing.T) {
+	node := &SpecNode{ID: "t", Type: "TEXT", Text: &SpecText{
+		Text: "A <B>!", FontWeight: 400, FontSize: 14,
+		Runs: []SpecTextRun{{Text: "A "}, {Text: "<B>", FontWeight: 550, Color: "#123456", Italic: true, Decoration: "UNDERLINE"}},
+	}}
+	for target, parts := range map[string][]string{
+		"html":           {"font-weight: 550", "#123456", "underline", "&lt;B&gt;</span>!"},
+		"react":          {"fontWeight: \"550\"", "fontStyle: \"italic\"", "</span>{\"!\"}"},
+		"react-tailwind": {"font-[550]", "text-[#123456]", "italic", "underline", "</span>{\"!\"}"},
+	} {
+		got, err := ConvertSpecNodes(t.Context(), []*SpecNode{node}, nil, CodegenOptions{Target: target})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range parts {
+			if !strings.Contains(got.Code, part) {
+				t.Errorf("%s 缺少 %q，得到 %s", target, part, got.Code)
+			}
+		}
+	}
+}
 
 func TestConvertDesignAll12Targets(t *testing.T) {
 	ctx := t.Context()
@@ -419,6 +509,23 @@ func BenchmarkD2C_New_EndToEndJSONToReactTailwind(b *testing.B) {
 		if _, err := ConvertDesign(ctx, raw, opts); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// 交替输入两份不同的设计稿，单独测量重新解析并生成的成本。
+func BenchmarkConvertChangedDesign(b *testing.B) {
+	_, raw := buildBenchmarkSpec(25)
+	inputs := [][]byte{raw, bytes.Replace(raw, []byte("Dashboard"), []byte("Overview"), -1)}
+	if bytes.Equal(inputs[0], inputs[1]) {
+		b.Fatal("基准需要两份不同的设计稿")
+	}
+	opts := CodegenOptions{Target: "react-tailwind", Responsive: true}
+	i := 0
+	for b.Loop() {
+		if _, err := ConvertDesign(b.Context(), inputs[i], opts); err != nil {
+			b.Fatal(err)
+		}
+		i ^= 1
 	}
 }
 

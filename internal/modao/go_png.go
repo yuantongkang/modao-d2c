@@ -46,24 +46,100 @@ const pngBandBytes = 512 << 10
 // 每个并行任务独占一块行缓冲区。超宽画布的单行可能超过上限，不放入池中。
 var pngRows = sync.Pool{New: func() any { return new([pngBandBytes]byte) }}
 
+// 仅由最终导出调用。调用者独占画布，可以原地接收 Sub 过滤结果。
+// GPU 失败时保留原始输入，编码器仍能写入过滤器为 None 的扫描行。
+func encodeFinalPNG(ctx context.Context, output io.Writer, pixels *image.NRGBA, filtered bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !filtered && !pixels.Rect.Empty() {
+		plane := colorPlane(pixels, pixels.Rect)
+		filtered = (pixelParams{op: pixelPNG}).submit(plane, plane, pixelPlane{})
+	}
+	return encodePNGRows(ctx, output, pixels, filtered)
+}
+
+func (scene *kiwiScene) resolvePNG(src *image.NRGBA, allowFilter bool) (*image.NRGBA, bool) {
+	w, h := src.Rect.Dx()/2, src.Rect.Dy()/2
+	if allowFilter && w > 0 && h > 0 && activeGoGPU() != nil {
+		result := scene.pool.allocNRGBARaw(image.Rect(0, 0, w, h))
+		p := pixelParams{op: pixelPNG, mode: 1, srcWidth: int32(src.Rect.Dx()), srcHeight: int32(src.Rect.Dy())}
+		if p.submit(colorPlane(result, result.Rect), colorPlane(src, src.Rect), pixelPlane{}) {
+			return result, true
+		}
+		scene.pool.releaseNRGBA(result)
+	}
+	return downsampleText2(src), false
+}
+
+// Metal 在一遍中完成可选的 SSAA、Sub 和逐行插入过滤器字节。
+// 每行 4*w+1 字节，返回的缓冲归调用方所有，直到全部压缩任务完成。
+func (scene *kiwiScene) sharedPNGRows(src *image.NRGBA, ssaa bool) []byte {
+	w, h := src.Rect.Dx(), src.Rect.Dy()
+	p := pixelParams{op: pixelPNG, mode: 2, srcWidth: int32(w), srcHeight: int32(h)}
+	if ssaa {
+		w, h = w/2, h/2
+		p.mode = 3
+	}
+	stride := w*4 + 1
+	size := stride * h
+	if w <= 0 || h <= 0 || size < 256<<10 || size > 256<<20 {
+		return nil
+	}
+	if gpu := activeGoGPU(); gpu == nil || gpu.Info().Backend != "metal" {
+		return nil
+	}
+	buf := scene.pool.acquire(size, false)
+	if !p.submit(pixelPlane{buf, stride, stride, h}, colorPlane(src, src.Rect), pixelPlane{}) {
+		scene.pool.releaseBytes(buf)
+		return nil
+	}
+	return buf
+}
+
 func encodeScenePNG(ctx context.Context, output io.Writer, pixels *image.NRGBA) error {
-	width, height := pixels.Rect.Dx(), pixels.Rect.Dy()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if activeGoGPU() != nil && !pixels.Rect.Empty() {
+		filtered := allocNRGBARaw(pixels.Rect)
+		defer releaseNRGBA(filtered)
+		p := pixelParams{op: pixelPNG}
+		if p.submit(colorPlane(filtered, filtered.Rect), colorPlane(pixels, pixels.Rect), pixelPlane{}) {
+			return encodePNGRows(ctx, output, filtered, true)
+		}
+	}
+	return encodePNGRows(ctx, output, pixels, false)
+}
+
+func encodePNGRows(ctx context.Context, output io.Writer, pixels *image.NRGBA, filtered bool) error {
+	return encodePNGBands(ctx, output, pixels.Rect.Size(), pixels, filtered, nil)
+}
+
+func encodePNGBands(ctx context.Context, output io.Writer, size image.Point, pixels *image.NRGBA, filtered bool, packed []byte) error {
+	width, height := size.X, size.Y
+	filter := byte(0)
+	if filtered {
+		filter = 1
+	}
 	stride := 1 + width*4
 	rows := max(1, pngBandBytes/stride)
 	bands := make([]pngBand, (height+rows-1)/rows)
 	err := parallelRanges(len(bands), func(start, end int) error {
-		size := stride * min(rows, height)
 		var buffer []byte
-		if size <= pngBandBytes {
-			scratch := pngRows.Get().(*[pngBandBytes]byte)
-			defer pngRows.Put(scratch)
-			buffer = scratch[:size]
-		} else {
-			buffer = make([]byte, size)
-		}
-		// 上一次编码的行宽可能不同，重新写入每行的 PNG 过滤器字节。
-		for i := 0; i < size; i += stride {
-			buffer[i] = 0
+		if packed == nil {
+			n := stride * min(rows, height)
+			if n <= pngBandBytes {
+				scratch := pngRows.Get().(*[pngBandBytes]byte)
+				defer pngRows.Put(scratch)
+				buffer = scratch[:n]
+			} else {
+				buffer = make([]byte, n)
+			}
+			// 上一次编码的行宽可能不同，重新写入每行的 PNG 过滤器字节。
+			for i := 0; i < n; i += stride {
+				buffer[i] = filter
+			}
 		}
 		for index := start; index < end; index++ {
 			if err := ctx.Err(); err != nil {
@@ -71,13 +147,18 @@ func encodeScenePNG(ctx context.Context, output io.Writer, pixels *image.NRGBA) 
 			}
 			first := index * rows
 			lines := min(rows, height-first)
-			for row := range lines {
-				offset := (first + row) * pixels.Stride
-				copy(buffer[row*stride+1:], pixels.Pix[offset:offset+width*4])
-			}
 			band := &bands[index]
 			band.length = lines * stride
-			data := buffer[:band.length]
+			var data []byte
+			if packed != nil {
+				data = packed[first*stride:][:band.length]
+			} else {
+				for row := range lines {
+					offset := (first + row) * pixels.Stride
+					copy(buffer[row*stride+1:], pixels.Pix[offset:offset+width*4])
+				}
+				data = buffer[:band.length]
+			}
 			band.checksum = adler32.Checksum(data)
 			if err := flate.StatelessDeflate(&band.data, data, index == len(bands)-1, nil); err != nil {
 				return err

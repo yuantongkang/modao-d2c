@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/png"
 	"io"
@@ -16,6 +17,23 @@ import (
 )
 
 var pngSignature = []byte{137, 80, 78, 71, 13, 10, 26, 10}
+
+// PixelBackend 由渲染包在初始化时提供。文件校验、尺寸上限和原子发布始终由 imageops 控制。
+type PixelBackend interface {
+	Available() bool
+	Crop(*image.NRGBA, image.Image, image.Rectangle) bool
+	Shift(*image.RGBA, image.Image, image.Point, color.RGBA) bool
+	Resize(image.Image, int, int) *image.NRGBA
+	Unfilter(*image.NRGBA, []byte) bool
+	Encode(io.Writer, *image.NRGBA) error
+}
+
+var pixels PixelBackend
+
+// RegisterPixelBackend 仅供渲染包 init 使用，避免图像工具反向依赖平台设备。
+func RegisterPixelBackend(backend PixelBackend) {
+	pixels = backend
+}
 
 const (
 	// MaxImagePixels bounds both the encoded and decoded allocation before a
@@ -274,6 +292,7 @@ func inspectPNG(raw []byte, expectedWidth, expectedHeight int, decode bool) (PNG
 		return info, nil, fmt.Errorf("IDAT zlib 头无效：%w", err)
 	}
 	var unfiltered *image.NRGBA
+	var filters []byte
 	var inflated int64
 	var readErr error
 	rgba := colorType == 6 && bitDepth == 8 && interlace == 0 && !sawPLTE
@@ -296,13 +315,22 @@ func inspectPNG(raw []byte, expectedWidth, expectedHeight int, decode bool) (PNG
 			inflated += int64(len(chunk))
 		}
 	} else if rgba {
+		if pixels != nil && pixels.Available() {
+			filters = make([]byte, info.Height)
+		}
 		var filter [1]byte
 		for row := range info.Height {
 			if _, readErr = io.ReadFull(zr, filter[:]); readErr != nil {
 				break
 			}
 			inflated++
-			if filter[0] != 0 {
+			if filter[0] > 4 {
+				_ = zr.Close()
+				return info, nil, fmt.Errorf("PNG 行过滤器无效：%d", filter[0])
+			}
+			if filters != nil {
+				filters[row] = filter[0]
+			} else if filter[0] != 0 {
 				unfiltered = nil
 				break
 			}
@@ -356,7 +384,7 @@ func inspectPNG(raw []byte, expectedWidth, expectedHeight int, decode bool) (PNG
 		info.Inflated = true
 		return info, nil, nil
 	}
-	if unfiltered != nil {
+	if unfiltered != nil && (filters == nil || pixels.Unfilter(unfiltered, filters)) {
 		info.Inflated = true
 		return info, unfiltered, nil
 	}
@@ -460,6 +488,12 @@ func WritePNGFile(path string, img image.Image) error {
 		return fmt.Errorf("拒绝写入超限图像：%dx%d", bounds.Dx(), bounds.Dy())
 	}
 	var buffer bytes.Buffer
+	if rgba, ok := img.(*image.NRGBA); ok && pixels != nil && pixels.Available() {
+		if err := pixels.Encode(&buffer, rgba); err != nil {
+			return err
+		}
+		return writePublicAtomic(path, buffer.Bytes(), 0o644)
+	}
 	encoder := png.Encoder{CompressionLevel: png.BestCompression}
 	if err := encoder.Encode(&buffer, img); err != nil {
 		return err
@@ -517,6 +551,9 @@ func CropStrict(img image.Image, rect image.Rectangle) (*image.NRGBA, error) {
 		return image.NewNRGBA(image.Rectangle{}), err
 	}
 	out := image.NewNRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
+	if pixels != nil && pixels.Available() && pixels.Crop(out, img, rect) {
+		return out, nil
+	}
 	switch img.(type) {
 	case *image.NRGBA, *image.RGBA:
 		draw.Draw(out, out.Bounds(), img, rect.Min, draw.Src)
@@ -564,6 +601,11 @@ func resizeImage(img image.Image, width, height int, allowUpscale bool) *image.N
 	}
 	if checkImageSize(width, b.Dy(), MaxImagePixels) != nil {
 		return image.NewNRGBA(image.Rectangle{})
+	}
+	if pixels != nil && pixels.Available() {
+		if result := pixels.Resize(img, width, height); result != nil {
+			return result
+		}
 	}
 	return resizeLanczos(img, width, height)
 }

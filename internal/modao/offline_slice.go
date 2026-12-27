@@ -67,6 +67,8 @@ func ExportSnapshotPNG(ctx context.Context, config Config, path, schemaPath stri
 			return result, nil
 		}
 	}
+	// 回执命中无需初始化设备。未命中时，首次绘制通过 sync.Once 等待就绪。
+	go InspectGoGPU()
 	doc, err := safeDecodePixsoDoc(func() (*KiwiDoc, error) {
 		return decodeScopedDoc(config, schema, raw, rev, ZeroBrowserDocOptions{Scope: sliceScope(options), Transient: true, Offline: true, NoCache: force})
 	})

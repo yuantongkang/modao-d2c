@@ -387,6 +387,46 @@ func TestGoImageFillLoadsPrivateCache(t *testing.T) {
 	}
 }
 
+func TestGoImagePrefetchSharedByWorkers(t *testing.T) {
+	scene := testImageScene(t, nil, 1)
+	hash := "0123456789abcdef0123456789abcdef01234567"
+	path := filepath.Join(t.TempDir(), "image.png")
+	encoded := encodeGoImageTest(t, "png", quadGoImage())
+	if err := os.WriteFile(path, encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	scene.imagePaths = map[string]string{hash: path}
+	paint := imageFillNode(KiwiVec2{X: 4, Y: 4}, hash, -1, "STRETCH").FillPaints[0]
+	wait := scene.prefetchImages(t.Context())
+	if wait == nil {
+		t.Fatal("缺少图片预解码任务")
+	}
+	var results [8]*image.NRGBA
+	err := parallelRanges(len(results), func(start, end int) error {
+		worker := scene.forkWorker()
+		for i := start; i < end; i++ {
+			img, err := worker.loadGoImage(t.Context(), paint)
+			if err != nil {
+				return err
+			}
+			results[i] = img
+		}
+		return nil
+	})
+	wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scene.imageLoads != nil || results[0] == nil {
+		t.Fatal("预解码没有完成或任务未释放")
+	}
+	for _, img := range results[1:] {
+		if img != results[0] {
+			t.Fatal("并行图层没有复用同一份解码结果")
+		}
+	}
+}
+
 func TestGoImageFillRejectsUnsupportedAndCorruptInput(t *testing.T) {
 	scene := testImageScene(t, []byte("not an image"), 1)
 	node := imageFillNode(KiwiVec2{X: 1, Y: 1}, "", 0, "STRETCH")

@@ -4,7 +4,6 @@ import (
 	"image"
 	"math"
 
-	"golang.org/x/image/draw"
 	"golang.org/x/image/math/f64"
 )
 
@@ -246,7 +245,7 @@ func compositeBlendedPixelsClipped(dst, src *image.NRGBA, mask *image.Alpha, rec
 	if !clip.Empty() {
 		area = area.Intersect(clip)
 	}
-	if area.Empty() {
+	if area.Empty() || gpuCompositeLayer(dst, src, mask, rect, area, mode) {
 		return
 	}
 	runRows := func(start, end int) error {
@@ -304,6 +303,6 @@ func drawLayerBlended(dst *image.NRGBA, src *image.NRGBA, matrix f64.Aff3, mask 
 	shifted := f64.Aff3{matrix[0], matrix[1], matrix[2] - float64(bounds.Min.X), matrix[3], matrix[4], matrix[5] - float64(bounds.Min.Y)}
 	warped := pool.allocNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
 	defer pool.releaseNRGBA(warped)
-	draw.BiLinear.Transform(warped, shifted, src, src.Bounds(), draw.Src, nil)
+	transformSource(warped, src, shifted)
 	compositeBlendedPixelsClipped(dst, warped, mask, bounds, clip, mode)
 }

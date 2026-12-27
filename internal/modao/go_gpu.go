@@ -23,16 +23,17 @@ type GoGPUInfo struct {
 
 // GoGPUProbe reports the result of a live GPU compute self-test against CPU reference.
 type GoGPUProbe struct {
-	OK               bool      `json:"ok"`
-	Info             GoGPUInfo `json:"info"`
-	BoxBlurMaxDiff   int       `json:"boxBlurMaxDiff"`
-	GaussianMaxDiff  int       `json:"gaussianMaxDiff"`
-	CompositeMaxDiff int       `json:"compositeMaxDiff"`
-	BackdropMaxDiff  int       `json:"backdropMaxDiff"`
-	BoxBlurMs        float64   `json:"boxBlurMs"`
-	GaussianMs       float64   `json:"gaussianMs"`
-	CompositeMs      float64   `json:"compositeMs"`
-	Error            string    `json:"error,omitempty"`
+	OK                bool      `json:"ok"`
+	Info              GoGPUInfo `json:"info"`
+	BoxBlurMaxDiff    int       `json:"boxBlurMaxDiff"`
+	GaussianMaxDiff   int       `json:"gaussianMaxDiff"`
+	CompositeMaxDiff  int       `json:"compositeMaxDiff"`
+	BackdropMaxDiff   int       `json:"backdropMaxDiff"`
+	MaskedDrawMaxDiff int       `json:"maskedDrawMaxDiff"`
+	BoxBlurMs         float64   `json:"boxBlurMs"`
+	GaussianMs        float64   `json:"gaussianMs"`
+	CompositeMs       float64   `json:"compositeMs"`
+	Error             string    `json:"error,omitempty"`
 }
 
 type goGPUTap struct {
@@ -42,6 +43,10 @@ type goGPUTap struct {
 }
 
 type goGPUGaussianParams struct {
+	// 原始 NRGBA 在首轮采样时预乘；背景模糊还会在输出时按遮罩合成。
+	inputNRGBA   bool
+	backdropMask *image.Alpha
+	saturation   float32
 	smallW       int
 	smallH       int
 	mode         gaussianMode
@@ -52,8 +57,22 @@ type goGPUGaussianParams struct {
 	vRadius      int
 }
 
+// 编号与 Metal / D3D11 的 image_resample 内核一致。SSAA、纹理和普通图片
+// 的预乘方式和半格取整规则各不相同。
+type gpuImageMode int32
+
+const (
+	gpuImageSSAA gpuImageMode = iota
+	gpuImageMipmap
+	gpuImageStretch
+	gpuImageFill
+	gpuImageFit
+)
+
 type goGPUBackend interface {
 	Info() GoGPUInfo
+	DrawPixels(p pixelParams, dst, src, mask pixelPlane) error
+	Resample(src *image.NRGBA, dst []byte, width, height int, mode gpuImageMode) error
 	BoxBlur3Pass(srcPix []byte, srcStride, width, height, radius int, dstPix []byte, dstStride int) error
 	BackdropBlurComposite(dstPix []byte, dstStride int, maskPix []byte, maskStride int, width, height, radius int) error
 	GaussianFilter(inputPix []byte, inputStride, width, height int, params goGPUGaussianParams, outPix []byte, outStride int) error
@@ -61,13 +80,6 @@ type goGPUBackend interface {
 	CompositeOver(dstPix []byte, dstStride int, srcPix []byte, srcStride int, dstX, dstY, srcX, srcY, width, height int) error
 	CompositeBackdrop(dstPix []byte, dstStride int, blurPix []byte, blurStride int, maskPix []byte, maskStride int, width, height int) error
 }
-
-const (
-	gpuMinBoxBlurPixels   = 32 << 10
-	gpuMinGaussianPixels  = 16 << 10
-	gpuMinCompositePixels = 256 << 10
-	gpuMinBackdropPixels  = 64 << 10
-)
 
 var (
 	goGPUOnce    sync.Once
@@ -187,10 +199,26 @@ func makeGoGPUGaussianParams(width, height int, sigma float64, mode gaussianMode
 	}
 }
 
+func gpuImageResample(src *image.NRGBA, dst []byte, width, height int, mode gpuImageMode) bool {
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+	// 整数采样坐标有界，小图与大图共用同一采样核。
+	if min(sw, sh, width, height) <= 0 || max(sw, sh, width, height) > 16384 || sw*sh > maxRasterPixels {
+		return false
+	}
+	if len(dst) != 4*width*height || src.Stride < 4*sw || len(src.Pix) < (sh-1)*src.Stride+sw*4 {
+		return false
+	}
+	if (mode == gpuImageSSAA || mode == gpuImageMipmap) && (width != sw/2 || height != sh/2) {
+		return false
+	}
+	backend := activeGoGPU()
+	return backend != nil && backend.Resample(src, dst, width, height, mode) == nil
+}
+
 func gpuBlurPremultiplied(img *image.NRGBA, radius int) (*image.NRGBA, bool) {
 	bounds := img.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
-	if radius <= 0 || width*height < gpuMinBoxBlurPixels {
+	if radius <= 0 || bounds.Empty() {
 		return nil, false
 	}
 	backend := activeGoGPU()
@@ -207,7 +235,7 @@ func gpuBlurPremultiplied(img *image.NRGBA, radius int) (*image.NRGBA, bool) {
 
 func gpuBackdropBlurComposite(dst *image.NRGBA, mask *image.Alpha, radius int) bool {
 	width, height := dst.Rect.Dx(), dst.Rect.Dy()
-	if radius <= 0 || width*height < gpuMinBoxBlurPixels {
+	if radius <= 0 || dst.Rect.Empty() {
 		return false
 	}
 	backend := activeGoGPU()
@@ -219,9 +247,31 @@ func gpuBackdropBlurComposite(dst *image.NRGBA, mask *image.Alpha, radius int) b
 	return backend.BackdropBlurComposite(dst.Pix[dstStart:], dst.Stride, mask.Pix[maskStart:], mask.Stride, width, height, radius) == nil
 }
 
+func gpuGaussianBackdrop(dst *image.NRGBA, mask *image.Alpha, sigma, saturation float64) bool {
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	if sigma <= 1e-6 || dst.Rect.Empty() || math.Abs(saturation) > 8 {
+		return false
+	}
+	if mask.Rect != dst.Rect || mask.Stride < w || len(mask.Pix) < (h-1)*mask.Stride+w || dst.Stride < w*4 || len(dst.Pix) < (h-1)*dst.Stride+w*4 {
+		return false
+	}
+	backend := activeGoGPU()
+	if backend == nil {
+		return false
+	}
+	params := makeGoGPUGaussianParams(w, h, sigma, gaussianBackground)
+	params.inputNRGBA = true
+	params.backdropMask = mask
+	if math.Abs(saturation) > effectColorTolerance {
+		params.saturation = float32(saturation)
+	}
+	// 两端都在命令成功后才读回，失败时 CPU 仍能读取完整的原始背景。
+	return backend.GaussianOutput(dst.Pix, dst.Stride, w, h, params, dst.Pix, dst.Stride, 0, 0, w, h) == nil
+}
+
 func gpuFilterGaussian(input *image.RGBA, sigma float64, mode gaussianMode) (*image.RGBA, bool) {
 	width, height := input.Rect.Dx(), input.Rect.Dy()
-	if width*height < gpuMinGaussianPixels {
+	if input.Rect.Empty() || sigma <= 1e-6 {
 		return nil, false
 	}
 	backend := activeGoGPU()
@@ -241,8 +291,15 @@ func gpuFilterGaussian(input *image.RGBA, sigma float64, mode gaussianMode) (*im
 }
 
 func gpuGaussianOutput(input *image.RGBA, result *image.NRGBA, bounds, output image.Rectangle, sigma float64, mode gaussianMode) bool {
-	width, height := input.Rect.Dx(), input.Rect.Dy()
-	if output.Empty() || width*height < gpuMinGaussianPixels && output.Dx()*output.Dy() < gpuMinGaussianPixels {
+	return gpuGaussianPixels(input.Pix, input.Stride, false, result, bounds, output, sigma, mode)
+}
+
+func gpuGaussianPixels(pix []byte, stride int, inputNRGBA bool, result *image.NRGBA, bounds, output image.Rectangle, sigma float64, mode gaussianMode) bool {
+	width, height := bounds.Dx(), bounds.Dy()
+	if bounds.Empty() || output.Empty() || sigma <= 1e-6 {
+		return false
+	}
+	if stride < width*4 || len(pix) < (height-1)*stride+width*4 || !output.In(result.Rect) {
 		return false
 	}
 	backend := activeGoGPU()
@@ -253,12 +310,12 @@ func gpuGaussianOutput(input *image.RGBA, result *image.NRGBA, bounds, output im
 	if len(params.hTaps) == 0 || len(params.vTaps) == 0 || len(params.hTaps) > 32 || len(params.vTaps) > 32 {
 		return false
 	}
-	srcStart := input.PixOffset(input.Rect.Min.X, input.Rect.Min.Y)
+	params.inputNRGBA = inputNRGBA
 	dstStart := result.PixOffset(output.Min.X, output.Min.Y)
 	outOffsetX := output.Min.X - bounds.Min.X
 	outOffsetY := output.Min.Y - bounds.Min.Y
 	err := backend.GaussianOutput(
-		input.Pix[srcStart:], input.Stride, width, height,
+		pix, stride, width, height,
 		params,
 		result.Pix[dstStart:], result.Stride,
 		outOffsetX, outOffsetY, output.Dx(), output.Dy(),
@@ -267,8 +324,7 @@ func gpuGaussianOutput(input *image.RGBA, result *image.NRGBA, bounds, output im
 }
 
 func gpuCompositePixels(dst, src *image.NRGBA, rect, area image.Rectangle) bool {
-	// 简单图层合成属于纯内存带宽操作，多核 CPU 原地合成远快于 CGO 上传+同步+回读；仅在显式强制 GPU 时启用。
-	if goGPUEnvMode() != "on" || area.Dx()*area.Dy() < gpuMinCompositePixels {
+	if area.Empty() || !area.In(dst.Rect) || !area.Sub(rect.Min).Add(src.Rect.Min).In(src.Rect) {
 		return false
 	}
 	backend := activeGoGPU()
@@ -284,7 +340,7 @@ func gpuCompositePixels(dst, src *image.NRGBA, rect, area image.Rectangle) bool 
 
 func gpuCompositeBackdrop(dst, blurred *image.NRGBA, mask *image.Alpha) bool {
 	width, height := dst.Rect.Dx(), dst.Rect.Dy()
-	if width*height < gpuMinBackdropPixels {
+	if dst.Rect.Empty() {
 		return false
 	}
 	backend := activeGoGPU()
@@ -388,10 +444,18 @@ func ProbeGoGPU(ctx context.Context) GoGPUProbe {
 	}
 	probe.BackdropMaxDiff = maxByteDiff(bdCPU.Pix, bdGPU.Pix)
 
-	probe.OK = probe.BoxBlurMaxDiff == 0 && probe.GaussianMaxDiff <= 1 && probe.CompositeMaxDiff == 0 && probe.BackdropMaxDiff <= 1
+	// Windows 按需编译绘制内核，设备探测必须实际提交一次，不能用 CPU 回退掩盖编译错误。
+	p := pixelParams{op: pixelComposite, width: w, height: h, flags: pixelHasMask}
+	if err := backend.DrawPixels(p, colorPlane(dstGPU, dstGPU.Rect), colorPlane(src, src.Rect), alphaPlane(mask, mask.Rect)); err != nil {
+		probe.Error = fmt.Sprintf("GPU 遮罩绘制失败：%v", err)
+		return probe
+	}
+	compositeMaskedRows(dstCPU, src, mask, src.Rect, src.Rect)
+	probe.MaskedDrawMaxDiff = maxByteDiff(dstCPU.Pix, dstGPU.Pix)
+	probe.OK = probe.BoxBlurMaxDiff == 0 && probe.GaussianMaxDiff <= 1 && probe.CompositeMaxDiff == 0 && probe.BackdropMaxDiff <= 1 && probe.MaskedDrawMaxDiff == 0
 	if !probe.OK {
-		probe.Error = fmt.Sprintf("GPU 像素校验偏差超限：box=%d gaussian=%d composite=%d backdrop=%d",
-			probe.BoxBlurMaxDiff, probe.GaussianMaxDiff, probe.CompositeMaxDiff, probe.BackdropMaxDiff)
+		probe.Error = fmt.Sprintf("GPU 像素校验偏差超限：box=%d gaussian=%d composite=%d backdrop=%d maskedDraw=%d",
+			probe.BoxBlurMaxDiff, probe.GaussianMaxDiff, probe.CompositeMaxDiff, probe.BackdropMaxDiff, probe.MaskedDrawMaxDiff)
 	}
 	return probe
 }

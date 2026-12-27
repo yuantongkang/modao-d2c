@@ -5,6 +5,7 @@ package modao
 import (
 	"errors"
 	"fmt"
+	"image"
 	"math"
 	"runtime"
 	"sync"
@@ -120,7 +121,7 @@ cbuffer ResizeCB : register(b0) {
     int rDstW;
     int rDstH;
     int rPad;
-    int rUnused;
+    int rPremulFlags;
 };
 
 cbuffer GaussAxisCB : register(b0) {
@@ -144,6 +145,8 @@ cbuffer GaussOutCB : register(b0) {
     int oOffsetY;
     int oW;
     int oH;
+    int oBackdrop;
+    float oSaturation;
 };
 
 StructuredBuffer<uint> srcBuf : register(t0);
@@ -163,7 +166,13 @@ uint packU4(uint4 c) {
     return (c.x & 255u) | ((c.y & 255u) << 8) | ((c.z & 255u) << 16) | ((c.w & 255u) << 24);
 }
 
-uint sampleTextureExact(StructuredBuffer<uint> tex, int tw, int th, float fx, float fy) {
+uint4 premulU4(uint4 c);
+
+int4 readTexel(uint raw, bool premul) {
+    return premul ? (int4)premulU4(unpackU4(raw)) : unpackI4(raw);
+}
+
+uint sampleTextureExact(StructuredBuffer<uint> tex, int tw, int th, float fx, float fy, bool premul) {
     fx = clamp(fx, 0.0, (float)(tw - 1));
     fy = clamp(fy, 0.0, (float)(th - 1));
     int x0 = (int)fx;
@@ -172,10 +181,10 @@ uint sampleTextureExact(StructuredBuffer<uint> tex, int tw, int th, float fx, fl
     int y1 = min(y0 + 1, th - 1);
     int u = (int)((fx - (float)x0) * 256.0 + 0.5);
     int v = (int)((fy - (float)y0) * 256.0 + 0.5);
-    int4 p00 = unpackI4(tex[y0 * tw + x0]);
-    int4 p10 = unpackI4(tex[y0 * tw + x1]);
-    int4 p01 = unpackI4(tex[y1 * tw + x0]);
-    int4 p11 = unpackI4(tex[y1 * tw + x1]);
+    int4 p00 = readTexel(tex[y0 * tw + x0], premul);
+    int4 p10 = readTexel(tex[y0 * tw + x1], premul);
+    int4 p01 = readTexel(tex[y1 * tw + x0], premul);
+    int4 p11 = readTexel(tex[y1 * tw + x1], premul);
     int4 top = p00 * (256 - u) + p10 * u;
     int4 bot = p01 * (256 - u) + p11 * u;
     int4 val = (top * (256 - v) + bot * v + 2048) >> 12;
@@ -351,6 +360,68 @@ void box_blur_v(uint3 gid : SV_DispatchThreadID) {
 }
 
 [numthreads(16, 16, 1)]
+void image_resample(uint3 gid : SV_DispatchThreadID) {
+    int sw = rSrcW, sh = rSrcH, dw = rDstW, dh = rDstH;
+    int x = (int)gid.x, y = (int)gid.y, mode = rPremulFlags;
+    if (x >= dw || y >= dh) return;
+    int idx = y * dw + x;
+    if (mode <= 1) {
+        int start = 2 * (y * sw + x);
+        uint4 sum = uint4(0, 0, 0, 0);
+        for (int i = 0; i < 4; i++) {
+            int offset = start + (i / 2) * sw + i % 2;
+            uint4 c = unpackU4(srcBuf[offset]);
+            if (mode == 0) {
+                c.xyz = c.xyz * c.w / 255u;
+            } else {
+                c = premulU4(c);
+            }
+            sum += c;
+        }
+        uint4 avg = (sum > 510u) ? ((sum + 1u) / 4u) : ((sum + 2u) / 4u);
+        if (mode == 0) {
+            avg.xyz = (sum.xyz + 2u) / 4u;
+            dstBuf[idx] = packUnpremulU4(avg);
+        } else {
+            dstBuf[idx] = packU4(avg);
+        }
+        return;
+    }
+    // 像素中心按有理数定位，先判定 FIT 留白，再计算分数权重。
+    int2 size = int2(sw, sh);
+    int2 extent = int2(dw, dh);
+    int2 num = size;
+    int2 den = extent;
+    if (mode == 3 || mode == 4) {
+        bool useX = (mode == 3) ? sw * dh <= sh * dw : sw * dh >= sh * dw;
+        num = useX ? size.xx : size.yy;
+        den = useX ? extent.xx : extent.yy;
+    }
+    int2 pos = (2 * int2(x, y) + 1 - extent) * num + size * den;
+    if (any(pos < 0) || any(pos > 2 * size * den)) {
+        dstBuf[idx] = 0u;
+        return;
+    }
+    pos = max(pos - den, int2(0, 0));
+    den *= 2;
+    int2 lo = pos / den;
+    int2 hi = min(lo + 1, size - 1);
+    float2 f = (float2)(pos - lo * den) / (float2)(den);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    for (int j = 0; j < 4; j++) {
+        int col = (j & 1) != 0 ? hi.x : lo.x;
+        int row = j >= 2 ? hi.y : lo.y;
+        float weight = ((j & 1) != 0 ? f.x : 1.0f - f.x) * (j >= 2 ? f.y : 1.0f - f.y);
+        float4 c = (float4)(unpackU4(srcBuf[row * sw + col]));
+        c.xyz *= c.w;
+        sum += c * weight;
+    }
+    if (sum.w > 0.0f) sum.xyz /= sum.w;
+    uint4 outPixel = (uint4)(clamp(floor(sum + 0.5f), 0.0f, 255.0f));
+    dstBuf[idx] = packU4(outPixel);
+}
+
+[numthreads(16, 16, 1)]
 void gauss_downsample2(uint3 gid : SV_DispatchThreadID) {
     int x = (int)gid.x;
     int y = (int)gid.y;
@@ -358,7 +429,9 @@ void gauss_downsample2(uint3 gid : SV_DispatchThreadID) {
     int sw = rSrcW;
     int r0 = (2 * y) * sw + 2 * x;
     int r1 = (2 * y + 1) * sw + 2 * x;
-    int4 sum = unpackI4(srcBuf[r0]) + unpackI4(srcBuf[r0 + 1]) + unpackI4(srcBuf[r1]) + unpackI4(srcBuf[r1 + 1]);
+    bool premul = (rPremulFlags & 1) != 0;
+    int4 sum = readTexel(srcBuf[r0], premul) + readTexel(srcBuf[r0+1], premul)
+             + readTexel(srcBuf[r1], premul) + readTexel(srcBuf[r1+1], premul);
     int4 outV = (sum > 510) ? ((sum + 1) / 4) : ((sum + 2) / 4);
     dstBuf[y * rDstW + x] = packU4((uint4)outV);
 }
@@ -376,11 +449,11 @@ void gauss_resize_pad(uint3 gid : SV_DispatchThreadID) {
     if (useBorder) {
         float u = ((float)x + 0.5) * (float)rBorderW / (float)rDstW - 0.5;
         float v = ((float)y + 0.5) * (float)rBorderH / (float)rDstH - 0.5;
-        dstBuf[gy * outW + gx] = sampleTextureExact(auxBuf, rBorderW, rBorderH, u, v);
+        dstBuf[gy * outW + gx] = sampleTextureExact(auxBuf, rBorderW, rBorderH, u, v, (rPremulFlags & 2) != 0);
     } else {
         float u = ((float)x + 0.5) * (float)rSrcW / (float)rDstW - 0.5;
         float v = ((float)y + 0.5) * (float)rSrcH / (float)rDstH - 0.5;
-        dstBuf[gy * outW + gx] = sampleTextureExact(srcBuf, rSrcW, rSrcH, u, v);
+        dstBuf[gy * outW + gx] = sampleTextureExact(srcBuf, rSrcW, rSrcH, u, v, (rPremulFlags & 1) != 0);
     }
 }
 
@@ -425,6 +498,19 @@ void gauss_axis(uint3 gid : SV_DispatchThreadID) {
     dstBuf[y * gWidth + x] = packU4(outV);
 }
 
+uint mixBackdrop(uint dst, uint blur, uint cov) {
+    if (cov == 0u) return dst;
+    uint4 b = unpackU4(blur);
+    if (cov == 255u) return b.w == 0u ? 0u : blur;
+    uint4 d = unpackU4(dst);
+    uint wd = d.w * (255u - cov);
+    uint ws = b.w * cov;
+    uint total = wd + ws;
+    if (total == 0u) return 0u;
+    uint3 rgb = (d.xyz * wd + b.xyz * ws + total / 2u) / total;
+    return packU4(uint4(rgb, (total + 127u) / 255u));
+}
+
 [numthreads(16, 16, 1)]
 void gauss_output_nrgba(uint3 gid : SV_DispatchThreadID) {
     int ox = (int)gid.x;
@@ -434,20 +520,25 @@ void gauss_output_nrgba(uint3 gid : SV_DispatchThreadID) {
     float yScale = (float)(oFiltH - 2) / (float)oBoundsH;
     float u = ((float)(ox + oOffsetX) + 0.5) * xScale + 0.5;
     float v = ((float)(oy + oOffsetY) + 0.5) * yScale + 0.5;
-    uint raw = sampleTextureExact(srcBuf, oFiltW, oFiltH, u, v);
-    uint4 c = unpackU4(raw);
-    uint a = c.w;
     uint idx = (uint)oy * (uint)oW + (uint)ox;
-    if (a == 255u) {
-        dstBuf[idx] = raw;
-        return;
+    uint cov = 255u;
+    if (oBackdrop != 0) {
+        cov = (maskBuf.Load(idx & ~3u) >> ((idx & 3u) * 8u)) & 255u;
+        if (cov == 0u) {
+            dstBuf[idx] = auxBuf[idx];
+            return;
+        }
     }
-    if (a == 0u) {
-        dstBuf[idx] = 0u;
-        return;
+    uint raw = sampleTextureExact(srcBuf, oFiltW, oFiltH, u, v, false);
+    uint blur = packUnpremulU4(unpackU4(raw));
+    if (oSaturation != 0.0) {
+        uint4 b = unpackU4(blur);
+        float3 rgb = (float3)b.xyz;
+        float luma = dot(rgb, float3(0.213, 0.715, 0.072));
+        b.xyz = (uint3)clamp(floor(rgb + (rgb - luma) * oSaturation + 0.5), 0.0, 255.0);
+        blur = packU4(b);
     }
-    uint3 rgb = min(uint3(255u, 255u, 255u), (c.xyz * 255u + (a >> 1)) / a);
-    dstBuf[idx] = packU4(uint4(rgb, a));
+    dstBuf[idx] = cov == 255u ? blur : mixBackdrop(auxBuf[idx], blur, cov);
 }
 
 [numthreads(16, 16, 1)]
@@ -484,26 +575,7 @@ void composite_backdrop_nrgba(uint3 gid : SV_DispatchThreadID) {
     uint idx = gid.y * (uint)width + gid.x;
     uint word = maskBuf.Load((idx & ~3u));
     uint cov = (word >> ((idx & 3u) * 8u)) & 255u;
-    if (cov == 0u) return;
-    uint bRaw = srcBuf[idx];
-    uint4 b = unpackU4(bRaw);
-    if (cov == 255u && b.w != 0u) {
-        dstBuf[idx] = bRaw;
-        return;
-    }
-    uint4 d = unpackU4(dstBuf[idx]);
-    uint wDst = d.w * (255u - cov);
-    uint wSrc = b.w * cov;
-    uint wTot = wDst + wSrc;
-    if (wTot == 0u) {
-        dstBuf[idx] = 0u;
-        return;
-    }
-    float invTot = 1.0 / (float)wTot;
-    float3 rgb = ((float3)d.xyz * (float)wDst + (float3)b.xyz * (float)wSrc) * invTot;
-    uint3 outRGB = (uint3)clamp(floor(rgb + 0.5), 0.0, 255.0);
-    uint outA = (uint)clamp(floor((float)wTot / 255.0 + 0.5), 0.0, 255.0);
-    dstBuf[idx] = packU4(uint4(outRGB, outA));
+    if (cov != 0u) dstBuf[idx] = mixBackdrop(dstBuf[idx], srcBuf[idx], cov);
 }
 `
 
@@ -529,6 +601,9 @@ type d3d11GoGPU struct {
 	csBoxBlurHLarge  *comObject
 	csBoxBlurV       *comObject
 	csGaussDown2     *comObject
+	csResample       *comObject
+	csDraw           [pixelOpCount]*comObject
+	csUnfilter       *comObject
 	csGaussResizePad *comObject
 	csGaussAxis      *comObject
 	csGaussOutput    *comObject
@@ -539,6 +614,7 @@ type d3d11GoGPU struct {
 	cbResize    *comObject
 	cbGaussAxis *comObject
 	cbGaussOut  *comObject
+	cbDraw      *comObject
 
 	gpuOrig       d3d11BufSlot
 	gpuA          d3d11BufSlot
@@ -609,6 +685,10 @@ func newPlatformGoGPU() (goGPUBackend, GoGPUInfo) {
 	}
 
 	var err error
+	if g.cbDraw, err = g.createConstBuffer(uint32(unsafe.Sizeof(pixelParams{}))); err != nil {
+		g.close()
+		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
+	}
 	if g.cbBox, err = g.createConstBuffer(32); err != nil {
 		g.close()
 		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
@@ -621,7 +701,7 @@ func newPlatformGoGPU() (goGPUBackend, GoGPUInfo) {
 		g.close()
 		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
 	}
-	if g.cbGaussOut, err = g.createConstBuffer(32); err != nil {
+	if g.cbGaussOut, err = g.createConstBuffer(48); err != nil {
 		g.close()
 		return nil, GoGPUInfo{Backend: "cpu", Error: err.Error()}
 	}
@@ -632,7 +712,11 @@ func (g *d3d11GoGPU) getCS(slot **comObject, entry string) (*comObject, error) {
 	if *slot != nil {
 		return *slot, nil
 	}
-	cs, err := g.compileCS(g.compileProc, entry)
+	source := d3d11HLSLSource
+	if entry == "unfilter_wave" {
+		source += pixelShader
+	}
+	cs, err := g.compileCS(source, entry)
 	if err != nil {
 		return nil, err
 	}
@@ -674,10 +758,16 @@ func (g *d3d11GoGPU) close() {
 	comRelease(g.cbResize)
 	comRelease(g.cbGaussAxis)
 	comRelease(g.cbGaussOut)
+	comRelease(g.cbDraw)
 	comRelease(g.csBoxBlurH)
 	comRelease(g.csBoxBlurHLarge)
 	comRelease(g.csBoxBlurV)
 	comRelease(g.csGaussDown2)
+	comRelease(g.csResample)
+	for _, cs := range g.csDraw {
+		comRelease(cs)
+	}
+	comRelease(g.csUnfilter)
 	comRelease(g.csGaussResizePad)
 	comRelease(g.csGaussAxis)
 	comRelease(g.csGaussOutput)
@@ -687,12 +777,29 @@ func (g *d3d11GoGPU) close() {
 	comRelease(g.device)
 }
 
-func (g *d3d11GoGPU) compileCS(compileProc *syscall.LazyProc, entry string) (*comObject, error) {
-	srcBytes := []byte(d3d11HLSLSource)
+// FXC 编译完整分支树的开销很大。每种操作首次用到时编译一次，
+// 让编译器剔除无关的采样循环，后续提交直接复用着色器。
+func (g *d3d11GoGPU) drawCS(p pixelParams) (*comObject, error) {
+	if p.op == pixelUnfilter && p.mode == pngWave {
+		return g.getCS(&g.csUnfilter, "unfilter_wave")
+	}
+	if cs := g.csDraw[p.op]; cs != nil {
+		return cs, nil
+	}
+	source := d3d11HLSLSource + fmt.Sprintf("\n#define DRAW_OP %d\n", p.op) + pixelShader
+	cs, err := g.compileCS(source, "draw_pixels")
+	if err == nil {
+		g.csDraw[p.op] = cs
+	}
+	return cs, err
+}
+
+func (g *d3d11GoGPU) compileCS(source, entry string) (*comObject, error) {
+	srcBytes := []byte(source)
 	entryBytes := append([]byte(entry), 0)
 	targetBytes := []byte("cs_5_0\x00")
 	var codeBlob, errBlob *comObject
-	hr, _, _ := compileProc.Call(
+	hr, _, _ := g.compileProc.Call(
 		uintptr(unsafe.Pointer(&srcBytes[0])),
 		uintptr(len(srcBytes)),
 		0, 0, 0,
@@ -1058,13 +1165,84 @@ func (g *d3d11GoGPU) BackdropBlurComposite(dstPix []byte, dstStride int, maskPix
 	return g.downloadRows(g.gpuOrig.buf, dstPix, dstStride, width*4, height)
 }
 
+func (g *d3d11GoGPU) DrawPixels(p pixelParams, dst, src, mask pixelPlane) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cs, err := g.drawCS(p)
+	if err != nil {
+		return err
+	}
+	for _, item := range []struct {
+		plane pixelPlane
+		slot  *d3d11BufSlot
+	}{{dst, &g.gpuA}, {src, &g.gpuOrig}, {mask, &g.gpuMask}} {
+		plane := item.plane
+		if plane.pix == nil {
+			continue
+		}
+		bytes := uint32(plane.rowBytes*plane.rows+3) &^ 3
+		if item.slot == &g.gpuMask {
+			err = g.ensureRawMaskSlot(item.slot, bytes)
+		} else {
+			err = g.ensureStructuredSlot(item.slot, bytes)
+		}
+		if err != nil {
+			return err
+		}
+		if item.slot == &g.gpuA && p.flags&pixelDiscard != 0 {
+			continue
+		}
+		if err := g.uploadRows(item.slot.buf, plane.pix, plane.stride, plane.rowBytes, plane.rows); err != nil {
+			return err
+		}
+	}
+	input, output := &g.gpuOrig, &g.gpuA
+	for i, pass := range p.passes() {
+		if i > 0 && p.op == pixelMorphology {
+			input, output = output, input
+		}
+		gx, gy := uint32((pass.dispatchWidth()+15)/16), uint32((pass.dispatchHeight()+15)/16)
+		comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbDraw)), 0, 0, uintptr(unsafe.Pointer(&pass)), 0, 0)
+		g.dispatchCS(cs, g.cbDraw, input.srv, nil, g.gpuMask.srv, output.uav, gx, gy)
+	}
+	g.unbindCS()
+	return g.downloadRows(output.buf, dst.pix, dst.stride, dst.rowBytes, dst.rows)
+}
+
+func (g *d3d11GoGPU) Resample(src *image.NRGBA, dst []byte, width, height int, mode gpuImageMode) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cs, err := g.getCS(&g.csResample, "image_resample")
+	if err != nil {
+		return err
+	}
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+	if err := g.ensureStructuredSlot(&g.gpuOrig, uint32(sw*sh*4)); err != nil {
+		return err
+	}
+	if err := g.ensureStructuredSlot(&g.gpuA, uint32(width*height*4)); err != nil {
+		return err
+	}
+	if err := g.uploadRows(g.gpuOrig.buf, src.Pix, src.Stride, sw*4, sh); err != nil {
+		return err
+	}
+	cb := [8]int32{int32(sw), int32(sh), 0, 0, int32(width), int32(height), 0, int32(mode)}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbResize)), 0, 0, uintptr(unsafe.Pointer(&cb[0])), 0, 0)
+	g.dispatchCS(cs, g.cbResize, g.gpuOrig.srv, nil, nil, g.gpuA.uav, uint32((width+15)/16), uint32((height+15)/16))
+	g.unbindCS()
+	return g.downloadRows(g.gpuA.buf, dst, width*4, width*4, height)
+}
+
 func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int, params goGPUGaussianParams, wantOutput bool, outPix []byte, outStride, outOffsetX, outOffsetY, outW, outH int) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	inBytes := uint32(width * height * 4)
 	filtW, filtH := params.smallW+2, params.smallH+2
 	filtBytes := uint32(filtW * filtH * 4)
-	workBytes := max(inBytes, filtBytes)
+	workBytes := filtBytes
+	if width > 2*params.smallW || height > 2*params.smallH {
+		workBytes = max(workBytes, uint32(max(params.smallW, (width+1)/2)*max(params.smallH, (height+1)/2)*4))
+	}
 	if wantOutput {
 		workBytes = max(workBytes, uint32(outW*outH*4))
 	}
@@ -1080,6 +1258,20 @@ func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int
 	if err := g.uploadRows(g.gpuOrig.buf, inputPix, inputStride, width*4, height); err != nil {
 		return err
 	}
+	var maskSRV *comObject
+	var premulFlags int32
+	if mask := params.backdropMask; mask != nil {
+		if err := g.ensureRawMaskSlot(&g.gpuMask, uint32(width*height)); err != nil {
+			return err
+		}
+		if err := g.uploadRows(g.gpuMask.buf, mask.Pix, mask.Stride, width, height); err != nil {
+			return err
+		}
+		maskSRV = g.gpuMask.srv
+	}
+	if params.inputNRGBA {
+		premulFlags = 3 // 首次采样和原图边缘都需要预乘。
+	}
 
 	cur := &g.gpuOrig
 	curW, curH := width, height
@@ -1092,7 +1284,8 @@ func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int
 			target = &g.gpuB
 		}
 		toggle ^= 1
-		rcb := [8]int32{int32(curW), int32(curH), int32(curW), int32(curH), int32(nw), int32(nh), 0, 0}
+		rcb := [8]int32{int32(curW), int32(curH), int32(curW), int32(curH), int32(nw), int32(nh), 0, premulFlags}
+		premulFlags &^= 1
 		comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbResize)), 0, 0, uintptr(unsafe.Pointer(&rcb[0])), 0, 0)
 		gx, gy := uint32((nw+15)/16), uint32((nh+15)/16)
 		if curW == 2*nw && curH == 2*nh {
@@ -1120,7 +1313,7 @@ func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int
 	if err != nil {
 		return err
 	}
-	rcbPad := [8]int32{int32(curW), int32(curH), int32(width), int32(height), int32(params.smallW), int32(params.smallH), 1, 0}
+	rcbPad := [8]int32{int32(curW), int32(curH), int32(width), int32(height), int32(params.smallW), int32(params.smallH), 1, premulFlags}
 	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbResize)), 0, 0, uintptr(unsafe.Pointer(&rcbPad[0])), 0, 0)
 	g.dispatchCS(csResize, g.cbResize, cur.srv, g.gpuOrig.srv, nil, smallBuf.uav, uint32((filtW+15)/16), uint32((filtH+15)/16))
 
@@ -1160,9 +1353,13 @@ func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int
 		if err != nil {
 			return err
 		}
-		ocb := [8]int32{int32(filtW), int32(filtH), int32(width), int32(height), int32(outOffsetX), int32(outOffsetY), int32(outW), int32(outH)}
+		ocb := [12]int32{int32(filtW), int32(filtH), int32(width), int32(height), int32(outOffsetX), int32(outOffsetY), int32(outW), int32(outH)}
+		if maskSRV != nil {
+			ocb[8] = 1
+			ocb[9] = int32(math.Float32bits(params.saturation))
+		}
 		comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbGaussOut)), 0, 0, uintptr(unsafe.Pointer(&ocb[0])), 0, 0)
-		g.dispatchCS(csOut, g.cbGaussOut, smallBuf.srv, nil, nil, otherBuf.uav, uint32((outW+15)/16), uint32((outH+15)/16))
+		g.dispatchCS(csOut, g.cbGaussOut, smallBuf.srv, g.gpuOrig.srv, maskSRV, otherBuf.uav, uint32((outW+15)/16), uint32((outH+15)/16))
 		finalBuf = otherBuf
 		finalRowBytes, finalH = outW*4, outH
 	}

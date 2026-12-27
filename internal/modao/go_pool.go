@@ -3,7 +3,10 @@ package modao
 import (
 	"image"
 	"math/bits"
+	"os"
+	"runtime"
 	"sync"
+	"unsafe"
 )
 
 const (
@@ -23,6 +26,19 @@ type pixelPool struct {
 
 var globalPixelPool = &pixelPool{maxRetained: globalPoolMaxRetained}
 
+// Metal 只能映射完整的虚拟内存页。额外预留不足一页的对齐空间，
+// 三下标切片保留原有桶容量和 Go 所有权，子图仍可正常使用 Pix 和 Stride。
+func newPixelStorage(n, capacity int) []byte {
+	if runtime.GOOS != "darwin" || capacity < 256<<10 || capacity > 256<<20 {
+		return make([]byte, n, capacity)
+	}
+	page := os.Getpagesize()
+	capacity = (capacity + page - 1) & -page
+	buf := make([]byte, capacity+page-1)
+	start := int(-uintptr(unsafe.Pointer(unsafe.SliceData(buf))) & uintptr(page-1))
+	return buf[start : start+n : start+capacity]
+}
+
 func (p *pixelPool) acquire(n int, zero bool) []byte {
 	if p == nil {
 		p = globalPixelPool
@@ -32,7 +48,7 @@ func (p *pixelPool) acquire(n int, zero bool) []byte {
 	}
 	bucket, capSize := pixelPoolBucket(n)
 	if bucket < 0 {
-		return make([]byte, n)
+		return newPixelStorage(n, n)
 	}
 	p.mu.Lock()
 	if list := p.buckets[bucket]; len(list) > 0 {
@@ -47,7 +63,7 @@ func (p *pixelPool) acquire(n int, zero bool) []byte {
 		return res
 	}
 	p.mu.Unlock()
-	return make([]byte, n, capSize)
+	return newPixelStorage(n, capSize)
 }
 
 func (p *pixelPool) releaseBytes(buf []byte) {

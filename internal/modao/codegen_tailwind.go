@@ -1,7 +1,6 @@
 package modao
 
 import (
-	"encoding/json"
 	"fmt"
 	"html"
 	"math"
@@ -33,7 +32,9 @@ func generateTailwindCode(roots []*SpecNode, opts CodegenOptions) (code, textSty
 
 	if sel := DetectResponsiveSelection(roots); sel != nil {
 		markup, css := RenderResponsiveWeb(sel, func(n *SpecNode) string {
-			return g.renderNode(n, nil, "", 0, true)
+			var out strings.Builder
+			g.renderNode(&out, n, nil, "", 0, true)
+			return out.String()
 		})
 		switch mode {
 		case "jsx":
@@ -47,14 +48,17 @@ func generateTailwindCode(roots []*SpecNode, opts CodegenOptions) (code, textSty
 			code = "<style>\n" + css + "\n</style>\n" + markup
 		}
 	} else {
-		var parts []string
-		for _, r := range roots {
-			parts = append(parts, g.renderNode(r, nil, "", 0, opts.Responsive))
+		var out strings.Builder
+		for i, r := range roots {
+			if i > 0 {
+				out.WriteByte('\n')
+			}
+			g.renderNode(&out, r, nil, "", 0, opts.Responsive)
 		}
-		body := strings.Join(parts, "\n")
+		body := out.String()
 		switch mode {
 		case "jsx":
-			if len(parts) > 1 {
+			if len(roots) > 1 {
 				code = "<>\n" + indentLines(body, 2) + "\n</>"
 			} else {
 				code = body
@@ -84,12 +88,13 @@ func escapeTwigDelimiters(s string) string {
 
 func (g *tailwindGen) isJSX() bool { return g.mode == "jsx" }
 
-func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth int, responsiveRoot bool) string {
+func (g *tailwindGen) renderNode(out *strings.Builder, n, parent *SpecNode, parentFlow string, depth int, responsiveRoot bool) {
 	if n == nil {
-		return ""
+		return
 	}
 	g.nodes++
 	indent := strings.Repeat("  ", depth)
+	out.WriteString(indent)
 	classAttr := "class"
 	if g.isJSX() {
 		classAttr = "className"
@@ -97,20 +102,28 @@ func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth i
 
 	// Twig Symfony UX component instance
 	if g.mode == "twig" && n.Type == "INSTANCE" && !strings.HasPrefix(n.Name, "HTML:") && !strings.HasPrefix(n.Name, "TwigContent") && reTwigComponentName.MatchString(n.Name) {
-		var contentParts []string
+		tag := "twig:" + n.Name
+		out.WriteString("<" + tag)
+		hasContent := false
 		for _, ch := range n.Children {
-			if strings.HasPrefix(ch.Name, "TwigContent") {
-				contentParts = append(contentParts, g.renderNode(ch, n, "", depth+1, false))
+			if ch != nil && strings.HasPrefix(ch.Name, "TwigContent") {
+				if !hasContent {
+					out.WriteByte('>')
+					hasContent = true
+				}
+				out.WriteByte('\n')
+				g.renderNode(out, ch, n, "", depth+1, false)
 			}
 		}
-		tag := "twig:" + n.Name
-		if len(contentParts) > 0 {
-			return fmt.Sprintf("%s<%s>\n%s\n%s</%s>", indent, tag, strings.Join(contentParts, "\n"), indent, tag)
+		if hasContent {
+			out.WriteString("\n" + indent + "</" + tag + ">")
+		} else {
+			out.WriteString(" />")
 		}
-		return fmt.Sprintf("%s<%s />", indent, tag)
+		return
 	}
 
-	var classes []string
+	classes := make([]string, 0, 16)
 	var inlineStyles []string
 
 	// Placement & sizing
@@ -196,7 +209,8 @@ func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth i
 		src := placeholderImageURL(n, g.opts)
 		classes = applyTailwindPrefix(classes, g.opts)
 		clsStr := strings.Join(classes, " ")
-		return fmt.Sprintf(`%s<img %s="%s" src="%s" alt="%s" />`, indent, classAttr, html.EscapeString(clsStr), html.EscapeString(src), html.EscapeString(n.Name))
+		fmt.Fprintf(out, `<img %s="%s" src="%s" alt="%s" />`, classAttr, html.EscapeString(clsStr), html.EscapeString(src), html.EscapeString(n.Name))
+		return
 	}
 
 	// Inline SVG for vector nodes
@@ -204,7 +218,8 @@ func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth i
 		if svg := renderNodeSVG(n, g.isJSX()); svg != "" {
 			classes = applyTailwindPrefix(classes, g.opts)
 			clsStr := strings.Join(classes, " ")
-			return fmt.Sprintf(`%s<div %s="%s">%s</div>`, indent, classAttr, html.EscapeString(clsStr), svg)
+			fmt.Fprintf(out, `<div %s="%s">%s</div>`, classAttr, html.EscapeString(clsStr), svg)
+			return
 		}
 	}
 
@@ -386,7 +401,10 @@ func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth i
 	// Typography
 	var textContent string
 	if t := n.Text; t != nil {
-		var tClasses []string
+		tClasses := make([]string, 0, 10)
+		if strings.ContainsAny(t.Text, "\n\t") || strings.Contains(t.Text, "  ") {
+			tClasses = append(tClasses, "whitespace-pre-wrap")
+		}
 		if t.Color != "" {
 			if cls := tailwindColorClass(g.opts, "text", t.Color, ""); cls != "" {
 				tClasses = append(tClasses, cls)
@@ -442,9 +460,16 @@ func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth i
 		classes = append(classes, tClasses...)
 		g.textStyles = append(g.textStyles, "// "+truncateStr(t.Text, 40)+"\n"+strings.Join(applyTailwindPrefix(tClasses, g.opts), "\n"))
 
-		if len(t.Runs) > 1 {
+		if len(t.Runs) > 0 {
 			var sb strings.Builder
+			consumed := 0
 			for _, run := range t.Runs {
+				if !strings.HasPrefix(t.Text[consumed:], run.Text) {
+					sb.Reset()
+					consumed = 0
+					break
+				}
+				consumed += len(run.Text)
 				var rc []string
 				if run.Color != "" && run.Color != t.Color {
 					if cls := tailwindColorClass(g.opts, "text", run.Color, ""); cls != "" {
@@ -459,37 +484,48 @@ func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth i
 						rc = append(rc, fw)
 					}
 				}
+				if run.FontFamily != t.FontFamily && webFamily.MatchString(run.FontFamily) {
+					rc = append(rc, "font-['"+strings.ReplaceAll(run.FontFamily, " ", "_")+"']")
+				}
 				if run.Italic && !t.Italic {
 					rc = append(rc, "italic")
+				} else if !run.Italic && t.Italic {
+					rc = append(rc, "not-italic")
+				}
+				if run.Decoration != t.Decoration {
+					switch run.Decoration {
+					case "UNDERLINE":
+						rc = append(rc, "underline")
+					case "STRIKETHROUGH":
+						rc = append(rc, "line-through")
+					}
 				}
 				rc = applyTailwindPrefix(rc, g.opts)
-				body := html.EscapeString(run.Text)
-				if g.isJSX() {
-					q, _ := json.Marshal(run.Text)
-					body = "{" + string(q) + "}"
-				}
+				body := webTextLiteral(run.Text, g.isJSX())
 				if len(rc) > 0 {
 					fmt.Fprintf(&sb, `<span %s="%s">%s</span>`, classAttr, html.EscapeString(strings.Join(rc, " ")), body)
 				} else {
 					sb.WriteString(body)
 				}
 			}
+			if consumed < len(t.Text) {
+				sb.WriteString(webTextLiteral(t.Text[consumed:], g.isJSX()))
+			}
 			textContent = sb.String()
-		} else if g.isJSX() {
-			q, _ := json.Marshal(t.Text)
-			textContent = "{" + string(q) + "}"
 		} else {
-			textContent = html.EscapeString(t.Text)
+			textContent = webTextLiteral(t.Text, g.isJSX())
 		}
 	}
 
 	classes = applyTailwindPrefix(classes, g.opts)
-	var attrs strings.Builder
+	out.WriteString("<div")
 	if g.opts.ShowLayerNames && n.Name != "" {
-		fmt.Fprintf(&attrs, ` data-layer="%s"`, html.EscapeString(n.Name))
+		fmt.Fprintf(out, ` data-layer="%s"`, html.EscapeString(n.Name))
 	}
 	if len(classes) > 0 {
-		fmt.Fprintf(&attrs, ` %s="%s"`, classAttr, html.EscapeString(strings.Join(classes, " ")))
+		out.WriteString(" " + classAttr + `="`)
+		out.WriteString(html.EscapeString(strings.Join(classes, " ")))
+		out.WriteByte('"')
 	}
 	if len(inlineStyles) > 0 {
 		if g.isJSX() {
@@ -498,26 +534,28 @@ func (g *tailwindGen) renderNode(n, parent *SpecNode, parentFlow string, depth i
 				k, v, _ := strings.Cut(st, ":")
 				jsxPairs = append(jsxPairs, cssPropToCamel(strings.TrimSpace(k))+": "+escapeQuotedString(strings.TrimSpace(v)))
 			}
-			fmt.Fprintf(&attrs, ` style={{ %s }}`, strings.Join(jsxPairs, ", "))
+			fmt.Fprintf(out, ` style={{ %s }}`, strings.Join(jsxPairs, ", "))
 		} else {
-			fmt.Fprintf(&attrs, ` style="%s"`, html.EscapeString(strings.Join(inlineStyles, "; ")))
+			fmt.Fprintf(out, ` style="%s"`, html.EscapeString(strings.Join(inlineStyles, "; ")))
 		}
 	}
 
+	if textContent == "" && len(kids) == 0 && g.isJSX() {
+		out.WriteString(" />")
+		return
+	}
+	out.WriteByte('>')
 	if textContent != "" {
-		return fmt.Sprintf("%s<div%s>%s</div>", indent, attrs.String(), textContent)
-	}
-	if len(kids) == 0 {
-		if g.isJSX() {
-			return fmt.Sprintf("%s<div%s />", indent, attrs.String())
+		out.WriteString(textContent)
+	} else if len(kids) > 0 {
+		for _, ch := range kids {
+			out.WriteByte('\n')
+			g.renderNode(out, ch, n, childFlow, depth+1, false)
 		}
-		return fmt.Sprintf("%s<div%s></div>", indent, attrs.String())
+		out.WriteByte('\n')
+		out.WriteString(indent)
 	}
-	var childStrs []string
-	for _, ch := range kids {
-		childStrs = append(childStrs, g.renderNode(ch, n, childFlow, depth+1, false))
-	}
-	return fmt.Sprintf("%s<div%s>\n%s\n%s</div>", indent, attrs.String(), strings.Join(childStrs, "\n"), indent)
+	out.WriteString("</div>")
 }
 
 func (g *tailwindGen) responsiveAbsClasses(n, parent *SpecNode) []string {

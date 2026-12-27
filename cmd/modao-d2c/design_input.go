@@ -110,6 +110,10 @@ func (input designInput) export(ctx context.Context, app *cli.App, config modao.
 	if !input.noCache {
 		scope = &modao.KiwiScope{Roots: []string{choose(opts.LayerID, opts.Board.ID)}}
 	}
+	if opts.Format == "png" && !opts.GPUOnly && ctx.Err() == nil {
+		// 让设备初始化和着色器准备与快照读取、解码重叠。
+		go modao.InspectGoGPU()
+	}
 	doc, err := modao.LoadPixsoScope(ctx, config, input.source, input.schema, scope)
 	if err != nil {
 		return err

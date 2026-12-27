@@ -6,12 +6,14 @@ package modao
 #cgo darwin CFLAGS: -Wno-deprecated-declarations
 #cgo darwin LDFLAGS: -framework Metal -framework Foundation
 #include "gpu_metal_darwin.h"
+#include <stdlib.h>
 */
 import "C"
 
 import (
 	"errors"
 	"fmt"
+	"image"
 	"unsafe"
 )
 
@@ -23,7 +25,9 @@ type metalGoGPU struct {
 func newPlatformGoGPU() (goGPUBackend, GoGPUInfo) {
 	var devName [256]C.char
 	var errBuf [512]C.char
-	ctx := C.modao_metal_create(&devName[0], C.size_t(len(devName)), &errBuf[0], C.size_t(len(errBuf)))
+	drawSource := C.CString(pixelShader)
+	defer C.free(unsafe.Pointer(drawSource))
+	ctx := C.modao_metal_create(drawSource, &devName[0], C.size_t(len(devName)), &errBuf[0], C.size_t(len(errBuf)))
 	if ctx == nil {
 		return nil, GoGPUInfo{
 			Enabled:   false,
@@ -43,6 +47,65 @@ func newPlatformGoGPU() (goGPUBackend, GoGPUInfo) {
 
 func (m *metalGoGPU) Info() GoGPUInfo {
 	return m.info
+}
+
+func (m *metalGoGPU) DrawPixels(p pixelParams, dst, src, mask pixelPlane) error {
+	_, err := m.drawPixels(p, dst, src, mask)
+	return err
+}
+
+func (m *metalGoGPU) drawPixels(p pixelParams, dst, src, mask pixelPlane) (int, error) {
+	data := func(plane pixelPlane) *C.uint8_t {
+		return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(plane.pix)))
+	}
+	var wavefront C.int32_t
+	if p.op == pixelUnfilter && p.mode == pngWave {
+		wavefront = 1
+	}
+	var swap C.int32_t
+	if p.op == pixelMorphology {
+		swap = 1
+	}
+	var canvasEnd int
+	canvasOffset := 0
+	if p.flags&pixelSharedTarget != 0 {
+		stride := int(p.srcHeight) * 4
+		canvasOffset = 4 * int(p.srcWidth)
+		if p.op == pixelBatch {
+			canvasOffset = 4 * int(p.color)
+			stride = int(p.x[0]) * 4
+		}
+		canvasEnd = canvasOffset + (dst.rows-1)*dst.stride + dst.rowBytes
+		if (p.op != pixelFill && p.op != pixelBatch) || canvasOffset < 0 || stride != dst.stride || canvasEnd > len(dst.pix) {
+			return 0, errors.New("Metal 画布写入范围无效")
+		}
+	}
+	passes := p.passes()
+	rc := C.modao_metal_draw(m.ctx, unsafe.Pointer(&passes[0]), C.size_t(unsafe.Sizeof(p)), C.int32_t(len(passes)), swap, C.int32_t(p.flags&pixelDiscard),
+		C.int32_t(passes[0].dispatchWidth()), C.int32_t(passes[0].dispatchHeight()), wavefront, C.int32_t(p.height),
+		data(dst), C.size_t(cap(dst.pix)), C.int32_t(dst.stride), C.int32_t(dst.rowBytes), C.size_t(canvasEnd),
+		data(src), C.size_t(cap(src.pix)), C.int32_t(src.stride), C.int32_t(src.rowBytes), C.int32_t(src.rows),
+		data(mask), C.size_t(cap(mask.pix)), C.int32_t(mask.stride), C.int32_t(mask.rowBytes))
+	if rc == -2 && canvasEnd != 0 {
+		// 外部提供的图像可能没有页对齐。此时尚未提交任何 GPU 写入。
+		dst.pix = dst.pix[canvasOffset:]
+		p.flags &^= pixelSharedTarget
+		return m.drawPixels(p, dst, src, mask)
+	}
+	if rc < 0 {
+		return 0, fmt.Errorf("Metal 像素计算失败，操作 %d", p.op)
+	}
+	return int(rc), nil
+}
+
+func (m *metalGoGPU) Resample(src *image.NRGBA, dst []byte, width, height int, mode gpuImageMode) error {
+	rc := C.modao_metal_resample(m.ctx, (*C.uint8_t)(unsafe.Pointer(&src.Pix[0])), C.int32_t(src.Stride),
+		C.int32_t(src.Rect.Dx()), C.int32_t(src.Rect.Dy()), (*C.uint8_t)(unsafe.Pointer(&dst[0])),
+		C.int32_t(width), C.int32_t(height), C.int32_t(mode))
+	if rc != 0 {
+		return errors.New("Metal 图片重采样失败")
+	}
+	return nil
 }
 
 func (m *metalGoGPU) BoxBlur3Pass(srcPix []byte, srcStride, width, height, radius int, dstPix []byte, dstStride int) error {
@@ -124,6 +187,16 @@ func (m *metalGoGPU) GaussianOutput(inputPix []byte, inputStride, width, height 
 	hTaps := toMetalTaps(params.hTaps)
 	vTaps := toMetalTaps(params.vTaps)
 	var errBuf [256]C.char
+	var maskPix *C.uint8_t
+	var maskStride C.int32_t
+	var inputNRGBA C.int32_t
+	if params.inputNRGBA {
+		inputNRGBA = 1
+	}
+	if mask := params.backdropMask; mask != nil {
+		maskPix = (*C.uint8_t)(unsafe.Pointer(&mask.Pix[0]))
+		maskStride = C.int32_t(mask.Stride)
+	}
 	rc := C.modao_metal_gaussian_output(
 		m.ctx,
 		(*C.uint8_t)(unsafe.Pointer(&inputPix[0])), C.int32_t(inputStride),
@@ -132,6 +205,7 @@ func (m *metalGoGPU) GaussianOutput(inputPix []byte, inputStride, width, height 
 		C.int32_t(params.mode), C.int32_t(params.firstChannel),
 		&hTaps[0], C.int32_t(len(hTaps)),
 		&vTaps[0], C.int32_t(len(vTaps)),
+		inputNRGBA, maskPix, maskStride, C.float(params.saturation),
 		(*C.uint8_t)(unsafe.Pointer(&dstPix[0])), C.int32_t(dstStride),
 		C.int32_t(outOffsetX), C.int32_t(outOffsetY),
 		C.int32_t(outW), C.int32_t(outH),
@@ -144,23 +218,34 @@ func (m *metalGoGPU) GaussianOutput(inputPix []byte, inputStride, width, height 
 }
 
 func (m *metalGoGPU) CompositeOver(dstPix []byte, dstStride int, srcPix []byte, srcStride int, dstX, dstY, srcX, srcY, width, height int) error {
+	_, err := m.compositeOver(dstPix, 0, dstStride, srcPix, srcStride, dstX, dstY, srcX, srcY, width, height)
+	return err
+}
+
+func (m *metalGoGPU) CompositeCanvas(dst, src *image.NRGBA, area, sr image.Rectangle) error {
+	d, s := area.Min.Sub(dst.Rect.Min), sr.Min.Sub(src.Rect.Min)
+	_, err := m.compositeOver(dst.Pix, cap(dst.Pix), dst.Stride, src.Pix, src.Stride, d.X, d.Y, s.X, s.Y, area.Dx(), area.Dy())
+	return err
+}
+
+func (m *metalGoGPU) compositeOver(dstPix []byte, dstCap, dstStride int, srcPix []byte, srcStride, dstX, dstY, srcX, srcY, width, height int) (int, error) {
 	if len(dstPix) == 0 || len(srcPix) == 0 {
-		return errors.New("invalid composite buffer")
+		return 0, errors.New("合成缓冲区为空")
 	}
 	var errBuf [256]C.char
 	rc := C.modao_metal_composite_over(
 		m.ctx,
-		(*C.uint8_t)(unsafe.Pointer(&dstPix[0])), C.int32_t(dstStride),
-		(*C.uint8_t)(unsafe.Pointer(&srcPix[0])), C.int32_t(srcStride),
+		(*C.uint8_t)(unsafe.Pointer(&dstPix[0])), C.size_t(dstCap), C.int32_t(dstStride),
+		(*C.uint8_t)(unsafe.Pointer(&srcPix[0])), C.size_t(cap(srcPix)), C.int32_t(srcStride),
 		C.int32_t(dstX), C.int32_t(dstY),
 		C.int32_t(srcX), C.int32_t(srcY),
 		C.int32_t(width), C.int32_t(height),
 		&errBuf[0], C.size_t(len(errBuf)),
 	)
-	if rc != 0 {
-		return fmt.Errorf("metal composite over: %s", C.GoString(&errBuf[0]))
+	if rc < 0 {
+		return 0, fmt.Errorf("Metal 图层合成失败：%s", C.GoString(&errBuf[0]))
 	}
-	return nil
+	return int(rc), nil
 }
 
 func (m *metalGoGPU) CompositeBackdrop(dstPix []byte, dstStride int, blurPix []byte, blurStride int, maskPix []byte, maskStride int, width, height int) error {

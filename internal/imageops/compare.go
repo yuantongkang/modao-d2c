@@ -203,6 +203,9 @@ func CompareImages(left, right image.Image, options CompareOptions) (Metrics, er
 func shiftOnBackground(img image.Image, dx, dy int) *image.RGBA {
 	b := img.Bounds()
 	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	if pixels != nil && pixels.Available() && pixels.Shift(out, img, image.Pt(dx, dy), compareBackground) {
+		return out
+	}
 	draw.Draw(out, out.Bounds(), &image.Uniform{C: compareBackground}, image.Point{}, draw.Src)
 	draw.Draw(out, image.Rect(dx, dy, dx+b.Dx(), dy+b.Dy()), img, b.Min, draw.Over)
 	return out

@@ -1,19 +1,18 @@
 package modao
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
-	"image/draw"
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -26,7 +25,6 @@ import (
 	"github.com/go-text/typesetting/fontscan"
 	"github.com/go-text/typesetting/language"
 	"github.com/go-text/typesetting/shaping"
-	ximage "golang.org/x/image/draw"
 	"golang.org/x/image/math/fixed"
 )
 
@@ -92,6 +90,11 @@ func (scene *kiwiScene) renderText(ctx context.Context, node *KiwiNode) (*image.
 
 // offset 由合成层传入局部画布的分数像素位移。
 func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window renderWindow) (*image.NRGBA, error) {
+	return scene.renderTextLayer(ctx, node, window, false)
+}
+
+// direct 只用于可原位合成的普通子层。成功直绘时返回空图，调用方跳过离屏合成。
+func (scene *kiwiScene) renderTextLayer(ctx context.Context, node *KiwiNode, window renderWindow, direct bool) (*image.NRGBA, error) {
 	if scene == nil || node == nil || node.TextData == nil {
 		return nil, errors.New("文字节点为空")
 	}
@@ -166,7 +169,12 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 		if autoHeight && len(runs) == 1 && len(line.runs) > 0 && line.runs[0].Face != nil {
 			style := runs[0].style
 			primary := fontMaps[keyTextStyle(style)].ResolveFace('M')
-			if uniform && naturalHeight > line.height+scene.scale && textFamilyKey(line.runs[0].Face.Describe().Family) != textFamilyKey(style.fontName.Family) {
+			// 行首恰好是表情时，使用同一行已塑形正文的度量，避免把
+			// 自动行盒的额外留白叠加到正文基线上。
+			if index := slices.IndexFunc(line.runs, func(run shaping.Output) bool { return run.Face == primary }); index > 0 && primary != nil {
+				bounds := line.runs[index].LineBounds
+				baseline = verticalOffset + (line.height+float64(bounds.Ascent+bounds.Descent)/64)/2
+			} else if uniform && naturalHeight > line.height+scene.scale && textFamilyKey(line.runs[0].Face.Describe().Family) != textFamilyKey(style.fontName.Family) {
 				baseline = verticalOffset + line.height*line.baseline/naturalHeight
 			} else if primary != nil && primary.Upem() != 0 && primary != line.runs[0].Face {
 				if metrics, ok := primary.FontHExtents(); ok {
@@ -180,6 +188,9 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 		}
 		// 在逻辑坐标内对齐字形基线，使各导出倍率采用相同的行内位置。
 		lines[i].baseline = math.Round(baseline/scene.scale)*scene.scale + window.offset.y
+		if !window.textInk {
+			fitEmojiToLine(lines[i], verticalOffset+window.offset.y)
+		}
 		if window.textInk || width*height > goTextAtlasMaxArea {
 			addLineInk(&ink, lines[i], textLineX(node, line, scene.scale))
 		}
@@ -206,13 +217,17 @@ func (scene *kiwiScene) renderTextAt(ctx context.Context, node *KiwiNode, window
 	if window.textInk && baseSize > 2*filterTileSize {
 		samples.levels = 256
 	}
-	canvas := scene.pool.allocNRGBA(image.Rect(0, 0, width, height))
 	if window.supersampled {
 		samples = glyphSampling{grid: 1, levels: 255, quantizePaint: true}
 	} else if largePath {
 		// 超出图集容量的字形按 4×4 规则网格覆盖，绘制前先量化填充透明度。
 		samples = glyphSampling{grid: 2, levels: 256, regular: true, quantizePaint: true}
 	}
+	bounds := image.Rect(0, 0, width, height)
+	if direct && !window.textInk && len(runs) == 1 && drawTextOnBackdrop(window, bounds, lines, node, runs[0].style, scene.scale, samples) {
+		return nil, ctx.Err()
+	}
+	canvas := scene.pool.allocNRGBA(bounds)
 	if !window.textInk && !window.supersampled {
 		window.copyOpaqueBackdrop(canvas)
 	}
@@ -238,6 +253,25 @@ func (ink pathBounds) exceedsTextAtlas() bool {
 	width := math.Ceil(ink.max.x) - math.Floor(ink.min.x)
 	height := math.Ceil(ink.max.y) - math.Floor(ink.min.y)
 	return ink.set && width*height > goTextAtlasMaxArea
+}
+
+// 彩色字体的位图可能占满整个 em，直接套用正文基线会切掉顶部。
+// 仅移动超出行盒且能完整放入的独立位图，保留组合字形的塑形偏移。
+func fitEmojiToLine(line goTextLine, top float64) {
+	for _, run := range line.runs {
+		if run.Face == nil || len(run.Face.BitmapSizes()) == 0 || !strings.Contains(strings.ToLower(run.Face.Describe().Family), "emoji") {
+			continue
+		}
+		for i := range run.Glyphs {
+			g := &run.Glyphs[i]
+			h := -float64(g.Height) / 64
+			y := line.baseline - float64(g.YBearing)/64
+			if g.YOffset != 0 || h <= 0 || h > line.height || (y >= top && y+h <= top+line.height) {
+				continue
+			}
+			g.YOffset = fixed.Int26_6(math.Round((y - top - (line.height-h)/2) * 64))
+		}
+	}
 }
 
 func addLineInk(bounds *pathBounds, line goTextLine, x float64) {
@@ -458,8 +492,20 @@ func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs [
 		families := append([]string{run.style.fontName.Family}, hints...)
 		families = compactTextFamilies(families)
 		loaded := false
+		covered := false
+		var missing map[rune]bool
 		for _, source := range prioritizeTextFontSources(paths, families) {
-			faces, err := scene.fonts.cachedTextFaces(source.path, run.style.fontWeight, run.style.fontName.Style)
+			// 主字体仅缺少少数字符时，先按 cmap 判定候选是否能补字。
+			// 例如中文段落中的一个表情，无需展开几套完整的中文轮廓表。
+			if len(missing) > 0 && len(source.families) == 0 && !collectionMayCover(source.path, missing) {
+				continue
+			}
+			// 大型彩色字体会挤出已解析的中文字体。仅在已有字形完整覆盖普通
+			// 文本时省掉系统兜底字体，保留显式指定的字体和表情序列。
+			if covered && len(source.families) == 0 && isEmojiFallback(source.path) && !needsEmojiFont(text, families) {
+				continue
+			}
+			faces, err := scene.fonts.facesForText(source, families, run.style, text, node.MaxLines > 0)
 			if err != nil {
 				continue
 			}
@@ -468,6 +514,11 @@ func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs [
 				description := face.Describe()
 				location := fontscan.Location{File: source.path, Index: uint16(index)}
 				if len(source.families) == 0 {
+					// 表情字体通常只有 Regular。列入精确回退族，避免中文正文的
+					// Medium/Bold 字重过滤掉唯一能绘制该字符的字体。
+					if isEmojiFallback(source.path) && !slices.Contains(families, description.Family) {
+						families = append(families, description.Family)
+					}
 					// 系统字体按自身 family/weight/style 注册，TTC 中多个字重可被字体查询正确选中。
 					fontMap.AddFace(face, location, description)
 					continue
@@ -480,8 +531,14 @@ func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs [
 					fontMap.AddFace(face, location, alias)
 				}
 			}
-			if source.families[run.style.fontName.Family] && coversText(faces[0], text, node.MaxLines > 0) {
-				break
+			matchesFamily := source.families[run.style.fontName.Family]
+			if (matchesFamily || !covered) && coversText(faces[0], text, node.MaxLines > 0) {
+				if matchesFamily {
+					break
+				}
+				covered = true
+			} else if matchesFamily && len(faces) == 1 {
+				missing = missingGlyphs(faces, text, node.MaxLines > 0)
 			}
 		}
 		if !loaded {
@@ -500,6 +557,31 @@ func (scene *kiwiScene) textFontMaps(ctx context.Context, node *KiwiNode, runs [
 		maps[key] = fontMap
 	}
 	return maps, nil
+}
+
+func isEmojiFallback(path string) bool {
+	switch filepath.Base(path) {
+	case "Apple Color Emoji.ttc", "seguiemj.ttf", "NotoColorEmoji.ttf":
+		return true
+	}
+	return false
+}
+
+func needsEmojiFont(text []rune, families []string) bool {
+	for _, family := range families {
+		if strings.Contains(strings.ToLower(family), "emoji") {
+			return true
+		}
+	}
+	for _, r := range text {
+		if r <= unicode.MaxASCII || unicode.Is(unicode.Han, r) || (0xff01 <= r && r <= 0xff5e) {
+			continue
+		}
+		if !unicode.IsLetter(r) && !unicode.IsSpace(r) && !strings.ContainsRune("。，、：；！？‘’“”《》【】（）—…·", r) {
+			return true
+		}
+	}
+	return false
 }
 
 func prioritizeTextFontSources(sources []goTextFontSource, families []string) []goTextFontSource {
@@ -667,22 +749,76 @@ func (scene *kiwiScene) resolveTextSources(ctx context.Context, node *KiwiNode) 
 	return sources, compactTextFamilies(hints)
 }
 
+// 只在系统集合中按字体族筛选。显式别名和无法匹配的集合沿用完整回退链。
+func (cache *goFontCache) facesForText(source goTextFontSource, families []string, style goTextStyle, text []rune, ellipsis bool) ([]*tfont.Face, error) {
+	path := source.path
+	if len(source.families) != 0 || !strings.EqualFold(filepath.Ext(path), ".ttc") {
+		return cache.cachedTextFaces(path, style.fontWeight, style.fontName.Style)
+	}
+	stem := textFamilyKey(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+	// 彩色字体集合的常规和 UI 字体可共享一张很大的位图表。按请求优先级
+	// 选族，缺字时仍由下方的 cmap 检查决定是否需要展开其余字体。
+	if isEmojiFallback(path) {
+		families = append(append([]string(nil), families...), strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+	}
+	for _, family := range families {
+		if !strings.HasPrefix(strings.TrimPrefix(textFamilyKey(family), "."), stem) {
+			continue
+		}
+		faces, err := cache.cachedFamilyFaces(path, tfont.NormalizeFamily(family), style.fontWeight, style.fontName.Style)
+		if err != nil {
+			break
+		}
+		missing := missingGlyphs(faces, text, ellipsis)
+		if len(missing) == 0 || !collectionMayCover(path, missing) {
+			return faces, nil
+		}
+		break
+	}
+	return cache.cachedTextFaces(path, style.fontWeight, style.fontName.Style)
+}
+
+func missingGlyphs(faces []*tfont.Face, text []rune, ellipsis bool) map[rune]bool {
+	missing := make(map[rune]bool)
+	for _, face := range faces {
+		for _, r := range text {
+			if _, ok := face.NominalGlyph(r); !ok && r != '\n' && r != '\r' {
+				missing[r] = true
+			}
+		}
+		if ellipsis {
+			if _, ok := face.NominalGlyph('…'); !ok {
+				missing['…'] = true
+			}
+		}
+	}
+	return missing
+}
+
 func (cache *goFontCache) cachedTextFaces(path string, weight int, style string) ([]*tfont.Face, error) {
+	return cache.cachedFamilyFaces(path, "", weight, style)
+}
+
+func (cache *goFontCache) cachedFamilyFaces(path, family string, weight int, style string) ([]*tfont.Face, error) {
 	cache.init()
-	bases := cache.filesAll[path]
+	fileKey := path
+	if family != "" {
+		fileKey += "\x00" + family
+	}
+	bases := cache.filesAll[fileKey]
 	if bases == nil {
 		var err error
-		bases, err = parsedFonts.loadAll(path)
+		bases, err = parsedFonts.loadFamily(path, family)
 		if err != nil {
 			return nil, err
 		}
 		if cache.filesAll == nil {
 			cache.filesAll = make(map[string][]*tfont.Font)
 		}
-		cache.filesAll[path] = bases
-		cache.files[path] = bases[0]
+		cache.filesAll[fileKey] = bases
+		cache.files[fileKey] = bases[0]
 	}
-	key := goTextFontKey{path: path, weight: int(clampTextWeight(weight)), style: strings.ToLower(strings.TrimSpace(style))}
+	key := goTextFontKey{path: fileKey, weight: int(clampTextWeight(weight)), style: strings.ToLower(strings.TrimSpace(style))}
 	if cached := cache.faceSets[key]; cached != nil {
 		return cached, nil
 	}
@@ -1013,6 +1149,81 @@ func quantizedTextPaints(paints []KiwiPaint) []KiwiPaint {
 	return result
 }
 
+func canBatchGlyphs(paints []KiwiPaint) bool {
+	return len(paints) == 1 && paints[0].Color != nil && (paints[0].Type == "SOLID" || paints[0].Type == "") && (!paints[0].HasVisible || paints[0].Visible) && activeGoGPU() != nil
+}
+
+func drawTextOnBackdrop(window renderWindow, bounds image.Rectangle, lines []goTextLine, node *KiwiNode, style goTextStyle, scale float64, samples glyphSampling) bool {
+	area := bounds.Add(window.backdropOrigin)
+	if window.backdrop == nil || !area.In(window.backdrop.Rect) || !window.clip.Empty() && !bounds.In(window.clip) {
+		return false
+	}
+	decoration := strings.ToUpper(style.decoration)
+	if strings.Contains(decoration, "UNDERLINE") || strings.Contains(decoration, "STRIKE") {
+		return false
+	}
+	paints := sceneTextPaints(node, style)
+	if !canBatchGlyphs(paints) {
+		return false
+	}
+	if samples.quantizePaint {
+		paints = quantizedTextPaints(paints)
+	}
+	target := *window.backdrop.SubImage(area).(*image.NRGBA)
+	target.Rect = bounds
+	var batch glyphBatch
+	for _, line := range lines {
+		x := textLineX(node, line, scale) + window.offset.x
+		hscale := lineScaleXValue(line)
+		for _, output := range line.runs {
+			if output.Face == nil || output.Size == 0 || len(batch.boxes)+len(output.Glyphs) > 128 {
+				return false
+			}
+			var err error
+			x, err = batch.collect(&target, output, x, line.baseline, paints, node, scale, hscale, samples)
+			if err != nil || batch.failed {
+				return false
+			}
+		}
+	}
+	// 透明背景和 SSAA 下先按原先的透明离屏层量化，再与目标像素合成。
+	// 普通 Over 不会把不透明像素变成半透明。透明底板则要先确认
+	// 待提交的图层是否已将整个文字区域覆盖为不透明。
+	isolated := window.supersampled
+	if !isolated && !target.Opaque() {
+		isolated = true
+		if b := window.batch; b != nil && b.bounds.Overlaps(area.Sub(window.backdrop.Rect.Min)) {
+			b.flush()
+			isolated = !target.Opaque()
+		}
+	}
+	return batch.draw(&target, paints[0], isolated, window.batch, window.backdropOrigin)
+}
+
+func (batch *glyphBatch) collect(canvas *image.NRGBA, output shaping.Output, pen, baseline float64, paints []KiwiPaint, node *KiwiNode, scale, hscale float64, samples glyphSampling) (float64, error) {
+	pixelScale := float64(output.Size) / 64 / float64(output.Face.Upem())
+	samples.batch = batch
+	for _, glyph := range output.Glyphs {
+		if glyph.GlyphID != 0 && (glyph.Width != 0 || glyph.Height != 0) {
+			outline, ok := output.Face.GlyphData(glyph.GlyphID).(tfont.GlyphOutline)
+			if !ok {
+				batch.failed = true
+				break
+			}
+			dotX := pen + float64(glyph.XOffset)/64*hscale
+			dotY := baseline - float64(glyph.YOffset)/64
+			if err := drawGlyphOutline(canvas, outline, dotX, dotY, pixelScale, hscale, paints, node, scale, samples); err != nil {
+				return pen, err
+			}
+			if batch.failed {
+				break
+			}
+		}
+		pen += glyphAdvance(output, glyph) * hscale
+	}
+	return pen, nil
+}
+
 func drawShapedOutput(canvas *image.NRGBA, output shaping.Output, x, baseline float64, paints []KiwiPaint, node *KiwiNode, scale, hscale float64, samples glyphSampling) error {
 	if output.Face == nil || output.Size == 0 {
 		return errors.New("塑形结果缺少字体")
@@ -1021,6 +1232,15 @@ func drawShapedOutput(canvas *image.NRGBA, output shaping.Output, x, baseline fl
 		hscale = 1
 	}
 	pixelScale := float64(output.Size) / 64 / float64(output.Face.Upem())
+	if len(output.Glyphs) > 0 && len(output.Glyphs) <= 128 && canBatchGlyphs(paints) {
+		batch := glyphBatch{}
+		if _, err := batch.collect(canvas, output, x, baseline, paints, node, scale, hscale, samples); err != nil {
+			return err
+		}
+		if !batch.failed && batch.draw(canvas, paints[0], false, nil, image.Point{}) {
+			return nil
+		}
+	}
 	for _, glyph := range output.Glyphs {
 		if glyph.GlyphID == 0 || (glyph.Width == 0 && glyph.Height == 0) {
 			x += glyphAdvance(output, glyph) * hscale
@@ -1041,12 +1261,17 @@ func drawGlyphData(canvas *image.NRGBA, data tfont.GlyphData, glyph shaping.Glyp
 	case tfont.GlyphOutline:
 		return drawGlyphOutline(canvas, value, originX, originY, scale, hscale, paints, node, sceneScale, samples)
 	case tfont.GlyphBitmap:
-		if value.Outline != nil {
+		// sbix 同时提供的轮廓可能仅用于占位，彩色位图优先。
+		colorBitmap := value.Format == tfont.PNG || value.Format == tfont.JPG || value.Format == tfont.TIFF
+		if colorBitmap && drawGlyphBitmap(canvas, value, glyph, output, originX, originY) == nil {
+			return nil
+		}
+		if value.Outline != nil && len(value.Outline.Segments) > 0 {
 			if err := drawGlyphOutline(canvas, *value.Outline, originX, originY, scale, hscale, paints, node, sceneScale, samples); err == nil {
 				return nil
 			}
 		}
-		if err := drawGlyphBitmap(canvas, value, glyph, output, originX, originY); err != nil {
+		if colorBitmap || drawGlyphBitmap(canvas, value, glyph, output, originX, originY) != nil {
 			drawMissingGlyph(canvas, glyph, output, originX, originY, paints, node, sceneScale)
 		}
 		return nil
@@ -1069,7 +1294,7 @@ func drawGlyphBitmap(canvas *image.NRGBA, bitmap tfont.GlyphBitmap, glyph shapin
 	source := image.Image(nil)
 	switch bitmap.Format {
 	case tfont.PNG, tfont.JPG, tfont.TIFF:
-		decoded, _, err := image.Decode(bytes.NewReader(bitmap.Data))
+		decoded, err := decodeRenderBitmap(bitmap.Data)
 		if err != nil {
 			return err
 		}
@@ -1086,17 +1311,12 @@ func drawGlyphBitmap(canvas *image.NRGBA, bitmap tfont.GlyphBitmap, glyph shapin
 	height := max(1, int(math.Round(-float64(glyph.Height)/64)))
 	left := int(math.Round(originX + float64(glyph.XBearing)/64))
 	top := int(math.Round(originY - float64(glyph.YBearing)/64))
-	rect := image.Rect(left, top, left+width, top+height).Intersect(canvas.Bounds())
-	if rect.Empty() {
+	rect := image.Rect(left, top, left+width, top+height)
+	if !rect.Overlaps(canvas.Rect) {
 		return nil
 	}
-	sourcePoint := image.Point{
-		X: int(float64(rect.Min.X-left) * float64(source.Bounds().Dx()) / float64(width)),
-		Y: int(float64(rect.Min.Y-top) * float64(source.Bounds().Dy()) / float64(height)),
-	}
-	scaled := image.NewNRGBA(rect)
-	ximage.CatmullRom.Scale(scaled, scaled.Bounds(), source, source.Bounds().Add(sourcePoint), draw.Over, nil)
-	draw.Draw(canvas, rect, scaled, rect.Min, draw.Over)
+	// 保持完整字形的采样比例，只裁剪目标写入区域。
+	scaleRenderImage(canvas, rect, source, source.Bounds(), true)
 	return nil
 }
 
@@ -1153,13 +1373,22 @@ func drawMissingGlyph(canvas *image.NRGBA, glyph shaping.Glyph, output shaping.O
 func downsampleText2(source *image.NRGBA) *image.NRGBA {
 	width, height := source.Rect.Dx()/2, source.Rect.Dy()/2
 	result := image.NewNRGBA(image.Rect(0, 0, width, height))
+	if gpuImageResample(source, result.Pix, width, height, gpuImageSSAA) {
+		return result
+	}
+	downsampleText2CPU(source, result)
+	return result
+}
+
+func downsampleText2CPU(source, result *image.NRGBA) {
+	width, height := result.Rect.Dx(), result.Rect.Dy()
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
 			var premul [3]int
 			alpha := 0
 			for dy := 0; dy < 2; dy++ {
 				for dx := 0; dx < 2; dx++ {
-					sourceOffset := source.PixOffset(2*x+dx, 2*y+dy)
+					sourceOffset := (2*y+dy)*source.Stride + (2*x+dx)*4
 					a := int(source.Pix[sourceOffset+3])
 					alpha += a
 					premul[0] += int(source.Pix[sourceOffset]) * a / 255
@@ -1178,7 +1407,6 @@ func downsampleText2(source *image.NRGBA) *image.NRGBA {
 			}
 		}
 	}
-	return result
 }
 
 func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, originY, scale, hscale float64, paints []KiwiPaint, node *KiwiNode, sceneScale float64, samples glyphSampling) error {
@@ -1210,7 +1438,6 @@ func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, 
 	if right <= left || bottom <= top {
 		return nil
 	}
-	mask := image.NewAlpha(image.Rect(0, 0, right-left, bottom-top))
 	quality := samples.grid
 	if samples.regular {
 		quality = 4
@@ -1219,6 +1446,10 @@ func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, 
 	if err != nil {
 		return err
 	}
+	if samples.batch != nil {
+		return sampleGlyph(&image.Alpha{Rect: image.Rect(left, top, right, bottom)}, edges, samples)
+	}
+	mask := image.NewAlpha(image.Rect(0, 0, right-left, bottom-top))
 	if err := sampleGlyph(mask, edges, samples); err != nil {
 		return err
 	}
@@ -1282,6 +1513,16 @@ func drawMaskColor(canvas *image.NRGBA, mask *image.Alpha, offset image.Point, f
 	strength := float64(float32(textPaintAlpha(fill, opacity)))
 	// 实心区域与背景混合时先量化剩余透射率，边缘覆盖率仍按最近值量化。
 	fullAlpha := 255 - byte(math.Round(255*(1-strength)))
+	area := mask.Rect.Sub(mask.Rect.Min).Add(offset).Intersect(canvas.Rect)
+	if area.Empty() {
+		return
+	}
+	value.A = fullAlpha
+	p := pixelParams{op: pixelGlyph, color: packedColor(value)}
+	p.extra[0] = float32(strength)
+	if p.submit(colorPlane(canvas, area), pixelPlane{}, alphaPlane(mask, area.Sub(offset).Add(mask.Rect.Min))) {
+		return
+	}
 	for y := 0; y < mask.Bounds().Dy(); y++ {
 		for x := 0; x < mask.Bounds().Dx(); x++ {
 			alpha := mask.AlphaAt(x, y).A
@@ -1382,7 +1623,7 @@ func drawTextDecoration(canvas *image.NRGBA, left, right, y float64, style goTex
 	rect := image.Rect(x0, y0, x1, min(canvas.Bounds().Dy(), y0+thickness))
 	paint := paints
 	if len(paint) == 0 {
-		draw.Draw(canvas, rect, image.NewUniform(color.NRGBA{A: 255}), image.Point{}, draw.Over)
+		fillRenderRect(canvas, rect, color.NRGBA{A: 255}, false)
 		return
 	}
 	value := paint[0]
@@ -1390,7 +1631,7 @@ func drawTextDecoration(canvas *image.NRGBA, left, right, y float64, style goTex
 		return
 	}
 	colorValue := textPaintColor(*value.Color, 1)
-	draw.Draw(canvas, rect, image.NewUniform(colorValue), image.Point{}, draw.Over)
+	fillRenderRect(canvas, rect, colorValue, false)
 }
 
 func sceneTextPaints(node *KiwiNode, style goTextStyle) []KiwiPaint {

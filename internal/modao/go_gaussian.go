@@ -1,6 +1,7 @@
 package modao
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -463,9 +464,38 @@ func filterTiles(canvas, bounds image.Rectangle) iter.Seq[image.Rectangle] {
 	}
 }
 
-// 所有分块都读取原始背景，最后一次性按遮罩混合，防止相邻块重复模糊。
+// 只比较有效列，子图的行尾可能属于别的图层。
+func emptyBackdropMask(mask *image.Alpha) bool {
+	if mask.Rect.Empty() {
+		return true
+	}
+	for y := range mask.Rect.Dy() {
+		row := mask.Pix[y*mask.Stride:][:mask.Rect.Dx()]
+		if row[0] != 0 || !bytes.Equal(row[1:], row[:len(row)-1]) {
+			return false
+		}
+	}
+	return true
+}
+
 func gaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, canvas image.Rectangle, sigma float64) error {
+	if err := ctx.Err(); err != nil || emptyBackdropMask(mask) {
+		return err
+	}
 	region := mask.Rect
+	if !region.In(dst.Rect) {
+		return fmt.Errorf("背景遮罩超出画布")
+	}
+	local := *dst.SubImage(region).(*image.NRGBA)
+	local.Rect = region.Sub(region.Min)
+	localMask := *mask
+	localMask.Rect = local.Rect
+	// 整区使用同一个降采样网格，避免相邻分块独立舍入尺寸时出现接缝。
+	// 限制额外工作缓冲的峰值，跨画布边界时保留原有裁剪语义。
+	if region.In(canvas) && region.Dx()*region.Dy() <= 4<<20 {
+		return applyGaussianBackdrop(ctx, &local, &localMask, sigma, 0)
+	}
+	// 大画布所有分块都读取原始背景，最后再统一合成。
 	blurred := allocNRGBA(region)
 	defer releaseNRGBA(blurred)
 	var tiles []image.Rectangle
@@ -478,8 +508,12 @@ func gaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, 
 				return err
 			}
 			bounds := tile.Inset(-filterTilePadding).Intersect(region)
+			source := dst.SubImage(bounds).(*image.NRGBA)
+			if gpuGaussianPixels(source.Pix, source.Stride, true, blurred, bounds, tile.Intersect(region), sigma, gaussianBackground) {
+				continue
+			}
 			input := allocRGBA(bounds.Sub(bounds.Min))
-			premulNRGBAToRGBA(input, dst.SubImage(bounds).(*image.NRGBA))
+			premulNRGBAToRGBA(input, source)
 			gErr := gaussianOutput(ctx, input, blurred, bounds, tile.Intersect(region), sigma, gaussianBackground)
 			releaseRGBA(input)
 			if gErr != nil {
@@ -491,10 +525,6 @@ func gaussianBackdrop(ctx context.Context, dst *image.NRGBA, mask *image.Alpha, 
 	if err != nil {
 		return err
 	}
-	local := *dst.SubImage(region).(*image.NRGBA)
-	local.Rect = region.Sub(region.Min)
-	localMask := *mask
-	localMask.Rect = local.Rect
 	blurred.Rect = local.Rect
 	return compositeBackdrop(ctx, &local, blurred, &localMask)
 }
@@ -528,7 +558,18 @@ func (scene *kiwiScene) blurEllipsePaint(node *KiwiNode) (*fillSource, error) {
 }
 
 func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, paint *fillSource, layers []ellipseLayer, scale float64, bounds, output image.Rectangle) error {
-	input := image.NewRGBA(bounds.Sub(bounds.Min))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sigma := node.Effects[0].Radius * scale * gaussianSigmaFactor
+	if src != nil && paint == nil && len(layers) == 0 && bounds.In(src.Rect) {
+		part := src.SubImage(bounds).(*image.NRGBA)
+		if gpuGaussianPixels(part.Pix, part.Stride, true, result, bounds, output, sigma, gaussianForeground) {
+			return nil
+		}
+	}
+	input := allocRGBA(bounds.Sub(bounds.Min))
+	defer releaseRGBA(input)
 	for _, layer := range layers {
 		if err := layer.draw(ctx, input, bounds); err != nil {
 			return err
@@ -557,7 +598,7 @@ func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, pai
 			input.Pix[j+3] = byte(alpha)
 		}
 	}
-	return gaussianOutput(ctx, input, result, bounds, output, node.Effects[0].Radius*scale*gaussianSigmaFactor, gaussianForeground)
+	return gaussianOutput(ctx, input, result, bounds, output, sigma, gaussianForeground)
 }
 
 func gaussianOutput(ctx context.Context, input *image.RGBA, result *image.NRGBA, bounds, output image.Rectangle, sigma float64, mode gaussianMode) error {

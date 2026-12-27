@@ -13,7 +13,7 @@ func InspectDesignInput(data []byte) (*InspectResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := extractInspectMetadata(roots, inputDiag)
+	res := extractInspectMetadata(roots, inputDiag, nil)
 	return &res, nil
 }
 
@@ -26,7 +26,14 @@ func ExtractDesignTokens(data []byte) (*ExtractedTokens, error) {
 	return &inspected.Tokens, nil
 }
 
-func extractInspectMetadata(roots []*SpecNode, initialDiag []string) InspectResult {
+func extractInspectMetadata(roots []*SpecNode, initialDiag []string, opts *CodegenOptions) InspectResult {
+	diag := append([]string{}, initialDiag...)
+	var diagnose func(*SpecNode)
+	if opts != nil {
+		diagnose = nodeDiagnostics(*opts, &diag)
+	}
+	palette := ColorPalette{Colors: []PaletteColor{}}
+	collectColors := paletteCollector(&palette)
 	var layers []LayerInfo
 	var assets []AssetRef
 	colorSet := map[string]struct{}{}
@@ -41,6 +48,10 @@ func extractInspectMetadata(roots []*SpecNode, initialDiag []string) InspectResu
 	visit = func(n *SpecNode, parentID string) {
 		if n == nil {
 			return
+		}
+		collectColors(n)
+		if diagnose != nil {
+			diagnose(n)
 		}
 		layers = append(layers, LayerInfo{
 			ID:          n.ID,
@@ -111,7 +122,7 @@ func extractInspectMetadata(roots []*SpecNode, initialDiag []string) InspectResu
 			if t.Color != "" {
 				colorSet[t.Color] = struct{}{}
 			}
-			sig := strings.TrimSpace(fmt.Sprintf("%s %spx %s", t.FontFamily, fmtCodeNum(t.FontSize), fmtCodeNum(t.FontWeight)))
+			sig := strings.TrimSpace(t.FontFamily + " " + fmtCodeNum(t.FontSize) + "px " + fmtCodeNum(t.FontWeight))
 			if sig != "" {
 				typoSet[sig] = struct{}{}
 			}
@@ -156,10 +167,6 @@ func extractInspectMetadata(roots []*SpecNode, initialDiag []string) InspectResu
 	if typos == nil {
 		typos = []string{}
 	}
-	diag := append([]string(nil), initialDiag...)
-	if diag == nil {
-		diag = []string{}
-	}
 
 	return InspectResult{
 		Layers:     layers,
@@ -172,20 +179,23 @@ func extractInspectMetadata(roots []*SpecNode, initialDiag []string) InspectResu
 			Radii:      sortedKeys(radiusSet),
 			Variables:  vars,
 		},
-		Palette:     extractColorPalette(roots),
+		Palette:     palette,
 		Diagnostics: diag,
 	}
 }
 
-func extractColorPalette(roots []*SpecNode) ColorPalette {
+func paletteCollector(palette *ColorPalette) func(*SpecNode) {
 	white := rgbaColor{R: 255, G: 255, B: 255, A: 1}
 	black := rgbaColor{R: 0, G: 0, B: 0, A: 1}
 	seenColors := map[string]bool{}
 	seenGrads := map[string]bool{}
-	var colors []PaletteColor
-	var grads []PaletteGradient
+	seenRaw := map[string]bool{}
 
 	addColor := func(raw string) {
+		if raw == "" || seenRaw[raw] {
+			return
+		}
+		seenRaw[raw] = true
 		c, ok := parseColorString(raw)
 		if !ok {
 			return
@@ -200,7 +210,7 @@ func extractColorPalette(roots []*SpecNode) ColorPalette {
 		if op >= 0.995 {
 			op = 0
 		}
-		colors = append(colors, PaletteColor{
+		palette.Colors = append(palette.Colors, PaletteColor{
 			Hex:           c.hex6(),
 			Opacity:       op,
 			TailwindName:  twName,
@@ -214,14 +224,10 @@ func extractColorPalette(roots []*SpecNode) ColorPalette {
 			return
 		}
 		seenGrads[css] = true
-		grads = append(grads, PaletteGradient{Type: p.Type, CSSPreview: css})
+		palette.Gradients = append(palette.Gradients, PaletteGradient{Type: p.Type, CSSPreview: css})
 	}
 
-	var visit func(*SpecNode)
-	visit = func(n *SpecNode) {
-		if n == nil {
-			return
-		}
+	return func(n *SpecNode) {
 		for _, c := range n.Fills {
 			addColor(c)
 		}
@@ -242,26 +248,18 @@ func extractColorPalette(roots []*SpecNode) ColorPalette {
 		if n.Text != nil && n.Text.Color != "" {
 			addColor(n.Text.Color)
 		}
-		for _, ch := range n.Children {
-			visit(ch)
-		}
 	}
-	for _, r := range roots {
-		visit(r)
-	}
-	if colors == nil {
-		colors = []PaletteColor{}
-	}
-	return ColorPalette{Colors: colors, Gradients: grads}
 }
 
-func collectConvertDiagnostics(roots []*SpecNode, opts CodegenOptions) []string {
+func nodeDiagnostics(opts CodegenOptions, out *[]string) func(*SpecNode) {
 	target := opts.Target
 	isNative := target == "flutter" || target == "swiftui" || target == "compose"
 	isTailwind := target == "tailwind" || target == "react-tailwind" || target == "vue-tailwind" || target == "twig"
 
 	seen := map[string]bool{}
-	var out []string
+	for _, d := range *out {
+		seen[d] = true
+	}
 	warn := func(n *SpecNode, msg string) {
 		label := n.Name
 		if label == "" {
@@ -270,15 +268,11 @@ func collectConvertDiagnostics(roots []*SpecNode, opts CodegenOptions) []string 
 		full := label + " (" + n.ID + "): " + msg
 		if !seen[full] {
 			seen[full] = true
-			out = append(out, full)
+			*out = append(*out, full)
 		}
 	}
 
-	var visit func(*SpecNode)
-	visit = func(n *SpecNode) {
-		if n == nil {
-			return
-		}
+	return func(n *SpecNode) {
 		if n.IsMask && isNative {
 			warn(n, fmt.Sprintf("%s 不支持完整保留该遮罩（%s），请核对裁切结果", target, n.MaskType))
 		}
@@ -335,12 +329,5 @@ func collectConvertDiagnostics(roots []*SpecNode, opts CodegenOptions) []string 
 		if n.Text != nil && len(n.FillPaints) > 0 && strings.HasPrefix(n.FillPaints[0].Type, "GRADIENT_") && isNative {
 			warn(n, fmt.Sprintf("%s 文本使用渐变首色近似", target))
 		}
-		for _, ch := range n.Children {
-			visit(ch)
-		}
 	}
-	for _, r := range roots {
-		visit(r)
-	}
-	return out
 }

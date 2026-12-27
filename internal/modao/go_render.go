@@ -5,18 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/png"
 	"math"
 	"os"
 	"slices"
 	"sync/atomic"
 
 	"github.com/yuantongkang/modao-d2c/internal/session"
+	"golang.org/x/image/math/f64"
 )
 
-const GoPNGRenderer = "go:kiwi-v8"
+const GoPNGRenderer = "go:kiwi-v11"
 const GoSVGRenderer = "go:svg-v1"
-const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v8"
+const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v11"
 
 func canExportVector(doc *KiwiDoc, id string, depth int) bool {
 	node := doc.ByID[id]
@@ -59,6 +59,7 @@ type kiwiScene struct {
 	images          goImageCache
 	sharedImages    *goImageCache
 	imagePaths      map[string]string
+	imageLoads      map[string]func()
 	fonts           goFontCache
 	pool            *pixelPool
 	doc             *KiwiDoc
@@ -67,6 +68,7 @@ type kiwiScene struct {
 	nodes           int
 	sharedRemaining *atomic.Int64
 	sharedNodes     *atomic.Int64
+	disableBatch    bool
 }
 
 func (scene *kiwiScene) incNodes(delta int) int {
@@ -120,11 +122,13 @@ func (scene *kiwiScene) forkWorker() *kiwiScene {
 		offline:         scene.offline,
 		sharedImages:    scene.imageCache(),
 		imagePaths:      scene.imagePaths,
+		imageLoads:      scene.imageLoads,
 		pool:            scene.pool,
 		doc:             scene.doc,
 		scale:           scene.scale,
 		sharedRemaining: scene.sharedRemaining,
 		sharedNodes:     scene.sharedNodes,
+		disableBatch:    scene.disableBatch,
 	}
 }
 
@@ -158,19 +162,39 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 	scene.ensureSharedCounters()
 	if scene.offline {
 		scene.imagePaths = EnsureCachedImages(ctx, scene.config, scene.auth, CollectSubtreeImageHashes(doc, id), true)
-		scene.prefetchImages(ctx)
+		if wait := scene.prefetchImages(ctx); wait != nil {
+			defer wait()
+		}
 	}
 	pixels, left, top, err := scene.renderClipped(ctx, root, 0, nil, window)
+	if errors.Is(err, errCanvasBatch) && ctx.Err() == nil {
+		// GPU 设备中途失效时丢弃尚未发布的画布，从头走逐操作回退路径。
+		retry := scene.forkWorker()
+		retry.disableBatch = true
+		retry.sharedNodes, retry.sharedRemaining = nil, nil
+		retry.remaining = 8 * maxRasterPixels
+		retry.ensureSharedCounters()
+		pixels, left, top, err = retry.renderClipped(ctx, root, 0, nil, window)
+	}
 	if err != nil {
 		return err
 	}
 	defer func() { scene.pool.releaseNRGBA(pixels) }()
-	if ssaa {
-		down := downsampleText2(pixels)
+	matrix := root.Transform
+	rotate := matrix != nil && (matrix.M00 != 1 || matrix.M01 != 0 || matrix.M10 != 0 || matrix.M11 != 1)
+	var packed []byte
+	if !rotate {
+		packed = scene.sharedPNGRows(pixels, ssaa)
+		defer scene.pool.releaseBytes(packed)
+	}
+	filtered := false
+	if ssaa && packed == nil {
+		down, sub := scene.resolvePNG(pixels, !rotate)
+		filtered = sub
 		scene.pool.releaseNRGBA(pixels)
 		pixels = down
 	}
-	if matrix := root.Transform; matrix != nil && (matrix.M00 != 1 || matrix.M01 != 0 || matrix.M10 != 0 || matrix.M11 != 1) {
+	if rotate {
 		var minX, minY float64
 		rotated, rx, ry, rotErr := rotateRoot(pixels, *matrix)
 		if rotErr != nil {
@@ -179,6 +203,14 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		scene.pool.releaseNRGBA(pixels)
 		pixels, minX, minY = rotated, rx, ry
 		left, top = matrix.M00*left+matrix.M01*top+minX/scale, matrix.M10*left+matrix.M11*top+minY/scale
+	}
+	size := pixels.Rect.Size()
+	if packed != nil {
+		if ssaa {
+			size = size.Div(2)
+		}
+		scene.pool.releaseNRGBA(pixels)
+		pixels = nil
 	}
 	// 切图使用可见区域，整板截图必须与画板本身同尺寸。
 	if captureSize != "" {
@@ -193,8 +225,8 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 				return err
 			}
 		}
-		if pixels.Rect.Dx() != width || pixels.Rect.Dy() != height {
-			return fmt.Errorf("%w：可见区域 %dx%d 与画板尺寸 %dx%d 不一致", ErrGoRenderUnsupported, pixels.Rect.Dx(), pixels.Rect.Dy(), width, height)
+		if size.X != width || size.Y != height {
+			return fmt.Errorf("%w：可见区域 %dx%d 与画板尺寸 %dx%d 不一致", ErrGoRenderUnsupported, size.X, size.Y, width, height)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -205,13 +237,14 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		return err
 	}
 	if bounds != nil {
-		*bounds = SliceRenderBounds{OffsetX: left, OffsetY: top, Width: float64(pixels.Rect.Dx()) / scale, Height: float64(pixels.Rect.Dy()) / scale}
+		*bounds = SliceRenderBounds{OffsetX: left, OffsetY: top, Width: float64(size.X) / scale, Height: float64(size.Y) / scale}
 	}
-	if pixels.Rect.Dx()*pixels.Rect.Dy() >= 256<<10 {
-		return errors.Join(encodeScenePNG(ctx, file, pixels), file.Close(), ctx.Err())
+	if packed != nil {
+		err = encodePNGBands(ctx, file, size, nil, true, packed)
+	} else {
+		err = encodeFinalPNG(ctx, file, pixels, filtered)
 	}
-	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-	return errors.Join(encoder.Encode(file, pixels), file.Close(), ctx.Err())
+	return errors.Join(err, file.Close(), ctx.Err())
 }
 
 func (scene *kiwiScene) supersampleFullPNG(root *KiwiNode, scale float64) bool {
@@ -326,9 +359,15 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 			} else if canSkipSolidRectMask(&local, scene.scale) {
 				pixels, err = scene.fillSolidRect(ctx, &local)
 			} else {
-				mask, left, top, err = scene.mask(ctx, &local)
-				if err == nil {
-					pixels, err = scene.fill(ctx, &local, mask, left, top, window)
+				needsChildClip := len(children) > 0 && !local.FrameMaskDisabled && (local.CornerRadius > 0 || local.CornerIndependent || local.CornerToolIndependent)
+				if !needsChildClip && res.canFuseSolid() {
+					pixels, left, top, err = scene.rasterSolid(ctx, &local)
+				}
+				if pixels == nil && err == nil {
+					mask, left, top, err = scene.mask(ctx, &local)
+					if err == nil {
+						pixels, err = scene.fill(ctx, &local, mask, left, top, window)
+					}
 				}
 			}
 		}
@@ -361,7 +400,15 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 			}
 			local.FillPaints = local.StrokePaints
 			window.backdrop = nil
-			stroke, strokeErr := scene.fill(ctx, &local, outline, sx, sy, window)
+			pos := image.Pt(int(math.Round((sx-left)*scene.scale)), int(math.Round((sy-top)*scene.scale)))
+			var stroke *image.NRGBA
+			direct := false
+			if pixels != nil && outline != nil && len(local.StrokePaints) == 1 && outline.Rect.Add(pos).In(pixels.Rect) {
+				direct, strokeErr = scene.drawMaskedSolid(ctx, pixels, &local, local.StrokePaints[0], outline, f64.Aff3{1, 0, float64(pos.X), 0, 1, float64(pos.Y)}, image.Rectangle{})
+			}
+			if !direct && strokeErr == nil {
+				stroke, strokeErr = scene.fill(ctx, &local, outline, sx, sy, window)
+			}
 			scene.pool.releaseAlpha(outline)
 			if strokeErr != nil {
 				scene.pool.releaseNRGBA(pixels)
@@ -369,8 +416,7 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 			}
 			if pixels == nil {
 				pixels, left, top = stroke, sx, sy
-			} else {
-				pos := image.Pt(int(math.Round((sx-left)*scene.scale)), int(math.Round((sy-top)*scene.scale)))
+			} else if !direct {
 				strokeRect := stroke.Rect.Add(pos)
 				union := pixels.Rect.Union(strokeRect)
 				if union != pixels.Rect {
@@ -671,6 +717,9 @@ func (scene *kiwiScene) fillSolidRect(ctx context.Context, node *KiwiNode) (*ima
 		return scene.pool.allocNRGBA(rect), ctx.Err()
 	}
 	result := scene.pool.allocNRGBARaw(rect)
+	if gpuFill(result, rect, fill, true, nil, 1) {
+		return result, ctx.Err()
+	}
 	row := result.Pix[:result.Stride]
 	for x := 0; x < len(row); x += 4 {
 		row[x], row[x+1], row[x+2], row[x+3] = fill.R, fill.G, fill.B, fill.A
@@ -698,8 +747,16 @@ func canSkipContainerMask(node *KiwiNode) bool {
 }
 
 func shapeRect(node *KiwiNode, scale float64) (image.Rectangle, error) {
+	w, h, err := shapeDimensions(node, scale)
+	if err != nil {
+		return image.Rectangle{}, err
+	}
+	return image.Rect(0, 0, int(math.Ceil(w)), int(math.Ceil(h))), nil
+}
+
+func shapeDimensions(node *KiwiNode, scale float64) (float64, float64, error) {
 	if node.Size == nil {
-		return image.Rectangle{}, fmt.Errorf("%w：缺少尺寸", ErrGoRenderUnsupported)
+		return 0, 0, fmt.Errorf("%w：缺少尺寸", ErrGoRenderUnsupported)
 	}
 	width, height := node.Size.X*scale, node.Size.Y*scale
 	if math.Abs(width-math.Round(width)) < 1e-4 {
@@ -713,9 +770,35 @@ func shapeRect(node *KiwiNode, scale float64) (image.Rectangle, error) {
 		limit = 24 << 20
 	}
 	if !isFinitePositive(width) || !isFinitePositive(height) || max(width, height) > 32768 || math.Ceil(width)*math.Ceil(height) > float64(limit) {
-		return image.Rectangle{}, fmt.Errorf("%w：形状尺寸超出范围", ErrGoRenderUnsupported)
+		return 0, 0, fmt.Errorf("%w：形状尺寸超出范围", ErrGoRenderUnsupported)
 	}
-	return image.Rect(0, 0, int(math.Ceil(width)), int(math.Ceil(height))), nil
+	return width, height, nil
+}
+
+func shapeCorners(node *KiwiNode, scale, width, height float64) ([4]float64, error) {
+	rx := min(node.CornerRadius*scale, width/2, height/2)
+	if math.IsNaN(rx) || rx < 0 {
+		return [4]float64{}, errors.New("图层圆角无效")
+	}
+	if node.Type == "ELLIPSE" {
+		return [4]float64{}, nil
+	}
+	radii := [4]float64{rx, rx, rx, rx}
+	// 独立圆角用稀疏字段保存，缺失的角取零，普通圆角才继承统一半径。
+	if node.CornerIndependent || node.CornerToolIndependent {
+		radii = [4]float64{}
+	}
+	for index, has := range []bool{node.HasCornerTopLeft, node.HasCornerTopRight, node.HasCornerBottomLeft, node.HasCornerBottomRight} {
+		if !has {
+			continue
+		}
+		value := [4]float64{node.CornerTopLeft, node.CornerTopRight, node.CornerBottomLeft, node.CornerBottomRight}[index]
+		if !paintFinite(value) || value < 0 {
+			return radii, errors.New("独立圆角无效")
+		}
+		radii[index] = min(value*scale, width/2, height/2)
+	}
+	return radii, nil
 }
 
 // 椭圆按隐式曲线计算覆盖率，圆角矩形按每个采样行的左右交点填充。
@@ -724,26 +807,28 @@ func shapeMask(ctx context.Context, node *KiwiNode, scale float64) (*image.Alpha
 }
 
 func shapeMaskPool(ctx context.Context, node *KiwiNode, scale float64, pool *pixelPool) (*image.Alpha, error) {
-	width, height := node.Size.X*scale, node.Size.Y*scale
-	if math.Abs(width-math.Round(width)) < 1e-4 {
-		width = math.Round(width)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if math.Abs(height-math.Round(height)) < 1e-4 {
-		height = math.Round(height)
+	width, height, err := shapeDimensions(node, scale)
+	if err != nil {
+		return nil, err
 	}
-	// 宽画板的三倍图可能超过单个矢量路径的面积上限，仍受场景累计像素预算约束。
-	limit := maxRasterPixels
-	if node.Type == "FRAME" {
-		limit = 24 << 20
+	radii, err := shapeCorners(node, scale, width, height)
+	if err != nil {
+		return nil, err
 	}
-	if !isFinitePositive(width) || !isFinitePositive(height) || max(width, height) > 32768 || math.Ceil(width)*math.Ceil(height) > float64(limit) {
-		return nil, fmt.Errorf("%w：形状尺寸超出范围", ErrGoRenderUnsupported)
+	// GPU 覆盖全部像素，避免 CPU 先清空一次共享页。
+	w, h := int(math.Ceil(width)), int(math.Ceil(height))
+	mask := &image.Alpha{Pix: pool.acquire(w*h, false), Stride: w, Rect: image.Rect(0, 0, w, h)}
+	if gpuShape(mask, node, width, height, radii) {
+		if err := ctx.Err(); err != nil {
+			pool.releaseAlpha(mask)
+			return nil, err
+		}
+		return mask, nil
 	}
-	rx := min(node.CornerRadius*scale, width/2, height/2)
-	if math.IsNaN(rx) || rx < 0 {
-		return nil, errors.New("图层圆角无效")
-	}
-	mask := pool.allocAlpha(image.Rect(0, 0, int(math.Ceil(width)), int(math.Ceil(height))))
+	clear(mask.Pix)
 	if node.Type == "ELLIPSE" {
 		if hasActiveArcData(node.ArcData) {
 			rx, ry := width/2, height/2
@@ -770,21 +855,6 @@ func shapeMaskPool(ctx context.Context, node *KiwiNode, scale float64, pool *pix
 			}
 		}
 		return mask, nil
-	}
-	radii := [4]float64{rx, rx, rx, rx}
-	// 独立圆角用稀疏字段保存，缺失的角取零，普通圆角才继承统一半径。
-	if node.CornerIndependent || node.CornerToolIndependent {
-		radii = [4]float64{}
-	}
-	for index, has := range []bool{node.HasCornerTopLeft, node.HasCornerTopRight, node.HasCornerBottomLeft, node.HasCornerBottomRight} {
-		if has {
-			value := [4]float64{node.CornerTopLeft, node.CornerTopRight, node.CornerBottomLeft, node.CornerBottomRight}[index]
-			if !paintFinite(value) || value < 0 {
-				pool.releaseAlpha(mask)
-				return nil, errors.New("独立圆角无效")
-			}
-			radii[index] = min(value*scale, width/2, height/2)
-		}
 	}
 	// 上下圆角之间的所有完整扫描行相同，保留最右一列的分数覆盖率。
 	flatStart := int(math.Ceil(max(radii[0], radii[1])))

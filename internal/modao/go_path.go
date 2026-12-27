@@ -53,31 +53,50 @@ type crossing struct {
 }
 
 func rasterPathAt(ctx context.Context, blob []byte, winding string, scale float64, origin pathPoint) (*image.Alpha, float64, float64, error) {
-	if len(blob) == 0 {
-		return nil, 0, 0, errors.New("路径为空")
-	}
-	if !isFinitePositive(scale) {
-		return nil, 0, 0, errors.New("倍率必须是有限正数")
-	}
-	rule, err := parsePathWinding(winding)
+	path, err := prepareRasterPath(ctx, blob, winding, scale, origin)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	parser := pathParser{data: blob, scale: scale}
-	if err := parser.parse(ctx); err != nil {
+	mask, err := rasterEdges(ctx, path.edges, path.width, path.height, path.evenOdd)
+	if err != nil {
 		return nil, 0, 0, err
 	}
+	return mask, path.left, path.top, nil
+}
+
+type rasterPath struct {
+	edges         []pathEdge
+	width, height int
+	left, top     float64
+	evenOdd       bool
+}
+
+func prepareRasterPath(ctx context.Context, blob []byte, winding string, scale float64, origin pathPoint) (rasterPath, error) {
+	if len(blob) == 0 {
+		return rasterPath{}, errors.New("路径为空")
+	}
+	if !isFinitePositive(scale) {
+		return rasterPath{}, errors.New("倍率必须是有限正数")
+	}
+	rule, err := parsePathWinding(winding)
+	if err != nil {
+		return rasterPath{}, err
+	}
+	parser := pathParser{data: blob, scale: scale}
+	if err := parser.parse(ctx); err != nil {
+		return rasterPath{}, err
+	}
 	if len(parser.edges) < 2 || !parser.bounds.set {
-		return nil, 0, 0, errors.New("路径没有可填充区域")
+		return rasterPath{}, errors.New("路径没有可填充区域")
 	}
 	left, top := parser.bounds.min.x, parser.bounds.min.y
 	widthValue := pathSpan(origin.x, left, parser.bounds.max.x, scale)
 	heightValue := pathSpan(origin.y, top, parser.bounds.max.y, scale)
 	if !isFinitePositive(widthValue) || !isFinitePositive(heightValue) {
-		return nil, 0, 0, errors.New("路径边界无效")
+		return rasterPath{}, errors.New("路径边界无效")
 	}
 	if math.Ceil(widthValue)*math.Ceil(heightValue) > maxRasterPixels || max(widthValue, heightValue) > 32768 {
-		return nil, 0, 0, fmt.Errorf("%w：光栅尺寸超出限制", ErrGoRenderUnsupported)
+		return rasterPath{}, fmt.Errorf("%w：光栅尺寸超出限制", ErrGoRenderUnsupported)
 	}
 	width, height := int(math.Ceil(widthValue)), int(math.Ceil(heightValue))
 	for index, edge := range parser.edges {
@@ -88,11 +107,7 @@ func rasterPathAt(ctx context.Context, blob []byte, winding string, scale float6
 			y1: (edge.y1 - top) * scale,
 		}
 	}
-	mask, err := rasterEdges(ctx, parser.edges, width, height, rule)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	return mask, left, top, nil
+	return rasterPath{parser.edges, width, height, left, top, rule}, nil
 }
 
 // 大画布中，两个边界在单精度世界坐标上都恰好落在整数格时，消除本地浮点尾差产生的额外透明列。
@@ -312,7 +327,34 @@ func (p *pathParser) flattenCubic(from, control1, control2, to pathPoint, tolera
 
 func rasterEdges(ctx context.Context, edges []pathEdge, width, height int, evenOdd bool) (*image.Alpha, error) {
 	mask := image.NewAlpha(image.Rect(0, 0, width, height))
-	coverage := make([]float64, width)
+	spans := newCoverageSpans(height)
+	if spans.data != nil {
+		if err := scanEdges(ctx, edges, width, height, evenOdd, &spans, nil); err != nil {
+			return nil, err
+		}
+		if spans.rasterize(mask, 255.0/pathSubSamples) {
+			return mask, nil
+		}
+	}
+	if err := scanEdges(ctx, edges, width, height, evenOdd, nil, mask); err != nil {
+		return nil, err
+	}
+	return mask, nil
+}
+
+// 扫描线统一处理绕组和奇偶规则，既可生成 GPU 区间，也可直接写入软件蒙版。
+func scanEdges(ctx context.Context, edges []pathEdge, width, height int, evenOdd bool, spans *coverageSpans, mask *image.Alpha) error {
+	var coverage []float64
+	if spans == nil {
+		coverage = make([]float64, width)
+	}
+	add := func(left, right float64) {
+		if spans != nil {
+			spans.add(left, right)
+		} else {
+			addCoverage(coverage, left, right, 1.0/pathSubSamples)
+		}
+	}
 	// 按起始行加入活动边，避免每个子采样点都遍历整条路径。
 	slices.SortFunc(edges, func(a, b pathEdge) int { return cmp.Compare(min(a.y0, a.y1), min(b.y0, b.y1)) })
 	var active []pathEdge
@@ -320,9 +362,12 @@ func rasterEdges(ctx context.Context, edges []pathEdge, width, height int, evenO
 	work := 0
 	for row := 0; row < height; row++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		clear(coverage)
+		if spans != nil {
+			spans.begin(row)
+		}
 		active = slices.DeleteFunc(active, func(edge pathEdge) bool { return max(edge.y0, edge.y1) <= float64(row) })
 		for len(edges) > 0 && min(edges[0].y0, edges[0].y1) < float64(row+1) {
 			active = append(active, edges[0])
@@ -330,7 +375,7 @@ func rasterEdges(ctx context.Context, edges []pathEdge, width, height int, evenO
 		}
 		work += len(active)
 		if work > 8<<20 {
-			return nil, fmt.Errorf("%w：路径交点过多", ErrGoRenderUnsupported)
+			return fmt.Errorf("%w：路径交点过多", ErrGoRenderUnsupported)
 		}
 		for sample := 0; sample < pathSubSamples; sample++ {
 			sampleY := float64(row) + (float64(sample)+0.5)/pathSubSamples
@@ -354,7 +399,7 @@ func rasterEdges(ctx context.Context, edges []pathEdge, width, height int, evenO
 			slices.SortFunc(crossings, func(a, b crossing) int { return cmp.Compare(a.x, b.x) })
 			if evenOdd {
 				for index := 0; index+1 < len(crossings); index += 2 {
-					addCoverage(coverage, crossings[index].x, crossings[index+1].x, 1.0/pathSubSamples)
+					add(crossings[index].x, crossings[index+1].x)
 				}
 				continue
 			}
@@ -362,7 +407,7 @@ func rasterEdges(ctx context.Context, edges []pathEdge, width, height int, evenO
 			for index := 0; index+1 < len(crossings); index++ {
 				winding += crossings[index].delta
 				if winding != 0 {
-					addCoverage(coverage, crossings[index].x, crossings[index+1].x, 1.0/pathSubSamples)
+					add(crossings[index].x, crossings[index+1].x)
 				}
 			}
 		}
@@ -371,7 +416,7 @@ func rasterEdges(ctx context.Context, edges []pathEdge, width, height int, evenO
 			mask.Pix[row*mask.Stride+column] = uint8(math.Round(value * 255))
 		}
 	}
-	return mask, nil
+	return nil
 }
 
 func addCoverage(coverage []float64, start, end, weight float64) {

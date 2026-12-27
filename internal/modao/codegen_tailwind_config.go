@@ -79,6 +79,9 @@ var (
 
 func parseTailwindSpacingPixels(opts CodegenOptions) float64 {
 	root := opts.baseFontSize()
+	if opts.TailwindSpacing == "" {
+		return root / 4
+	}
 	raw := strings.ToLower(strings.TrimSpace(opts.TailwindSpacing))
 	if m := reTwSpacing.FindStringSubmatch(raw); m != nil {
 		amount, err := strconv.ParseFloat(m[1], 64)
@@ -299,15 +302,21 @@ func tailwindColorClass(opts CodegenOptions, kind string, raw string, varName st
 	if c.R == 255 && c.G == 255 && c.B == 255 {
 		return kind + "-white" + alphaSuffix
 	}
-	name, hex := NearestTailwindColor(c)
-	if opts.RoundTailwindColors || (!opts.useTailwind4() && strings.EqualFold(c.hex6Lower(), hex)) {
+	if opts.RoundTailwindColors {
+		name, _ := NearestTailwindColor(c)
 		return kind + "-" + name + alphaSuffix
 	}
-	return kind + "-[" + c.hex6() + "]" + alphaSuffix
+	hex := c.hex6()
+	if !opts.useTailwind4() {
+		if name, ok := tailwindColorPalette[strings.ToLower(hex)]; ok {
+			return kind + "-" + name + alphaSuffix
+		}
+	}
+	return kind + "-[" + hex + "]" + alphaSuffix
 }
 
 func tailwindFontWeight(w float64) string {
-	switch int(math.Round(w/100.0)) * 100 {
+	switch w {
 	case 100:
 		return "font-thin"
 	case 200:

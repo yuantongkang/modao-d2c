@@ -235,6 +235,15 @@ func (scene *kiwiScene) drawNodeDirect(ctx context.Context, dst *image.NRGBA, re
 			if !isSupportedBlendMode(paint.BlendMode) {
 				return fmt.Errorf("%w：暂不支持混合模式 %s", ErrGoRenderUnsupported, paint.BlendMode)
 			}
+			if active == nil {
+				done, err := scene.drawMaskedSolid(ctx, dst, local, paint, mask, shapeTransform, window.clip)
+				if err != nil {
+					return err
+				}
+				if done {
+					continue
+				}
+			}
 			var layer *image.NRGBA
 			var err error
 			if paint.Type == "IMAGE" || paint.Type == "GIF" {
@@ -394,6 +403,15 @@ func (scene *kiwiScene) drawNodeDirect(ctx context.Context, dst *image.NRGBA, re
 			}
 			if !isSupportedBlendMode(paint.BlendMode) {
 				return fmt.Errorf("%w：暂不支持混合模式 %s", ErrGoRenderUnsupported, paint.BlendMode)
+			}
+			if active == nil {
+				done, err := scene.drawMaskedSolid(ctx, dst, local, paint, outline, strokeTransform, window.clip)
+				if err != nil {
+					return err
+				}
+				if done {
+					continue
+				}
 			}
 			var strokeLayer *image.NRGBA
 			if paint.Type == "IMAGE" || paint.Type == "GIF" {

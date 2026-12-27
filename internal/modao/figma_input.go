@@ -35,6 +35,15 @@ func ParseDesignInput(data []byte) ([]*SpecNode, *DesignSpec, []string, error) {
 		return parseFigmaNodes(arr)
 	}
 
+	// 标准设计稿直接解码到强类型树。格式不匹配或字段有误时，仍走原有
+	// 分流逻辑，以保留 DSL、Figma 包装对象和旧版错误信息。
+	if bytes.Contains(trimmed, []byte(`"schemaVersion"`)) && bytes.Contains(trimmed, []byte(`"tree"`)) {
+		var spec DesignSpec
+		if err := json.Unmarshal(trimmed, &spec); err == nil && spec.SchemaVersion == 1 && spec.Tree != nil {
+			return []*SpecNode{spec.Tree}, &spec, nil, nil
+		}
+	}
+
 	var obj map[string]any
 	if err := json.Unmarshal(trimmed, &obj); err != nil {
 		return nil, nil, nil, fmt.Errorf("解析 JSON 对象失败：%w", err)
