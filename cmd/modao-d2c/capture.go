@@ -62,6 +62,11 @@ func runCapture(ctx context.Context, app *cli.App, args []string) error {
 		return cli.Exit(2, "--native-only 与 --browser、--headed、--resume 互斥")
 	}
 	*goOnly = !*nativeOnly && !*browserMode && !*headed
+	if *browserMode {
+		// 显式要求浏览器时，不能复用其他渲染器生成的同版本画板。
+		*noDaemon = true
+		*noCache = true
+	}
 	if seen["timeout"] && (*timeout < time.Second || *timeout%time.Second != 0) {
 		return cli.Exit(2, "--timeout 必须是至少 1s 的整秒时长")
 	}

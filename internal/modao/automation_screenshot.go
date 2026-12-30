@@ -105,6 +105,13 @@ func (a *Automation) CaptureScreenshot(ctx context.Context, target Target, outPa
 	if err := os.WriteFile(rawPath, frame.raw, 0o644); err != nil {
 		return "", err
 	}
+	if a.Browser != nil {
+		clean, cleanErr := a.unselectedBoard(ctx, frame)
+		if cleanErr != nil {
+			return rawPath, cleanErr
+		}
+		frame.board = clean.board
+	}
 	resized := imageops.Resize(frame.board, width, height)
 	if err := imageops.WritePNG(outPath, resized); err != nil {
 		return "", err

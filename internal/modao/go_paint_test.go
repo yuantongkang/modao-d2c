@@ -69,6 +69,38 @@ func TestPaintKiwiMaskLinearGradientAndMask(t *testing.T) {
 	}
 }
 
+func TestGradientOnFlatStroke(t *testing.T) {
+	paint := KiwiPaint{Type: "GRADIENT_LINEAR", Stops: []KiwiColorStop{
+		{Position: 0, Color: KiwiColor{R: 1, A: 1}},
+		{Position: 1, Color: KiwiColor{B: 1, A: 1}},
+	}}
+	for _, kind := range []string{"LINE", "VECTOR"} {
+		node := &KiwiNode{Type: kind, Size: &KiwiVec2{X: 162}, StrokeWeight: 2}
+		source, err := makeFillSource(paint, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matrix := source.ramp.matrix
+		if matrix.M00 != 1.0/162 || matrix.M11 != .5 || matrix.M12 != .5 || node.Size.Y != 0 {
+			t.Fatalf("%s 水平描边坐标错误：%+v", kind, matrix)
+		}
+		node.Size = &KiwiVec2{Y: 32}
+		source, err = makeFillSource(paint, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matrix = source.ramp.matrix
+		if matrix.M11 != 1.0/32 || matrix.M00 != .5 || matrix.M02 != .5 {
+			t.Fatalf("%s 垂直描边坐标错误：%+v", kind, matrix)
+		}
+	}
+	for _, node := range []*KiwiNode{{Type: "VECTOR", Size: &KiwiVec2{}}, {Type: "FRAME", Size: &KiwiVec2{X: 10}}} {
+		if _, err := makeFillSource(paint, node); err == nil {
+			t.Fatalf("误接受无效尺寸：%s", node.Type)
+		}
+	}
+}
+
 func TestPaintKiwiMaskSourceOver(t *testing.T) {
 	mask := testMask(1, 1, 255)
 	node := &KiwiNode{

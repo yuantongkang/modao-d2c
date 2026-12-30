@@ -466,6 +466,9 @@ func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, ta
 	if _, ok := ParseSemver(ver); !ok {
 		return "", "", "", "", "", fmt.Errorf("GitHub Release 标签格式无效：%q", release.TagName)
 	}
+	if targetVersion != "" && ver != targetVersion {
+		return "", "", "", "", "", fmt.Errorf("GitHub 返回版本 v%s 与目标 v%s 不一致", ver, targetVersion)
+	}
 	target, _ := platformTarget(goos, goarch)
 	platformTarball := ""
 	if target != "" {
@@ -739,6 +742,15 @@ func Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 	}
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = resolved
+	}
+	// latest 可能暂时不可用或附件尚未同步。npm 主包只提供版本线索，
+	// GitHub 安装仍须由同版本标签提供平台包和校验文件。
+	if opts.TargetVersion == "" && (tarballURL == "" || checksumsURL == "") {
+		var err error
+		_, releaseURL, tarballURL, tarballName, checksumsURL, err = fetchGitHubRelease(ctx, client, opts.GitHubAPIURL, targetVersion, goos, goarch)
+		if err != nil {
+			return ApplyResult{}, fmt.Errorf("查询 GitHub v%s 安装附件失败（版本来源 %s）：%w", targetVersion, source, err)
+		}
 	}
 	if tarballURL == "" || checksumsURL == "" {
 		return ApplyResult{}, fmt.Errorf("GitHub Release v%s 缺少安装包或 SHA256SUMS 附件", targetVersion)

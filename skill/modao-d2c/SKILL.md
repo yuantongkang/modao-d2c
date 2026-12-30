@@ -79,6 +79,8 @@ modao-d2c capture --url "$url" --board-id "$board" --pack-dir "$HOME/.modao-d2c-
 modao-d2c slice --url "$url" --board-id "$board" --layer-id "$node" --format png --scale 2 --out "$HOME/.modao-d2c-cli/out/layer.png"
 ```
 
+需要浏览器实拍时使用 `capture --browser`。画布截图路径保留带选框的 `-raw.png` 用于定位，正式 PNG 在取消选中并重新稳定后采集。背景、阴影等独立素材优先用 `slice --layer-id` 导出，避免混入编辑器标记或控件。
+
 批量提取画板内矢量图标用 `svg --url "$url" --board-id "$board" --out "$HOME/.modao-d2c-cli/out/svg"`。历史与差异先核对 `history --help`、`diff --help`。交付前检查实际 ID、文件非空和尺寸，采集包核对 `pack.json` 的 `status` 及绑定结果。不能把导出成功当作视觉验收通过。
 
 走查红框范围时，先区分红框圈的是控件还是控件之间的留白。`inspect --help` 支持 `--layer-id` 时，按从左到右或从上到下的顺序重复传入参照和目标图层 ID，读取 `result.layers[].relativeToPrevious` 的边对边距离，并核对实际填充与描边。以不同画板或产品页面为参照时，分别测量两边。只从对应画板判断其所呈现的状态；默认态不能替代 hover、焦点或实际网页换行的验收。

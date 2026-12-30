@@ -366,7 +366,23 @@ func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
 		}
 		return source, nil
 	case "GRADIENT_LINEAR", "GRADIENT_RADIAL", "GRADIENT_ANGULAR", "GRADIENT_DIAMOND":
-		if node.Size == nil || !paintFinite(node.Size.X) || !paintFinite(node.Size.Y) || node.Size.X <= 0 || node.Size.Y <= 0 {
+		if node.Size == nil {
+			return fillSource{}, errors.New("渐变填充需要有效图层尺寸")
+		}
+		width, height := node.Size.X, node.Size.Y
+		// 线的中心路径在一个轴上为零，以描边中心为该轴的渐变中点。
+		if node.Type == "LINE" || node.Type == "VECTOR" {
+			weight := node.StrokeWeight
+			if !node.HasStrokeWeight && weight == 0 {
+				weight = 1
+			}
+			if width == 0 && height > 0 {
+				width = weight
+			} else if height == 0 && width > 0 {
+				height = weight
+			}
+		}
+		if !isFinitePositive(width) || !isFinitePositive(height) {
 			return fillSource{}, errors.New("渐变填充需要有效图层尺寸")
 		}
 		transform := KiwiMatrix{M00: 1, M11: 1}
@@ -380,10 +396,18 @@ func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
 			}
 		}
 		// Kiwi 的渐变矩阵将归一化图层坐标映射到色标空间。
-		transform.M00 /= node.Size.X
-		transform.M10 /= node.Size.X
-		transform.M01 /= node.Size.Y
-		transform.M11 /= node.Size.Y
+		if node.Size.X == 0 {
+			transform.M02 += transform.M00 / 2
+			transform.M12 += transform.M10 / 2
+		}
+		if node.Size.Y == 0 {
+			transform.M02 += transform.M01 / 2
+			transform.M12 += transform.M11 / 2
+		}
+		transform.M00 /= width
+		transform.M10 /= width
+		transform.M01 /= height
+		transform.M11 /= height
 		if len(paint.Stops) > 256 {
 			return fillSource{}, fmt.Errorf("%w：渐变色标过多", ErrGoRenderUnsupported)
 		}

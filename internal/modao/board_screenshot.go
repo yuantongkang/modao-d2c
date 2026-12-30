@@ -265,6 +265,68 @@ func (a *Automation) stableBoardScreenshot(ctx context.Context, target Target, w
 	})
 }
 
+// 选框只用于定位。保留原始选中帧，交付图从相同视口的未选中画布重新采集。
+func (a *Automation) unselectedBoard(ctx context.Context, selected boardScreenshot) (boardScreenshot, error) {
+	if err := a.Hover(ctx, a.Editor, Point{X: 2, Y: 2}); err != nil {
+		return boardScreenshot{}, err
+	}
+	// 嵌套画板每按一次 Escape 可能只退到上一层分区。
+	previous := ""
+	clip := a.detectCanvasClip(ctx, selected.rect.Dx(), selected.rect.Dy())
+	return collectStableBoard(ctx, 4*time.Second, boardSampleInterval, func(ctx context.Context) (boardScreenshot, error) {
+		state, err := readEditorReadiness(ctx, a.Editor)
+		if err != nil {
+			return boardScreenshot{}, err
+		}
+		if !state.Ready() || state.FontsStatus != "loaded" {
+			return boardScreenshot{}, fmt.Errorf("画板资源或字体尚未就绪")
+		}
+		if state.LayerSelected != nil && state.LayerSelected.ID != "" {
+			if previous != state.LayerSelected.ID {
+				previous = state.LayerSelected.ID
+				if err := a.pressEscape(ctx); err != nil {
+					return boardScreenshot{}, err
+				}
+			}
+			return boardScreenshot{}, fmt.Errorf("等待图层 %s 取消选中", previous)
+		}
+		raw, offset, err := a.captureBoardRawPNG(ctx, clip)
+		if err != nil {
+			return boardScreenshot{}, err
+		}
+		img, err := imageops.DecodePNGBytes(raw)
+		if err != nil {
+			return boardScreenshot{}, err
+		}
+		board, err := imageops.CropStrict(img, selected.rect.Sub(offset))
+		if err != nil {
+			return boardScreenshot{}, err
+		}
+		if !sameBoardContent(selected.board, board) {
+			return boardScreenshot{}, fmt.Errorf("取消选中后画板内容或位置发生变化")
+		}
+		return boardScreenshot{board: board, rect: selected.rect, hash: sha256.Sum256(board.Pix)}, nil
+	})
+}
+
+// 允许局部选框消失，拒绝取消选中时切换页面、画布移位或大面积空白。
+func sameBoardContent(before, after *image.NRGBA) bool {
+	if before.Bounds() != after.Bounds() || before.Bounds().Empty() {
+		return false
+	}
+	var changed, samples int
+	step := max(1, min(before.Rect.Dx(), before.Rect.Dy())/128)
+	for y := before.Rect.Min.Y; y < before.Rect.Max.Y; y += step {
+		for x := before.Rect.Min.X; x < before.Rect.Max.X; x += step {
+			samples++
+			if before.NRGBAAt(x, y) != after.NRGBAAt(x, y) {
+				changed++
+			}
+		}
+	}
+	return changed*4 <= samples
+}
+
 func collectStableBoard(ctx context.Context, timeout, interval time.Duration, sample func(context.Context) (boardScreenshot, error)) (boardScreenshot, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

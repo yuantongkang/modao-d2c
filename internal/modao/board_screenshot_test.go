@@ -52,6 +52,19 @@ func TestBoardScreenshotIgnoresSidebarButDetectsBoardChanges(t *testing.T) {
 	}
 }
 
+func TestSameBoardContentAllowsGuidesButRejectsReplacement(t *testing.T) {
+	selected := image.NewNRGBA(image.Rect(0, 0, 100, 80))
+	clean := image.NewNRGBA(selected.Rect)
+	draw.Draw(selected, image.Rect(0, 35, 100, 36), image.NewUniform(color.NRGBA{B: 255, A: 255}), image.Point{}, draw.Src)
+	if !sameBoardContent(selected, clean) {
+		t.Fatal("选框消失应通过")
+	}
+	draw.Draw(clean, clean.Rect, image.White, image.Point{}, draw.Src)
+	if sameBoardContent(selected, clean) {
+		t.Fatal("不应接受画布替换")
+	}
+}
+
 func TestBoardScreenshotRejectsInvalidEvidence(t *testing.T) {
 	raw := boardScreenshotFixture(t, 1, 200, 0)
 	for _, test := range []struct {

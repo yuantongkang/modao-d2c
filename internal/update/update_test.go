@@ -212,6 +212,32 @@ func makeTestTarball(t *testing.T, entryName string, payload []byte) []byte {
 	return buf.Bytes()
 }
 
+func TestGitHubRetryPinnedReleaseAfterLatestFailure(t *testing.T) {
+	tag := "v0.10.0"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/yuantongkang/modao-d2c/releases/latest":
+			w.WriteHeader(http.StatusBadGateway)
+		case "/@yuantongkang/modao-d2c":
+			fmt.Fprint(w, `{"dist-tags":{"latest":"0.10.0"},"versions":{"0.10.0":{"dist":{"tarball":"npm-main","integrity":"sha512-ready"}}}}`)
+		case "/repos/yuantongkang/modao-d2c/releases/tags/v0.10.0":
+			fmt.Fprintf(w, `{"tag_name":%q,"html_url":"release","assets":[{"name":"yuantongkang-modao-d2c-linux-x64-0.10.0.tgz","browser_download_url":"binary"},{"name":"SHA256SUMS","browser_download_url":"sums"}]}`, tag)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	opts := ApplyOptions{DryRun: true, CheckOptions: CheckOptions{Method: MethodGitHub, CurrentVersion: "0.9.0", HomeDir: t.TempDir(), RegistryURL: srv.URL, GitHubAPIURL: srv.URL, GOOS: "linux", GOARCH: "amd64"}}
+	result, err := Apply(t.Context(), opts)
+	if err != nil || result.ReleaseURL != "release" || result.Source != "github" {
+		t.Fatalf("按标签重查失败：%+v %v", result, err)
+	}
+	tag = "v0.11.0"
+	if _, err := Apply(t.Context(), opts); err == nil {
+		t.Fatal("应拒绝不匹配的版本")
+	}
+}
+
 func TestApplyGitHubVerifiesSHA256AndReplacesBinary(t *testing.T) {
 	newBinary := []byte("#!/bin/sh\necho v0.10.0\n")
 	tgz := makeTestTarball(t, "package/dist/darwin-arm64/modao-d2c", newBinary)

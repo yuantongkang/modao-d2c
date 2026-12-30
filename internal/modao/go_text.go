@@ -886,7 +886,7 @@ func (scene *kiwiScene) layoutTextParagraphs(
 		}
 		estLineH := scene.textLineHeight(node.Size.Y, paragraphRunes, styles, paragraph.start, paragraph.end)
 		singleLineBox := (node.MaxLines == 1) || (estLineH > 0 && node.Size.Y*scene.scale < estLineH*1.65)
-		if singleLineBox && node.TextAutoResize != "WIDTH" && node.TextAutoResize != "WIDTH_AND_HEIGHT" && naturalAdvance > maxWidth && naturalAdvance <= fixed.Int26_6(float64(maxWidth)*1.25) {
+		if singleLineBox && naturalAdvance > maxWidth && naturalAdvance <= fixed.Int26_6(float64(maxWidth)*1.25) {
 			wrapWidth = naturalAdvance + 64
 			if naturalAdvance > 0 {
 				scaleX = float64(maxWidth) / float64(naturalAdvance)
