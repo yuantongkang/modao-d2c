@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"runtime"
+	"sync"
 
 	"golang.org/x/image/draw"
 	"golang.org/x/image/math/f64"
@@ -462,6 +464,7 @@ func layerMask(part *image.NRGBA, kind string) *image.Alpha {
 
 // 在当前图层的像素坐标系中记录导出画布和最近的裁剪画框。
 type renderWindow struct {
+	textKey         *layerKey
 	canvas, clip    image.Rectangle
 	offset          pathPoint
 	textInk         bool
@@ -470,6 +473,7 @@ type renderWindow struct {
 	backdrop        *image.NRGBA
 	backdropOrigin  image.Point
 	batch           *canvasBatch
+	canExpand       bool
 }
 
 func (w renderWindow) child(m KiwiMatrix, sx, sy, scale float64) renderWindow {
@@ -586,17 +590,19 @@ func hasBackdropBlurEffect(effects []KiwiEffect) bool {
 type parallelChildJob struct {
 	step        int
 	child       *KiwiNode
-	nested      []*KiwiNode
+	resolved    *resolvedNode
 	childWindow renderWindow
+	ready       chan struct{}
+	consumed    chan struct{}
 	part        *image.NRGBA
 	x, y        float64
 	err         error
 }
 
-// preRenderIndependentChildren 在顶层容器（depth <= 2）中将互不依赖父画布像素的兄弟子树
-// 分发到多核并行渲染，随后由 composite 按严格画家顺序回写，保证逐像素一致。
+// 预取不读取父画布的子树。每个工作协程最多保留一张待合成图，父层按
+// 原顺序消费结果。单个耗时任务不会阻挡前面的直绘、文字塑形或 GPU 提交。
 func (scene *kiwiScene) preRenderIndependentChildren(ctx context.Context, parent *KiwiNode, children []*KiwiNode, depth int, overrides []*KiwiNode, sx, sy float64, window renderWindow) ([]*parallelChildJob, func()) {
-	if depth > 2 || len(children) < 2 {
+	if scene.prefetchWorker || depth > 2 || len(children) < 2 {
 		return nil, nil
 	}
 	var jobs []*parallelChildJob
@@ -662,7 +668,8 @@ func (scene *kiwiScene) preRenderIndependentChildren(ctx context.Context, parent
 		if _, ok := canDirectSolidFrame(scene, child, grandChildren, matrix, sx, sy, nil, depth, nested, childWindow); ok {
 			continue
 		}
-		if res, err := scene.resolveNode(ctx, child, depth+1, nested, childWindow); err == nil && scene.canDrawDirectOnCanvas(res, depth+1, childWindow) {
+		res, err := scene.resolveNode(ctx, child, depth+1, nested, childWindow)
+		if err != nil || scene.canDrawDirectOnCanvas(res, depth+1, childWindow) || res.emptyInstance || res.isPlaceholder() || (len(res.children) == 0 && res.canFuseSolid()) {
 			continue
 		}
 		// 需要读取父画布不透明底色的文字/编组/渐变不参与并行预渲染。
@@ -674,30 +681,42 @@ func (scene *kiwiScene) preRenderIndependentChildren(ctx context.Context, parent
 		jobs = append(jobs, &parallelChildJob{
 			step:        step,
 			child:       child,
-			nested:      nested,
+			resolved:    res,
 			childWindow: childWindow,
 		})
 	}
-	if len(jobs) < 2 {
+	if len(jobs) == 0 || len(jobs) == 1 && jobs[0].step == 0 {
 		return nil, nil
 	}
 	scene.ensureSharedCounters()
-	_ = parallelRanges(len(jobs), func(start, end int) error {
-		worker := scene.forkWorker()
-		for _, job := range jobs[start:end] {
-			if ctx.Err() != nil {
-				job.err = ctx.Err()
-				continue
-			}
-			job.part, job.x, job.y, job.err = worker.renderClipped(ctx, job.child, depth+1, job.nested, job.childWindow)
-		}
-		return nil
-	})
 	byStep := make([]*parallelChildJob, len(children))
 	for _, job := range jobs {
+		job.ready = make(chan struct{})
+		job.consumed = make(chan struct{})
 		byStep[job.step] = job
 	}
+	workCtx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	lanes := min(len(jobs), 3, runtime.GOMAXPROCS(0))
+	for lane := range lanes {
+		worker := scene.forkWorker()
+		worker.prefetchWorker = true
+		workers.Go(func() {
+			for i := lane; i < len(jobs) && workCtx.Err() == nil; i += lanes {
+				job := jobs[i]
+				job.part, job.x, job.y, job.err = worker.renderResolved(workCtx, job.child, depth+1, job.resolved, job.childWindow)
+				close(job.ready)
+				select {
+				case <-workCtx.Done():
+					return
+				case <-job.consumed:
+				}
+			}
+		})
+	}
 	cleanup := func() {
+		cancel()
+		workers.Wait()
 		for _, job := range jobs {
 			if job.part != nil {
 				scene.pool.releaseNRGBA(job.part)
@@ -736,6 +755,18 @@ func (scene *kiwiScene) compositeLayers(ctx context.Context, dst *image.NRGBA, p
 		defer cleanupPre()
 	}
 	for step := range len(children) {
+		var job *parallelChildJob
+		if preRendered != nil {
+			job = preRendered[step]
+		}
+		if job != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-job.ready:
+				close(job.consumed)
+			}
+		}
 		index := len(children) - 1 - step
 		if parent.AutoLayoutReverseDraw {
 			index = step
@@ -833,8 +864,17 @@ func (scene *kiwiScene) compositeLayers(ctx context.Context, dst *image.NRGBA, p
 				continue
 			}
 		}
-		res, rErr := scene.resolveNode(ctx, child, depth+1, nested, childWindow)
-		if rErr == nil && active == nil && (preRendered == nil || preRendered[step] == nil) {
+		var res *resolvedNode
+		if job != nil {
+			res = job.resolved
+		} else {
+			var rErr error
+			res, rErr = scene.resolveNode(ctx, child, depth+1, nested, childWindow)
+			if rErr != nil {
+				return rErr
+			}
+		}
+		if active == nil && job == nil {
 			done, err := scene.drawSolidLeaf(ctx, dst, res, matrix, sx, sy, window.clip, canExpand, batch)
 			if err != nil {
 				return fmt.Errorf("图层 %s：%w", child.ID(), err)
@@ -843,12 +883,8 @@ func (scene *kiwiScene) compositeLayers(ctx context.Context, dst *image.NRGBA, p
 				continue
 			}
 		}
-		if rErr == nil && scene.canDrawDirectOnCanvas(res, depth+1, childWindow) {
+		if job == nil && scene.canDrawDirectOnCanvas(res, depth+1, childWindow) {
 			batch.flush()
-			if preRendered != nil && preRendered[step] != nil && preRendered[step].part != nil {
-				scene.pool.releaseNRGBA(preRendered[step].part)
-				preRendered[step].part = nil
-			}
 			if err := scene.drawNodeDirect(ctx, dst, res, matrix, sx, sy, active, depth+1, window, childWindow, canExpand); err != nil {
 				return fmt.Errorf("图层 %s：%w", child.ID(), err)
 			}
@@ -861,6 +897,7 @@ func (scene *kiwiScene) compositeLayers(ctx context.Context, dst *image.NRGBA, p
 			childWindow.backdrop = dst
 			childWindow.backdropOrigin = window.canvas.Min.Sub(childWindow.canvas.Min)
 			childWindow.batch = batch
+			childWindow.canExpand = canExpand
 			if !textBackdrop {
 				batch.flush()
 			}
@@ -877,14 +914,21 @@ func (scene *kiwiScene) compositeLayers(ctx context.Context, dst *image.NRGBA, p
 		var part *image.NRGBA
 		var x, y float64
 		var err error
-		if preRendered != nil && preRendered[step] != nil {
-			job := preRendered[step]
+		if job != nil {
 			part, x, y, err = job.part, job.x, job.y, job.err
 			job.part = nil
-		} else if textBackdrop && childWindow.backdrop != nil && rErr == nil && len(res.node.Effects) == 0 && !hasVisibleStroke(&res.node) &&
+		} else if textBackdrop && childWindow.backdrop != nil && len(res.node.Effects) == 0 && !hasVisibleStroke(&res.node) &&
 			matrix.M02*scene.scale == float64(childWindow.backdropOrigin.X) && matrix.M12*scene.scale == float64(childWindow.backdropOrigin.Y) && activeGoGPU() != nil {
 			if scene.incNodes(1) > 16384 {
 				return fmt.Errorf("%w：图层结构、可见性或嵌套深度", ErrGoRenderUnsupported)
+			}
+			if scene.update != nil && scene.atlas != nil && child == scene.doc.ByID[child.ID()] && !childWindow.derivedInstance && len(nested) == 0 {
+				if digest, ok := scene.update.plan.trees[child.ID()]; ok {
+					childWindow.textKey = &layerKey{digest, childWindow.canvas, childWindow.clip, childWindow.offset, depth + 1, childWindow.supersampled}
+					if scene.replayText(childWindow) {
+						continue
+					}
+				}
 			}
 			part, err = scene.renderTextLayer(ctx, &res.node, childWindow, true)
 			if err != nil {
@@ -894,9 +938,10 @@ func (scene *kiwiScene) compositeLayers(ctx context.Context, dst *image.NRGBA, p
 				continue
 			}
 		} else {
-			part, x, y, err = scene.renderClipped(ctx, child, depth+1, nested, childWindow)
+			part, x, y, err = scene.renderResolved(ctx, child, depth+1, res, childWindow)
 		}
 		if err != nil {
+			scene.pool.releaseNRGBA(part)
 			return err
 		}
 		transform := f64.Aff3{matrix.M00 * sx, matrix.M01 * sx, (matrix.M02 + matrix.M00*x + matrix.M01*y) * scene.scale * sx, matrix.M10 * sy, matrix.M11 * sy, (matrix.M12 + matrix.M10*x + matrix.M11*y) * scene.scale * sy}
@@ -963,7 +1008,11 @@ func (scene *kiwiScene) compositeLayers(ctx context.Context, dst *image.NRGBA, p
 				return err
 			}
 		}
-		if active != nil || !isNormalBlendMode(child.BlendMode) || !batch.composite(part, transform, window.clip) {
+		normal := active == nil && isNormalBlendMode(child.BlendMode)
+		if normal && batch.startOver(part, transform, window.clip, scene.pool) {
+			continue
+		}
+		if !normal || !batch.composite(part, transform, window.clip) {
 			batch.flush()
 			drawLayerBlended(dst, part, transform, active, window.clip, child.BlendMode, scene.pool)
 		}

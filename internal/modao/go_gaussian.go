@@ -3,6 +3,7 @@ package modao
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"iter"
@@ -395,10 +396,17 @@ func (scene *kiwiScene) blurForeground(ctx context.Context, src *image.NRGBA, no
 		shifted.Rect = src.Rect.Add(image.Pt(int(math.Ceil(window.offset.x-.5)), int(math.Ceil(window.offset.y-.5))))
 		src = &shifted
 	}
-	return scene.blurRegion(ctx, src, area, nil, node, window)
+	paint, err := scene.blurEllipsePaint(node)
+	if err != nil {
+		return nil, err
+	}
+	return scene.blurRegion(ctx, src, area, nil, paint, node, window)
 }
 
-func (scene *kiwiScene) blurRegion(ctx context.Context, src *image.NRGBA, sourceRect image.Rectangle, layers []ellipseLayer, node *KiwiNode, window renderWindow) (*image.NRGBA, error) {
+func (scene *kiwiScene) blurRegion(ctx context.Context, src *image.NRGBA, sourceRect image.Rectangle, layers []ellipseLayer, paint *fillSource, node *KiwiNode, window renderWindow) (*image.NRGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	scale := scene.scale
 	effect := node.Effects[0]
 	if err := validateEffectRadius(effect.Radius, scale); err != nil {
@@ -418,11 +426,7 @@ func (scene *kiwiScene) blurRegion(ctx context.Context, src *image.NRGBA, source
 	if bounds.Dx()*bounds.Dy() > effectMaxPixels {
 		return nil, fmt.Errorf("%w：模糊画布面积超出限制", ErrGoRenderUnsupported)
 	}
-	paint, err := scene.blurEllipsePaint(node)
-	if err != nil {
-		return nil, err
-	}
-	result := image.NewNRGBA(bounds)
+	result := scene.pool.allocNRGBA(bounds)
 	// 导出按 512 像素分块，最后最多 1024 像素合并处理；每边预留 128 像素供滤镜取样。
 	canvas := window.canvas
 	if canvas.Empty() {
@@ -440,7 +444,8 @@ func (scene *kiwiScene) blurRegion(ctx context.Context, src *image.NRGBA, source
 		if !region.Overlaps(sourceRect) {
 			continue
 		}
-		if err := blurTile(ctx, src, result, node, paint, layers, scale, region, tile.Intersect(bounds)); err != nil {
+		if err := blurTile(ctx, src, result, node, paint, layers, scale, sourceRect, region, tile.Intersect(bounds)); err != nil {
+			scene.pool.releaseNRGBA(result)
 			return nil, err
 		}
 	}
@@ -557,11 +562,63 @@ func (scene *kiwiScene) blurEllipsePaint(node *KiwiNode) (*fillSource, error) {
 	return &source, nil
 }
 
-func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, paint *fillSource, layers []ellipseLayer, scale float64, bounds, output image.Rectangle) error {
+// 先把角度折叠进 [0, π/2]，再以最接近的 1/64 弧度为展开点。
+// 表中的余量用于还原单精度正弦值，避免大倍数抖动将末位误差放大到整级。
+var blurSineTable = func() []byte {
+	table := make([]byte, 0, 102*16)
+	for i := range 102 {
+		s, c := math.Sincos(float64(i) / 64)
+		for _, v := range []float64{s, c, s - float64(float32(s)), c - float64(float32(c))} {
+			table = binary.LittleEndian.AppendUint32(table, math.Float32bits(float32(v)))
+		}
+	}
+	return table
+}()
+
+// 在 GPU 上直接生成带透明留白的预乘椭圆。像素位置用图层坐标，
+// 覆盖率导数和抖动用滤镜块的局部坐标，与 blurEllipsePixel 一致。
+func ellipseBlurInput(node *KiwiNode, paint *fillSource, scale float64, source, bounds image.Rectangle) (pixelParams, []byte) {
+	p := pixelParams{op: pixelBlurEllipse, flags: pixelDiscard, width: int32(bounds.Dx()), height: int32(bounds.Dy())}
+	p.x = [4]float32{float32(node.Size.X * scale / 2), float32(node.Size.Y * scale / 2), float32(bounds.Min.X), float32(bounds.Min.Y)}
+	p.corners = [4]float32{float32(source.Min.X), float32(source.Min.Y), float32(source.Max.X), float32(source.Max.Y)}
+	if paint.kind == "SOLID" {
+		alpha := int(math.Round(paint.alpha * 255))
+		c := paint.color
+		c.R = byte(div255Round(int(c.R) * alpha))
+		c.G = byte(div255Round(int(c.G) * alpha))
+		c.B = byte(div255Round(int(c.B) * alpha))
+		c.A = byte(alpha)
+		p.color = packedColor(c)
+		return p, make([]byte, 4)
+	}
+	m := paint.ramp.matrix
+	p.y = [4]float32{float32(m.M00 / scale), float32(m.M01 / scale), float32(m.M02 + 1e-5), float32(math.Round(float64(float32(paint.alpha) * 255)))}
+	p.srcWidth = int32(len(paint.ramp.stops))
+	return p, append(packGradientStops(paint.ramp.stops), blurSineTable...)
+}
+
+func gpuBlurEllipse(result *image.NRGBA, node *KiwiNode, paint *fillSource, scale, sigma float64, source, bounds, output image.Rectangle) bool {
+	gpu := activeGoGPU()
+	// Metal setBytes 的内联参数包含色标和正弦表，总长度上限为 4 KiB。
+	if gpu == nil || (paint.ramp != nil && 20*len(paint.ramp.stops)+len(blurSineTable) > 4096) {
+		return false
+	}
+	p, stops := ellipseBlurInput(node, paint, scale, source, bounds)
+	params := makeGoGPUGaussianParams(bounds.Dx(), bounds.Dy(), sigma, gaussianForeground)
+	params.ellipse = &p
+	offset := output.Min.Sub(bounds.Min)
+	start := result.PixOffset(output.Min.X, output.Min.Y)
+	return gpu.GaussianOutput(stops, len(stops), bounds.Dx(), bounds.Dy(), params, result.Pix[start:], result.Stride, offset.X, offset.Y, output.Dx(), output.Dy()) == nil
+}
+
+func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, paint *fillSource, layers []ellipseLayer, scale float64, sourceRect, bounds, output image.Rectangle) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	sigma := node.Effects[0].Radius * scale * gaussianSigmaFactor
+	if paint != nil && len(layers) == 0 && gpuBlurEllipse(result, node, paint, scale, sigma, sourceRect, bounds, output) {
+		return ctx.Err()
+	}
 	if src != nil && paint == nil && len(layers) == 0 && bounds.In(src.Rect) {
 		part := src.SubImage(bounds).(*image.NRGBA)
 		if gpuGaussianPixels(part.Pix, part.Stride, true, result, bounds, output, sigma, gaussianForeground) {
@@ -576,7 +633,9 @@ func blurTile(ctx context.Context, src, result *image.NRGBA, node *KiwiNode, pai
 		}
 	}
 	var visible image.Rectangle
-	if src != nil {
+	if paint != nil {
+		visible = bounds.Intersect(sourceRect)
+	} else if src != nil {
 		visible = bounds.Intersect(src.Rect)
 	}
 	for y := visible.Min.Y; y < visible.Max.Y; y++ {

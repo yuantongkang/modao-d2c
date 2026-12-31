@@ -1165,7 +1165,73 @@ func (g *d3d11GoGPU) BackdropBlurComposite(dstPix []byte, dstStride int, maskPix
 	return g.downloadRows(g.gpuOrig.buf, dstPix, dstStride, width*4, height)
 }
 
+// 常驻输入独占 SRV，不能和绘制过程中复用的 gpuOrig/gpuA 交换。
+type d3d11Surface struct {
+	gpu    *d3d11GoGPU
+	slot   d3d11BufSlot
+	shadow []byte
+}
+
+func (g *d3d11GoGPU) newSurface(n int) residentSurface {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := &d3d11Surface{gpu: g}
+	if g.ensureStructuredSlot(&s.slot, uint32(n)) != nil {
+		return nil
+	}
+	s.shadow = make([]byte, n)
+	return s
+}
+
+func (s *d3d11Surface) bytes() []byte { return s.shadow }
+func (s *d3d11Surface) close() {
+	s.gpu.mu.Lock()
+	defer s.gpu.mu.Unlock()
+	comRelease(s.slot.srv)
+	comRelease(s.slot.uav)
+	comRelease(s.slot.buf)
+}
+
+func (s *d3d11Surface) filter(dst []byte, stride, y, h, factor, sourceWidth int) bool {
+	g := s.gpu
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	start, end := y*factor*sourceWidth*4, (y+h)*factor*sourceWidth*4
+	box := d3d11Box{Left: uint32(start), Right: uint32(end), Bottom: 1, Back: 1}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(s.slot.buf)), 0, uintptr(unsafe.Pointer(&box)), uintptr(unsafe.Pointer(&s.shadow[start])), 0, 0)
+	runtime.KeepAlive(s.shadow)
+	p := pixelParams{op: pixelPNG, width: int32(stride / 4), height: int32(h), srcWidth: int32(sourceWidth), mode: int32(factor - 1), flags: pixelDiscard, color: uint32(y)}
+	cs, err := g.drawCS(p)
+	if err != nil || g.ensureStructuredSlot(&g.gpuA, uint32((stride-1)*h)) != nil {
+		return false
+	}
+	comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbDraw)), 0, 0, uintptr(unsafe.Pointer(&p)), 0, 0)
+	g.dispatchCS(cs, g.cbDraw, s.slot.srv, nil, nil, g.gpuA.uav, uint32((p.dispatchWidth()+15)/16), uint32((h+15)/16))
+	g.unbindCS()
+	if g.downloadRows(g.gpuA.buf, dst[1:], stride, stride-1, h) != nil {
+		return false
+	}
+	for row := range h {
+		dst[row*stride] = 1
+	}
+	return true
+}
+
+func (s *d3d11Surface) upload() bool {
+	s.gpu.mu.Lock()
+	defer s.gpu.mu.Unlock()
+	return s.gpu.uploadRows(s.slot.buf, s.shadow, len(s.shadow), len(s.shadow), 1) == nil
+}
+
+func (s *d3d11Surface) draw(p pixelParams, dst, src pixelPlane) bool {
+	return s.gpu.drawWithAtlas(p, dst, src, pixelPlane{}, s.slot.srv) == nil
+}
+
 func (g *d3d11GoGPU) DrawPixels(p pixelParams, dst, src, mask pixelPlane) error {
+	return g.drawWithAtlas(p, dst, src, mask, nil)
+}
+
+func (g *d3d11GoGPU) drawWithAtlas(p pixelParams, dst, src, mask pixelPlane, atlas *comObject) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cs, err := g.drawCS(p)
@@ -1203,7 +1269,7 @@ func (g *d3d11GoGPU) DrawPixels(p pixelParams, dst, src, mask pixelPlane) error 
 		}
 		gx, gy := uint32((pass.dispatchWidth()+15)/16), uint32((pass.dispatchHeight()+15)/16)
 		comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbDraw)), 0, 0, uintptr(unsafe.Pointer(&pass)), 0, 0)
-		g.dispatchCS(cs, g.cbDraw, input.srv, nil, g.gpuMask.srv, output.uav, gx, gy)
+		g.dispatchCS(cs, g.cbDraw, input.srv, atlas, g.gpuMask.srv, output.uav, gx, gy)
 	}
 	g.unbindCS()
 	return g.downloadRows(output.buf, dst.pix, dst.stride, dst.rowBytes, dst.rows)
@@ -1246,6 +1312,9 @@ func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int
 	if wantOutput {
 		workBytes = max(workBytes, uint32(outW*outH*4))
 	}
+	if params.ellipse != nil {
+		workBytes = max(workBytes, uint32(len(inputPix)))
+	}
 	if err := g.ensureStructuredSlot(&g.gpuOrig, inBytes); err != nil {
 		return err
 	}
@@ -1255,7 +1324,18 @@ func (g *d3d11GoGPU) runGaussian(inputPix []byte, inputStride, width, height int
 	if err := g.ensureStructuredSlot(&g.gpuB, workBytes); err != nil {
 		return err
 	}
-	if err := g.uploadRows(g.gpuOrig.buf, inputPix, inputStride, width*4, height); err != nil {
+	if p := params.ellipse; p != nil {
+		// 初始阶段借用尚未写入的工作槽存放色标，后续卷积复用该槽。
+		cs, err := g.drawCS(*p)
+		if err != nil {
+			return err
+		}
+		if err = g.uploadRows(g.gpuA.buf, inputPix, len(inputPix), len(inputPix), 1); err != nil {
+			return err
+		}
+		comCall(g.ctx, 48, uintptr(unsafe.Pointer(g.cbDraw)), 0, 0, uintptr(unsafe.Pointer(p)), 0, 0)
+		g.dispatchCS(cs, g.cbDraw, g.gpuA.srv, nil, nil, g.gpuOrig.uav, uint32((width+15)/16), uint32((height+15)/16))
+	} else if err := g.uploadRows(g.gpuOrig.buf, inputPix, inputStride, width*4, height); err != nil {
 		return err
 	}
 	var maskSRV *comObject

@@ -32,6 +32,7 @@ const (
 	pixelUnfilter
 	pixelLanczos
 	pixelBatch
+	pixelBlurEllipse
 	pixelOpCount
 )
 
@@ -81,8 +82,9 @@ func packedColor(c color.NRGBA) uint32 {
 // 每行的有向边求交、排序和绕组判定只做一次。GPU 对行内区间与像素求交
 // 并累计覆盖率，字形和矢量路径共用同一内核。限制临时区间存储以保护大路径。
 type coverageSpans struct {
-	data []byte
-	rows int
+	data      []byte
+	rows      int
+	atlasWord uint32
 }
 
 func newCoverageSpans(height int) coverageSpans {
@@ -123,6 +125,8 @@ func (s *coverageSpans) rasterize(mask *image.Alpha, scale float64) bool {
 // 同一塑形结果的字形共享颜色和覆盖率标尺，按原绘制顺序一次提交。
 // 字形可以重叠，着色器按各自的覆盖率逐个合成，保留字距和字腔。
 type glyphBatch struct {
+	atlas  residentSurface
+	keys   []glyphKey
 	bounds image.Rectangle
 	boxes  []image.Rectangle
 	spans  []coverageSpans
@@ -140,18 +144,22 @@ func (b *glyphBatch) add(box image.Rectangle, spans coverageSpans, scale float64
 	}
 	b.boxes = append(b.boxes, box)
 	b.spans = append(b.spans, spans)
-	b.scale = scale
+	if spans.rows > 0 {
+		b.scale = scale
+	}
 }
 
 func (b *glyphBatch) draw(canvas *image.NRGBA, paint KiwiPaint, isolated bool, batch *canvasBatch, origin image.Point) bool {
 	if b.bounds.Empty() {
 		return true
 	}
-	// 每 16 列存一个可能相交的字形范围。保留绘制顺序，兼容 RTL、负字距和叠字。
-	tiles := 0
+	// 二维块索引同时剔除其它行和列的字形。每块保留原绘制次序，兼容 RTL 与叠字。
+	cols, rows := 0, 0
 	if len(b.boxes) > 8 {
-		tiles = (b.bounds.Dx() + 15) / 16
+		cols = (b.bounds.Dx() + canvasTile - 1) / canvasTile
+		rows = (b.bounds.Dy() + canvasTile - 1) / canvasTile
 	}
+	tiles := cols * rows
 	data := acquirePixelBytes(b.bytes+tiles*4, false)
 	defer releasePixelBytes(data)
 	index := data[20*len(b.boxes):][:tiles*4]
@@ -159,27 +167,49 @@ func (b *glyphBatch) draw(canvas *image.NRGBA, paint KiwiPaint, isolated bool, b
 	offset := 20*len(b.boxes) + len(index)
 	for i, box := range b.boxes {
 		rel := box.Sub(b.bounds.Min)
-		for tile := rel.Min.X / 16; tile < tiles && tile*16 < rel.Max.X; tile++ {
-			entry := index[tile*4:][:4]
-			if binary.LittleEndian.Uint16(entry[2:]) == 0 {
-				binary.LittleEndian.PutUint16(entry, uint16(i))
+		for y := rel.Min.Y / canvasTile; y < rows && y*canvasTile < rel.Max.Y; y++ {
+			for x := rel.Min.X / canvasTile; x*canvasTile < rel.Max.X; x++ {
+				entry := index[(y*cols+x)*4:][:4]
+				if binary.LittleEndian.Uint16(entry[2:]) == 0 {
+					binary.LittleEndian.PutUint16(entry, uint16(i))
+				}
+				binary.LittleEndian.PutUint16(entry[2:], uint16(i+1))
 			}
-			binary.LittleEndian.PutUint16(entry[2:], uint16(i+1))
 		}
 		for j, v := range []int{rel.Min.X, rel.Min.Y, rel.Max.X, rel.Max.Y, offset / 4} {
 			binary.LittleEndian.PutUint32(data[20*i+4*j:], uint32(v))
+		}
+		// 高位区分紧凑的 A8 图集单元与待栅格化的行区间，二者可以同批绘制。
+		if b.spans[i].rows == 0 {
+			binary.LittleEndian.PutUint32(data[20*i+16:], b.spans[i].atlasWord|0x80000000)
 		}
 		offset += copy(data[offset:], b.spans[i].data)
 	}
 	strength := float32(textPaintAlpha(*paint.Color, textPaintOpacity(paint)))
 	ink := paintNRGBA(*paint.Color, 255-byte(math.Round(255*(1-float64(strength)))))
-	p := pixelParams{op: pixelGlyph, color: packedColor(ink), mode: int32(len(b.boxes)), srcWidth: int32(tiles)}
+	p := pixelParams{op: pixelGlyph, color: packedColor(ink), mode: int32(len(b.boxes)), srcWidth: int32(cols)}
 	if isolated {
 		p.flags |= pixelIsolatedGlyphs
 	}
 	p.extra = [4]float32{strength, float32(b.scale)}
 	src := pixelPlane{data, len(data), len(data), 1}
-	return batch.enqueue(p, b.bounds.Add(origin), src) || p.submit(colorPlane(canvas, b.bounds), src, pixelPlane{})
+	area := b.bounds.Add(origin)
+	if batch != nil && b.atlas != nil {
+		batch.atlas = b.atlas
+	}
+	if batch.enqueue(p, area, src) {
+		return true
+	}
+	if batch != nil && batch.shared && area.In(batch.dst.Rect) && area.Dx()*area.Dy() > maxBatchPixels {
+		p.flags |= pixelSharedTarget
+		p.srcHeight = int32(batch.dst.PixOffset(area.Min.X, area.Min.Y) / 4)
+		p.x[0] = float32(batch.dst.Stride / 4)
+		if !p.submitAtlas(pixelPlane{batch.dst.Pix, batch.dst.Stride, area.Dx() * 4, area.Dy()}, src, pixelPlane{}, b.atlas) {
+			batch.failed = true
+		}
+		return true
+	}
+	return p.submitAtlas(colorPlane(canvas, b.bounds), src, pixelPlane{}, b.atlas)
 }
 
 func gpuOpacity(img *image.NRGBA, mask *image.Alpha, opacity float64, clearTransparent bool) bool {
@@ -432,13 +462,18 @@ func gpuGradient(dst *image.NRGBA, mask *image.Alpha, source fillSource, left, t
 	p.x = [4]float32{float32(m.M00 / scale), float32(m.M01 / scale), float32(m.M00*left + m.M01*top + m.M02)}
 	p.y = [4]float32{float32(m.M10 / scale), float32(m.M11 / scale), float32(m.M10*left + m.M11*top + m.M12)}
 	p.extra[0] = float32(source.alpha * opacity)
-	stops := make([]byte, 0, 20*len(source.ramp.stops))
-	for _, s := range source.ramp.stops {
+	stops := packGradientStops(source.ramp.stops)
+	return p.submit(colorPlane(dst, dst.Rect), pixelPlane{stops, len(stops), len(stops), 1}, alphaPlane(mask, mask.Rect))
+}
+
+func packGradientStops(colors []paintStop) []byte {
+	stops := make([]byte, 0, 20*len(colors))
+	for _, s := range colors {
 		for _, v := range []float64{s.position, s.red, s.green, s.blue, s.alpha} {
 			stops = binary.LittleEndian.AppendUint32(stops, math.Float32bits(float32(v)))
 		}
 	}
-	return p.submit(colorPlane(dst, dst.Rect), pixelPlane{stops, len(stops), len(stops), 1}, alphaPlane(mask, mask.Rect))
+	return stops
 }
 
 func gpuMorphology(src *image.Alpha, radius int, dilate bool) *image.Alpha {
@@ -491,7 +526,7 @@ func (p pixelParams) overwritesTarget() bool {
 	switch p.op {
 	case pixelComposite, pixelFill, pixelCoverage, pixelShape:
 		return p.flags&(pixelReplace|pixelAlphaOut) != 0
-	case pixelExtract, pixelConvert, pixelPNG, pixelMorphology, pixelTexture, pixelGradient, pixelLanczos:
+	case pixelExtract, pixelConvert, pixelPNG, pixelMorphology, pixelTexture, pixelGradient, pixelLanczos, pixelBlurEllipse:
 		return true
 	}
 	return false
@@ -521,6 +556,10 @@ func (p pixelParams) dispatchHeight() int {
 }
 
 func (p pixelParams) submit(dst, src, mask pixelPlane) bool {
+	return p.submitAtlas(dst, src, mask, nil)
+}
+
+func (p pixelParams) submitAtlas(dst, src, mask pixelPlane, atlas residentSurface) bool {
 	if !dst.valid() || src.pix != nil && !src.valid() || mask.pix != nil && !mask.valid() {
 		return false
 	}
@@ -536,6 +575,9 @@ func (p pixelParams) submit(dst, src, mask pixelPlane) bool {
 			return false
 		}
 		p.flags |= pixelHasMask
+	}
+	if atlas != nil && (p.op == pixelGlyph || p.op == pixelBatch) {
+		return atlas.draw(p, dst, src)
 	}
 	backend := activeGoGPU()
 	return backend != nil && backend.DrawPixels(p, dst, src, mask) == nil

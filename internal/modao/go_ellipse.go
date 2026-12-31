@@ -32,12 +32,20 @@ func (scene *kiwiScene) renderEllipseGroup(ctx context.Context, node *KiwiNode, 
 	if scene.incNodes(len(layers)) > 16384 || max(bounds.Dx(), bounds.Dy()) > 32768 || scene.consumePixels(bounds.Dx()*bounds.Dy()) < 0 {
 		return nil, 0, 0, fmt.Errorf("%w：模糊编组超限", ErrGoRenderUnsupported)
 	}
-	img, err := scene.blurRegion(ctx, nil, bounds, layers, node, window)
+	return scene.renderBlurredEllipses(ctx, node, bounds, layers, nil, window, opacity)
+}
+
+func (scene *kiwiScene) renderBlurredEllipses(ctx context.Context, node *KiwiNode, bounds image.Rectangle, layers []ellipseLayer, paint *fillSource, window renderWindow, opacity float64) (*image.NRGBA, float64, float64, error) {
+	img, err := scene.blurRegion(ctx, nil, bounds, layers, paint, node, window)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 	if opacity != 1 {
 		multiplyAlpha(img, nil, opacity)
+	}
+	if err := ctx.Err(); err != nil {
+		scene.pool.releaseNRGBA(img)
+		return nil, 0, 0, err
 	}
 	origin := img.Rect.Min
 	img.Rect = img.Rect.Sub(origin)

@@ -29,6 +29,7 @@ func (p *NativeRenderPool) ExportSlice(
 // SliceRenderer uses the decoded document directly. GPU is an optional borrowed pool.
 type SliceRenderer struct {
 	Config    Config
+	NoCache   bool
 	GPU       *NativeRenderPool
 	transient bool
 	snapshot  []byte
@@ -152,7 +153,10 @@ func (r SliceRenderer) ExportSlice(
 
 func (r SliceRenderer) renderSlice(ctx context.Context, auth *session.Document, docRes *ZeroBrowserDocResult, options SliceOptions, offline bool, tmpFile string, bounds *SliceRenderBounds, log io.Writer) (string, error) {
 	if !options.GPUOnly {
-		scene := kiwiScene{doc: docRes.Doc, config: r.Config, auth: auth, offline: offline, scale: options.Scale}
+		scene := kiwiScene{
+			doc: docRes.Doc, config: r.Config, auth: auth, offline: offline, scale: options.Scale,
+			noCache: r.NoCache, singleUse: r.transient, document: docRes.Revision.FileKey,
+		}
 		if options.Format == "svg" {
 			if !canExportVector(docRes.Doc, options.LayerID, 0) {
 				// 对矢量导出器不能完整表达的合成保留最终视觉内容，并在回执中标明内嵌位图。
@@ -260,7 +264,7 @@ func ExportSliceZeroBrowserWithRev(
 	if err != nil {
 		return SliceResult{}, err
 	}
-	return (SliceRenderer{Config: config, transient: true}).ExportSlice(ctx, auth, docRes, options, offline, log)
+	return (SliceRenderer{Config: config, transient: true, NoCache: noCache}).ExportSlice(ctx, auth, docRes, options, offline, log)
 }
 
 func sliceScope(options SliceOptions) *KiwiScope {
@@ -295,6 +299,12 @@ func resolveSliceDimensionsFromDoc(doc *KiwiDoc, options SliceOptions) (sliceDim
 			}
 			if size != nil && size.X > 0 && size.Y > 0 {
 				return sliceDimensions{Width: size.X, Height: size.Y, Source: "kiwi-node"}, nil
+			}
+			if flatStroke(node) && hasVisibleStroke(node) && !extendedCap(node) {
+				w, h := strokePaintSize(node)
+				if isFinitePositive(w) && isFinitePositive(h) {
+					return sliceDimensions{Width: w, Height: h, Source: "kiwi-stroke"}, nil
+				}
 			}
 		}
 	}

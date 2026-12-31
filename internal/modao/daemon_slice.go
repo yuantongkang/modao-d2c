@@ -74,7 +74,7 @@ func (d *Daemon) handleSlice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Options.GoOnly || (!req.Browser && docRes != nil && (d.nativePool != nil || req.Options.Format == "png")) {
-		renderer := SliceRenderer{Config: d.config, GPU: d.nativePool}
+		renderer := SliceRenderer{Config: d.config, GPU: d.nativePool, NoCache: req.NoCache}
 		res, nErr := renderer.ExportSlice(r.Context(), nil, docRes, req.Options, req.Offline, nil)
 		if nErr == nil {
 			if revPtr != nil && revPtr.Cacheable() {

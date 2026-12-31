@@ -75,7 +75,7 @@ func ExportSnapshotPNG(ctx context.Context, config Config, path, schemaPath stri
 	if err != nil {
 		return SliceResult{}, err
 	}
-	result, err := (SliceRenderer{Config: config}).ExportSlice(ctx, nil, &ZeroBrowserDocResult{Doc: doc}, options, true, log)
+	result, err := (SliceRenderer{Config: config, NoCache: force}).ExportSlice(ctx, nil, &ZeroBrowserDocResult{Doc: doc, Revision: rev}, options, true, log)
 	if err == nil {
 		saveOfflineReceipt(receipt, key, rev.RevisionKey, result, log)
 	}
@@ -163,7 +163,7 @@ func ExportOfflineReplayPNG(ctx context.Context, config Config, shareURL string,
 	if err != nil {
 		return SliceResult{}, err
 	}
-	renderer := SliceRenderer{Config: config, transient: true, snapshot: raw}
+	renderer := SliceRenderer{Config: config, transient: true, snapshot: raw, NoCache: force}
 	result, err := renderer.ExportSlice(ctx, auth, &ZeroBrowserDocResult{Doc: doc, Revision: rev}, options, true, log)
 	if err == nil {
 		saveOfflineReceipt(receiptPath, key, rev.RevisionKey, result, log)

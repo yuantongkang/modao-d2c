@@ -251,6 +251,8 @@ func (d *Daemon) Stop() {
 
 func (d *Daemon) Close() {
 	d.Stop()
+	boards.clearHome(nativeCacheHome(d.config))
+	clearGlyphPage(nativeCacheHome(d.config))
 	d.poolMu.Lock()
 	defer d.poolMu.Unlock()
 	for k, tab := range d.tabs {

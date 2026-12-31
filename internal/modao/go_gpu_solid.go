@@ -86,6 +86,15 @@ func (r *resolvedNode) canFuseSolid() bool {
 	return false
 }
 
+func (scene *kiwiScene) singleFillPath(ctx context.Context, n *KiwiNode) (rasterPath, error) {
+	ref := n.FillGeometry[0]
+	if ref.BlobIndex < 0 || int(ref.BlobIndex) >= len(scene.doc.Blobs) {
+		return rasterPath{}, fmt.Errorf("图层路径索引越界")
+	}
+	x, y := scene.doc.GlobalOrigin(n.ID())
+	return prepareRasterPath(ctx, scene.doc.Blobs[ref.BlobIndex], ref.WindingRule, scene.scale, pathPoint{x, y})
+}
+
 func (scene *kiwiScene) prepareSolid(ctx context.Context, n *KiwiNode) (solidPrimitive, bool) {
 	var out solidPrimitive
 	if activeGoGPU() == nil {
@@ -96,12 +105,7 @@ func (scene *kiwiScene) prepareSolid(ctx context.Context, n *KiwiNode) (solidPri
 		return out, false
 	}
 	if len(n.FillGeometry) == 1 && n.Type != "FRAME" && n.Type != "INSTANCE" && n.Type != "SYMBOL" && n.Type != "GROUP" {
-		ref := n.FillGeometry[0]
-		if ref.BlobIndex < 0 || int(ref.BlobIndex) >= len(scene.doc.Blobs) {
-			return out, false
-		}
-		x, y := scene.doc.GlobalOrigin(n.ID())
-		path, err := prepareRasterPath(ctx, scene.doc.Blobs[ref.BlobIndex], ref.WindingRule, scene.scale, pathPoint{x, y})
+		path, err := scene.singleFillPath(ctx, n)
 		if err != nil {
 			return out, false
 		}
@@ -156,13 +160,41 @@ func (scene *kiwiScene) rasterSolid(ctx context.Context, n *KiwiNode) (*image.NR
 	return pixels, primitive.left, primitive.top, ctx.Err()
 }
 
+// 无填充的占位矩形仍需要校验路径和计入画布外扩，但不产生像素。
+func (r *resolvedNode) isPlaceholder() bool {
+	n := &r.node
+	return n.Type == "RECTANGLE" && !n.Mask && len(r.children) == 0 && len(n.FillPaints) == 0 && len(n.FillGeometry) <= 1 && !hasVisibleStroke(n) && len(n.Effects) == 0
+}
+
 // 普通叶子图层直接写入父画布。外扩、非普通混合等情况仍由完整合成路径处理。
 func (scene *kiwiScene) drawSolidLeaf(ctx context.Context, dst *image.NRGBA, r *resolvedNode, matrix KiwiMatrix, sx, sy float64, clip image.Rectangle, canExpand bool, batch *canvasBatch) (bool, error) {
-	if len(r.children) != 0 || r.opacity != 1 || !isNormalBlendMode(r.node.BlendMode) || !r.canFuseSolid() {
+	if len(r.children) != 0 || r.opacity != 1 || !isNormalBlendMode(r.node.BlendMode) {
 		return false, nil
 	}
-	primitive, ok := scene.prepareSolid(ctx, &r.node)
-	if !ok {
+	var primitive solidPrimitive
+	empty := r.isPlaceholder()
+	if empty {
+		if len(r.node.FillGeometry) == 1 {
+			path, err := scene.singleFillPath(ctx, &r.node)
+			if err != nil {
+				return false, err
+			}
+			primitive.size = image.Pt(path.width, path.height)
+			primitive.left, primitive.top = path.left, path.top
+		} else {
+			rect, err := validatedShapeRect(&r.node, scene.scale)
+			if err != nil {
+				return false, err
+			}
+			primitive.size = rect.Size()
+		}
+	} else if r.canFuseSolid() {
+		var ok bool
+		primitive, ok = scene.prepareSolid(ctx, &r.node)
+		if !ok {
+			return false, nil
+		}
+	} else {
 		return false, nil
 	}
 	m := f64.Aff3{matrix.M00 * sx, matrix.M01 * sx, (matrix.M02 + matrix.M00*primitive.left + matrix.M01*primitive.top) * scene.scale * sx,
@@ -177,6 +209,12 @@ func (scene *kiwiScene) drawSolidLeaf(ctx context.Context, dst *image.NRGBA, r *
 	bounds := transformedRectBounds(m, float64(w), float64(h))
 	if canExpand && !bounds.In(dst.Rect) {
 		return false, nil
+	}
+	if empty {
+		if scene.incNodes(1) > 16384 || scene.consumePixels(w*h) < 0 {
+			return true, fmt.Errorf("%w：图层数量或合成总面积超限", ErrGoRenderUnsupported)
+		}
+		return true, ctx.Err()
 	}
 	area := bounds.Intersect(dst.Rect)
 	if !clip.Empty() {

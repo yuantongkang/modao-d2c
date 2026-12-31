@@ -369,19 +369,7 @@ func makeFillSource(paint KiwiPaint, node *KiwiNode) (fillSource, error) {
 		if node.Size == nil {
 			return fillSource{}, errors.New("渐变填充需要有效图层尺寸")
 		}
-		width, height := node.Size.X, node.Size.Y
-		// 线的中心路径在一个轴上为零，以描边中心为该轴的渐变中点。
-		if node.Type == "LINE" || node.Type == "VECTOR" {
-			weight := node.StrokeWeight
-			if !node.HasStrokeWeight && weight == 0 {
-				weight = 1
-			}
-			if width == 0 && height > 0 {
-				width = weight
-			} else if height == 0 && width > 0 {
-				height = weight
-			}
-		}
+		width, height := strokePaintSize(node)
 		if !isFinitePositive(width) || !isFinitePositive(height) {
 			return fillSource{}, errors.New("渐变填充需要有效图层尺寸")
 		}

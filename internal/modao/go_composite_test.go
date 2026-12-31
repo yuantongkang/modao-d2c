@@ -1,6 +1,7 @@
 package modao
 
 import (
+	"context"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -12,6 +13,32 @@ func BenchmarkGroupOpacity1440x900(b *testing.B) {
 	pixels := image.NewNRGBA(image.Rect(0, 0, 1440, 900))
 	for b.Loop() {
 		multiplyAlpha(pixels, nil, 0.65)
+	}
+}
+
+func TestPrefetchCancellationReleasesChildren(t *testing.T) {
+	doc := goSceneFixture()
+	scene := kiwiScene{doc: doc, scale: 1, remaining: 1 << 20, pool: &pixelPool{}}
+	parent := doc.ByID["1:1"]
+	child := *doc.ByID["1:2"]
+	child.FillPaints = append(child.FillPaints, child.FillPaints[0])
+	children := []*KiwiNode{&child, &child, &child, &child, &child}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	jobs, stop := scene.preRenderIndependentChildren(ctx, parent, children, 0, nil, 1, 1, renderWindow{})
+	if stop == nil {
+		t.Fatal("未启动独立子层预取")
+	}
+	<-jobs[0].ready
+	cancel()
+	stop()
+	for _, job := range jobs {
+		if job.part != nil {
+			t.Fatal("取消后预渲染画布未归还")
+		}
+	}
+	if scene.sharedNodes.Load() > 3 {
+		t.Fatal("预取超过三个未消费任务")
 	}
 }
 

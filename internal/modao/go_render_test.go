@@ -142,6 +142,43 @@ func TestGoCaptureEvidence(t *testing.T) {
 	}
 }
 
+func TestGoSliceFlatGradientStroke(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		size          KiwiVec2
+		cap           string
+		width, height int
+	}{
+		{"水平平头", KiwiVec2{X: 162}, "NONE", 162, 2},
+		{"垂直平头", KiwiVec2{Y: 162}, "NONE", 2, 162},
+		{"水平圆头", KiwiVec2{X: 162}, "ROUND", 164, 2},
+		{"垂直方头", KiwiVec2{Y: 162}, "SQUARE", 2, 164},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := &KiwiNode{GUID: KiwiGUID{SessionID: 1, LocalID: 1}, Type: "LINE", Size: &tc.size,
+				StrokeCap: tc.cap, StrokeWeight: 2, HasStrokeWeight: true,
+				StrokePaints: []KiwiPaint{{Type: "GRADIENT_LINEAR", Stops: []KiwiColorStop{
+					{Position: 0, Color: KiwiColor{R: 1, A: 1}}, {Position: 1, Color: KiwiColor{B: 1, A: 1}},
+				}}},
+			}
+			doc := &ZeroBrowserDocResult{Doc: BuildKiwiDoc("test", &KiwiMsg{Nodes: []*KiwiNode{line}})}
+			for _, scale := range []int{1, 2, 3} {
+				opts := SliceOptions{Board: Target{ID: line.ID()}, Format: "png", Scale: float64(scale), Out: filepath.Join(t.TempDir(), "line.png")}
+				result, err := (SliceRenderer{transient: true}).ExportSlice(t.Context(), nil, doc, opts, true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.Width != tc.width*scale || result.Height != tc.height*scale || !result.PNGValidated {
+					t.Fatalf("%d 倍线条尺寸错误：%+v", scale, result)
+				}
+				if tc.cap == "NONE" && (!result.DimensionsValidated || result.LogicalSizeSource != "kiwi-stroke") {
+					t.Fatalf("平头线尺寸未验证：%+v", result)
+				}
+			}
+		})
+	}
+}
+
 func TestGoSliceCacheIsolation(t *testing.T) {
 	options := SliceOptions{GoOnly: true}
 	if options.acceptsRenderer("native-gl:FusionCore") || options.acceptsRenderer("go:old") || !options.acceptsRenderer(GoPNGRenderer) {

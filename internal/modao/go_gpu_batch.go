@@ -36,6 +36,7 @@ type canvasLayer struct {
 }
 
 type canvasBatch struct {
+	atlas      residentSurface
 	dst        *image.NRGBA
 	layers     []canvasLayer
 	bounds     image.Rectangle
@@ -44,6 +45,7 @@ type canvasBatch struct {
 	tileBudget int
 	shared     bool
 	failed     bool
+	pending    <-chan error
 }
 
 // 复用指令、块索引与输入快照的存储，归还时断开对目标画布的引用。
@@ -57,6 +59,7 @@ func acquireCanvasBatch(dst *image.NRGBA, gpu goGPUBackend) *canvasBatch {
 }
 
 func (b *canvasBatch) release() {
+	b.wait()
 	if cap(b.data) > maxBatchSource {
 		b.data = nil
 	}
@@ -105,6 +108,44 @@ func (b *canvasBatch) enqueue(p pixelParams, area image.Rectangle, src pixelPlan
 	return true
 }
 
+// 每张画布只保留一次在途合成。Metal 同步调用由独立协程持有，直至
+// 命令完成再归还源图；主协程同时准备下一层的几何与文字指令。
+func (b *canvasBatch) startOver(src *image.NRGBA, m f64.Aff3, clip image.Rectangle, pool *pixelPool) bool {
+	if b == nil || !b.shared || src.Rect.Dx()*src.Rect.Dy() <= maxBatchPixels ||
+		m[0] != 1 || m[1] != 0 || m[3] != 0 || m[4] != 1 || m[2] != math.Round(m[2]) || m[5] != math.Round(m[5]) {
+		return false
+	}
+	delta := image.Pt(int(m[2]), int(m[5]))
+	area := src.Rect.Add(delta).Intersect(b.dst.Rect)
+	if !clip.Empty() {
+		area = area.Intersect(clip)
+	}
+	gpu, ok := activeGoGPU().(sharedCanvasGPU)
+	if !ok || area.Dx()*area.Dy() <= maxBatchPixels {
+		return false
+	}
+	b.flush()
+	// 透传分组可能临时平移 b.dst.Rect，提交前固定图像描述符。
+	dst := *b.dst
+	done := make(chan error, 1)
+	b.pending = done
+	go func() {
+		err := gpu.CompositeCanvas(&dst, src, area, area.Sub(delta))
+		pool.releaseNRGBA(src)
+		done <- err
+	}()
+	return true
+}
+
+func (b *canvasBatch) wait() {
+	if b != nil && b.pending != nil {
+		if err := <-b.pending; err != nil {
+			b.failed = true
+		}
+		b.pending = nil
+	}
+}
+
 // 图片和已栅格化的子层也可以混入同一批次。整数平移沿用直接 Over，
 // 其它仿射变换使用和独立纹理相同的预乘采样核与裁剪坐标。
 func (b *canvasBatch) composite(src *image.NRGBA, m f64.Aff3, clip image.Rectangle) bool {
@@ -123,16 +164,6 @@ func (b *canvasBatch) composite(src *image.NRGBA, m f64.Aff3, clip image.Rectang
 	}
 	if m[0] == 1 && m[1] == 0 && m[3] == 0 && m[4] == 1 && m[2] == math.Round(m[2]) && m[5] == math.Round(m[5]) {
 		sr := area.Sub(image.Pt(int(m[2]), int(m[5]))).Add(src.Rect.Min)
-		if area.Dx()*area.Dy() > maxBatchPixels {
-			b.flush()
-			if gpu, ok := activeGoGPU().(sharedCanvasGPU); ok {
-				if err := gpu.CompositeCanvas(b.dst, src, area, sr); err != nil {
-					b.failed = true
-				}
-				return true
-			}
-			return false
-		}
 		return b.enqueue(pixelParams{op: pixelComposite}, area, colorPlane(src, sr))
 	}
 	det := m[0]*m[4] - m[1]*m[3]
@@ -145,6 +176,7 @@ func (b *canvasBatch) composite(src *image.NRGBA, m f64.Aff3, clip image.Rectang
 }
 
 func (b *canvasBatch) flush() {
+	b.wait()
 	if b == nil || len(b.layers) == 0 {
 		return
 	}
@@ -158,7 +190,7 @@ func (b *canvasBatch) flush() {
 				src = pixelPlane{data, len(data), len(data), 1}
 			}
 			dst := colorPlane(b.dst, layer.area.Add(b.dst.Rect.Min))
-			if !layer.params.submit(dst, src, pixelPlane{}) {
+			if !layer.params.submitAtlas(dst, src, pixelPlane{}, b.atlas) {
 				b.failed = true
 				break
 			}
@@ -223,7 +255,7 @@ func (b *canvasBatch) dispatch() bool {
 		p.x[0] = float32(b.dst.Stride / 4)
 		dst.pix = b.dst.Pix
 	}
-	ok := p.submit(dst, pixelPlane{b.data, len(b.data), len(b.data), 1}, pixelPlane{})
+	ok := p.submitAtlas(dst, pixelPlane{b.data, len(b.data), len(b.data), 1}, pixelPlane{}, b.atlas)
 	if !ok && p.flags&pixelSharedTarget != 0 {
 		// 原地写入可能已部分完成，必须从头重绘。
 		b.failed = true

@@ -1634,6 +1634,14 @@ func ExportNodeSVG(doc *KiwiDoc, nodeID string) ([]byte, float64, float64, error
 	if root.Size != nil {
 		w, h = root.Size.X, root.Size.Y
 	}
+	viewOrigin := "0 0"
+	if flatStroke(root) && hasVisibleStroke(root) && isFinitePositive(strokeWidth(root)) {
+		w, h = strokePaintSize(root)
+		if extendedCap(root) {
+			w, h = root.Size.X+strokeWidth(root), root.Size.Y+strokeWidth(root)
+		}
+		viewOrigin = fmt.Sprintf("%.2f %.2f", (root.Size.X-w)/2, (root.Size.Y-h)/2)
+	}
 	if w <= 0 {
 		w = 24
 	}
@@ -1724,8 +1732,15 @@ func ExportNodeSVG(doc *KiwiDoc, nodeID string) ([]byte, float64, float64, error
 		fill, fillOp := paintAttr(n.FillPaints, nw, nh)
 		stroke, strokeOp := paintAttr(n.StrokePaints, nw, nh)
 		strokeAttrs := ""
-		if stroke != "none" && n.StrokeWeight > 0 {
-			strokeAttrs = fmt.Sprintf(` stroke="%s" stroke-width="%.2f"`, stroke, n.StrokeWeight)
+		weight := n.StrokeWeight
+		if flatStroke(n) {
+			weight = strokeWidth(n)
+		}
+		if stroke != "none" && isFinitePositive(weight) {
+			strokeAttrs = fmt.Sprintf(` stroke="%s" stroke-width="%.2f"`, stroke, weight)
+			if extendedCap(n) {
+				strokeAttrs += fmt.Sprintf(` stroke-linecap="%s"`, strings.ToLower(n.StrokeCap))
+			}
 			if strokeOp < 0.999 {
 				strokeAttrs += fmt.Sprintf(` stroke-opacity="%.4f"`, strokeOp)
 			}
@@ -1760,6 +1775,12 @@ func ExportNodeSVG(doc *KiwiDoc, nodeID string) ([]byte, float64, float64, error
 				}
 				d := DecodePathBlob(doc.Blobs[idx])
 				if d == "" {
+					continue
+				}
+				// 零面积路径是描边中心线，按填充输出会得到一张透明图。
+				if flatStroke(n) && strokeAttrs != "" {
+					body = append(body, fmt.Sprintf(`  <path d="%s" fill="none"%s/>`, d, strokeAttrs))
+					emittedGeom = true
 					continue
 				}
 				sFill := stroke
@@ -1804,7 +1825,7 @@ func ExportNodeSVG(doc *KiwiDoc, nodeID string) ([]byte, float64, float64, error
 		return nil, w, h, fmt.Errorf("节点 %s (%s) 没有可导出的矢量几何路径", nodeID, root.Type)
 	}
 	var svg strings.Builder
-	fmt.Fprintf(&svg, `<svg xmlns="http://www.w3.org/2000/svg" width="%.2f" height="%.2f" viewBox="0 0 %.2f %.2f">`+"\n", w, h, w, h)
+	fmt.Fprintf(&svg, `<svg xmlns="http://www.w3.org/2000/svg" width="%.2f" height="%.2f" viewBox="%s %.2f %.2f">`+"\n", w, h, viewOrigin, w, h)
 	if len(defs) > 0 {
 		svg.WriteString("<defs>\n")
 		for _, d := range defs {

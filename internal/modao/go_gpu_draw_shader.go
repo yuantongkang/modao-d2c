@@ -289,14 +289,14 @@ uint shapeCoverage(DrawParams p, int x, int y) {
     return uint(floor(sum*31.875f+0.5f));
 }
 
-uint4 drawGlyphs(DRAW_SOURCE data,uint base,DrawParams p,int x,int y,uint4 d,uint cov) {
+uint4 drawGlyphs(DRAW_SOURCE data,DRAW_SOURCE atlas,uint base,DrawParams p,int x,int y,uint4 d,uint cov) {
     uint4 ink=readRGBA(p.color);
     if (p.mode==0) return glyphOver(d,ink,cov,p.extra.x);
     bool isolated=(p.flags&128)!=0;
     uint4 c=isolated ? uint4(0,0,0,0) : d;
     int firstGlyph=0, lastGlyph=p.mode;
     if (p.sw>0) {
-        uint rangeWord=data[base+uint(p.mode*5+x/16)];
+        uint rangeWord=data[base+uint(p.mode*5+(y/16)*p.sw+x/16)];
         firstGlyph=int(rangeWord&65535u);
         lastGlyph=int(rangeWord>>16u);
     }
@@ -304,7 +304,12 @@ uint4 drawGlyphs(DRAW_SOURCE data,uint base,DrawParams p,int x,int y,uint4 d,uin
         uint i=base+uint(g*5);
         int left=int(data[i]), top=int(data[i+1u]);
         if (x<left || y<top || x>=int(data[i+2u]) || y>=int(data[i+3u])) continue;
-        uint samples=intervalCoverage(data,base+data[i+4u],x-left,y-top,p.extra.y);
+        uint cell=data[i+4u];
+        uint samples;
+        if ((cell&0x80000000u)!=0u) {
+            uint index=uint(y-top)*(data[i+2u]-uint(left))+uint(x-left);
+            samples=pixelByte(atlas,(cell&0x7fffffffu)*4u+index);
+        } else samples=intervalCoverage(data,base+cell,x-left,y-top,p.extra.y);
         c=glyphOver(c,ink,samples,p.extra.x);
     }
     return isolated ? drawOver(d,c) : c;
@@ -315,7 +320,7 @@ float4 layerVector(DRAW_SOURCE data,uint i) {
 }
 
 // 每个工作像素只写回一次。块内指令序列由 canvasBatch.dispatch 构建。
-uint drawTile(DRAW_SOURCE data,uint tile,uint refs,int x,int y,uint color) {
+uint drawTile(DRAW_SOURCE data,DRAW_SOURCE atlas,uint tile,uint refs,int x,int y,uint color) {
     uint end=refs+data[tile+3u];
     uint4 c=readRGBA(color);
     for (uint item=refs+data[tile+1u];item<end;++item) {
@@ -338,7 +343,7 @@ uint drawTile(DRAW_SOURCE data,uint tile,uint refs,int x,int y,uint color) {
         p.corners=layerVector(data,header+24u);
         if (p.op==0) c=drawOver(c,readRGBA(data[base+uint(v*p.width+u)]));
         else if (p.op==3) c=drawTransform(data,base,p,u,v,c,255u);
-        else if (p.op==6) c=drawGlyphs(data,base,p,u,v,c,255u);
+        else if (p.op==6) c=drawGlyphs(data,atlas,base,p,u,v,c,255u);
         else {
             uint a;
             if (p.op==8) a=shapeCoverage(p,u,v);
@@ -421,17 +426,7 @@ uint4 imageTexture(DRAW_SOURCE data, DrawParams p, int x, int y) {
 float4 gradientStop(DRAW_SOURCE data,int idx) {
     return float4(READ_FLOAT(data[idx+1]),READ_FLOAT(data[idx+2]),READ_FLOAT(data[idx+3]),READ_FLOAT(data[idx+4]));
 }
-uint4 drawGradient(DRAW_SOURCE data, DrawParams p, int x,int y,uint cov) {
-    if (cov==0u) return uint4(0,0,0,0);
-    float3 position=float3(float(x)+0.5f,float(y)+0.5f,1.0f);
-    float2 q=float2(dot(position,p.axisX.xyz),dot(position,p.axisY.xyz));
-    float t=q.x;
-    if (p.mode==1) t=2.0f*length(q-0.5f);
-    if (p.mode==2) {
-        t=atan2(q.y-0.5f,q.x-0.5f)/6.28318530718f;
-        t-=floor(t);
-    }
-    if (p.mode==3) t=2.0f*(abs(q.x-0.5f)+abs(q.y-0.5f));
+float4 gradientValue(DRAW_SOURCE data,DrawParams p,float t) {
     float4 v=gradientStop(data,0);
     float prev=READ_FLOAT(data[0]);
     for (int i=1;i<p.sw && t>prev;++i) {
@@ -444,9 +439,74 @@ uint4 drawGradient(DRAW_SOURCE data, DrawParams p, int x,int y,uint cov) {
         prev=end;
         v=nextColor;
     }
+    return v;
+}
+uint4 drawGradient(DRAW_SOURCE data, DrawParams p, int x,int y,uint cov) {
+    if (cov==0u) return uint4(0,0,0,0);
+    float3 position=float3(float(x)+0.5f,float(y)+0.5f,1.0f);
+    float2 q=float2(dot(position,p.axisX.xyz),dot(position,p.axisY.xyz));
+    float t=q.x;
+    if (p.mode==1) t=2.0f*length(q-0.5f);
+    if (p.mode==2) {
+        t=atan2(q.y-0.5f,q.x-0.5f)/6.28318530718f;
+        t-=floor(t);
+    }
+    if (p.mode==3) t=2.0f*(abs(q.x-0.5f)+abs(q.y-0.5f));
+    float4 v=gradientValue(data,p,t);
     v.w*=float(cov)*p.extra.x;
     if (v.w<0.5f) return uint4(0,0,0,0);
     return toBytes(v);
+}
+
+float blurSine(DRAW_SOURCE data,int first,float angle) {
+    bool reflectAngle=angle>1.5707963267948966f;
+    float a=reflectAngle ? 3.141592653589793f-angle : angle;
+    int n=clamp(int(floor(a*64.0f+0.5f)),0,101);
+    float4 t=layerVector(data,uint(first+n*4));
+    float d=a-float(n)/64.0f;
+    float residual=reflectAngle ? -8.742277657347586e-8f : 0.0f;
+    float d2=d*d;
+    float correction=t.z + t.y*residual + d*t.w;
+    correction+=d2*(t.x*(d2/24.0f-0.5f)-d*t.y/6.0f);
+#ifdef __METAL_VERSION__
+    return t.x+fma(d,t.y,correction);
+#else
+    return t.x+mad(d,t.y,correction);
+#endif
+}
+
+uint4 blurEllipseInput(DRAW_SOURCE stops, DrawParams p, int x, int y) {
+    float2 local=float2(x,y)+0.5f;
+    float2 pos=local+p.axisX.zw;
+    if (any(pos<p.corners.xy) || any(pos>=p.corners.zw)) return uint4(0,0,0,0);
+    float2 r=p.axisX.xy;
+    float2 delta=pos-r;
+    float cov;
+    if (r.x==r.y) cov=r.x+0.5f-length(delta);
+    else {
+        float2 q=delta/r;
+        float2 g=2.0f*(delta+0.5f-float2(x&1,y&1))/(r*r);
+        cov=0.5f-(dot(q,q)-1.0f)/max(1e-12f,abs(g.x)+abs(g.y));
+    }
+    if (cov<=0.0f) return uint4(0,0,0,0);
+    cov=min(cov,1.0f);
+    if (p.sw==0) return toBytes(float4(readRGBA(p.color))*cov);
+    float4 v=gradientValue(stops,p,dot(float3(pos,1.0f),p.axisY.xyz));
+    float4 level=float4(v.xyz/255.0f,1.0f)*v.w;
+    float4 perceptual=pow(max(level,0.0f),1.0f/2.2f);
+    float4 weight=0.5f+2.0f*perceptual*(1.0f-perceptual);
+    float pi=3.14159265359f;
+#ifdef __METAL_VERSION__
+    float phase=fma(local.y,78.233f,local.x*12.9898f);
+    float angle=fma(-floor(phase/pi),pi,phase);
+#else
+    float phase=mad(local.y,78.233f,local.x*12.9898f);
+    float angle=mad(-floor(phase/pi),pi,phase);
+#endif
+    float noise=blurSine(stops,p.sw*5,angle)*43758.5469f;
+    float4 shift=(0.5f-(noise-floor(noise)))*weight+level-0.5f;
+    shift.w+=0.00255f;
+    return toBytes(clamp(level+shift/255.0f,0.0f,1.0f)*(p.axisY.w*cov));
 }
 
 uint4 pngPredictor(uint filter,uint4 left,uint4 above,uint4 diagonal) {
@@ -559,8 +619,24 @@ uint4 resolveSSAA(DRAW_SOURCE data,int stride,int x,int y) {
 }
 
 #ifdef __METAL_VERSION__
+// 每个线程组接管一整行。没有变化的像素不写回，CPU 只取每个 PNG 分带
+// 的一个变化标志。args 依次为原图行宽、起点、区域宽度和每带源图行数。
+kernel void update_resident(device uint* canvas [[buffer(0)]], device const uint* src [[buffer(1)]],
+                            device atomic_uint* dirty [[buffer(2)]], constant uint4& args [[buffer(3)]],
+                            uint lane [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+    uint start=args.y+row*args.x;
+    bool changed=false;
+    for (uint x=lane; x<args.z; x+=128u) {
+        uint i=start+x;
+        uint v=src[i];
+        if (canvas[i]!=v) {canvas[i]=v;changed=true;}
+    }
+    if (changed) atomic_store_explicit(&dirty[(start/args.x)/args.w],1u,memory_order_relaxed);
+}
+
 kernel void draw_pixels(device uint* dstBuf [[buffer(0)]], device const uint* srcBuf [[buffer(1)]],
                         device const uchar* coverage [[buffer(2)]], constant DrawParams& dp [[buffer(3)]],
+                        device const uint* auxBuf [[buffer(4)]],
                         uint2 gid [[thread_position_in_grid]]) {
 #else
 [numthreads(16,16,1)]
@@ -600,10 +676,11 @@ void draw_pixels(uint3 gid : SV_DispatchThreadID) {
         device uchar* row=reinterpret_cast<device uchar*>(dstBuf)+y*(4*dp.width+1);
         if (x==0) row[0]=1;
         bool resolve=dp.mode==3;
+        device const uint* pixels=srcBuf+dp.sh;
         uint4 left=uint4(0,0,0,0);
-        if (x>0) left=resolve ? resolveSSAA(srcBuf,dp.sw,x-1,y) : readRGBA(srcBuf[y*dp.width+x-1]);
+        if (x>0) left=resolve ? resolveSSAA(pixels,dp.sw,x-1,y) : readRGBA(pixels[y*dp.width+x-1]);
         for (int i=x;i<min(x+4,dp.width);++i) {
-            uint4 pixel=resolve ? resolveSSAA(srcBuf,dp.sw,i,y) : readRGBA(srcBuf[y*dp.width+i]);
+            uint4 pixel=resolve ? resolveSSAA(pixels,dp.sw,i,y) : readRGBA(pixels[y*dp.width+i]);
             uchar4 delta=uchar4(pixel-left);
             row[4*i+1]=delta.x;
             row[4*i+2]=delta.y;
@@ -619,9 +696,10 @@ void draw_pixels(uint3 gid : SV_DispatchThreadID) {
         int x=int(gid.x)*4, y=int(gid.y);
         if (x>=dp.width || y>=dp.height) return;
         uint4 left=uint4(0,0,0,0);
-        if (x>0) left=resolveSSAA(srcBuf,dp.sw,x-1,y);
+        int sourceY=y+int(dp.color);
+        if (x>0) left=resolveSSAA(srcBuf,dp.sw,x-1,sourceY);
         for (int i=x;i<min(x+4,dp.width);++i) {
-            uint4 pixel=resolveSSAA(srcBuf,dp.sw,i,y);
+            uint4 pixel=resolveSSAA(srcBuf,dp.sw,i,sourceY);
             dstBuf[y*dp.width+i]=writeRGBA((pixel-left)&255u);
             left=pixel;
         }
@@ -639,13 +717,17 @@ void draw_pixels(uint3 gid : SV_DispatchThreadID) {
         uint index=y*uint(dp.width)+x;
         if ((dp.flags&256)!=0) index=dp.color+y*uint(dp.axisX.x)+x;
         uint refs=uint(dp.sh)+2u*(uint(dp.sw)+1u);
-        dstBuf[index]=drawTile(srcBuf,tile,refs,int(x),int(y),dstBuf[index]);
+        dstBuf[index]=drawTile(srcBuf,auxBuf,tile,refs,int(x),int(y),dstBuf[index]);
         return;
     }
     bool alphaOut = (dp.flags&4)!=0;
     int gridW = alphaOut ? (dp.width+3)/4 : dp.width;
     if (int(gid.x)>=gridW || int(gid.y)>=dp.height) return;
     uint word = gid.y*uint(gridW)+gid.x;
+    if (DRAW_OP==18) {
+        dstBuf[word]=writeRGBA(blurEllipseInput(srcBuf,dp,int(gid.x),int(gid.y)));
+        return;
+    }
     if (DRAW_OP==12 && (dp.width&3)==0) {
         dstBuf[word]=morphologyWord(srcBuf,dp,int(gid.x),int(gid.y));
         return;
@@ -656,7 +738,12 @@ void draw_pixels(uint3 gid : SV_DispatchThreadID) {
     if (start >= lengthPx) return;
     uint targetWord=word;
 #ifdef __METAL_VERSION__
-    if ((dp.flags&256)!=0) targetWord=uint(dp.sw)+gid.y*uint(dp.sh)+gid.x;
+    if ((dp.flags&256)!=0) {
+        if (DRAW_OP==6) {
+            if (dp.sw>0 && srcBuf[uint(dp.mode*5)+(gid.y/16u)*uint(dp.sw)+gid.x/16u]==0u) return;
+            targetWord=uint(dp.sh)+gid.y*uint(dp.axisX.x)+gid.x;
+        } else targetWord=uint(dp.sw)+gid.y*uint(dp.sh)+gid.x;
+    }
 #endif
     uint original = (dp.flags&32)!=0 ? 0u : dstBuf[targetWord];
     uint result = 0u;
@@ -687,7 +774,7 @@ void draw_pixels(uint3 gid : SV_DispatchThreadID) {
             uint4 s = readRGBA(srcBuf[idx]);
             c.w = dp.mode==0 ? s.w : uint(floor(dot(float3(s.xyz),float3(0.2126f,0.7152f,0.0722f))*float(s.w)/255.0f+0.5f));
         } else if (DRAW_OP == 6) {
-            c=drawGlyphs(srcBuf,0u,dp,x,y,d,cov);
+            c=drawGlyphs(srcBuf,auxBuf,0u,dp,x,y,d,cov);
         } else if (DRAW_OP==7) {
             c = convertPixel(srcBuf,dp,idx,x,y);
         } else if (DRAW_OP==8 || DRAW_OP==9) {
@@ -701,8 +788,9 @@ void draw_pixels(uint3 gid : SV_DispatchThreadID) {
             }
         } else if (DRAW_OP==10) {
             // PNG Sub 过滤按字节模 256 相减，各通道独立，首像素没有左邻居。
-            c = readRGBA(srcBuf[idx]);
-            if (x!=0) c = (c-readRGBA(srcBuf[idx-1u])) & 255u;
+            uint sourceIndex=idx+dp.color*uint(dp.width);
+            c = readRGBA(srcBuf[sourceIndex]);
+            if (x!=0) c = (c-readRGBA(srcBuf[sourceIndex-1u])) & 255u;
         } else if (DRAW_OP==11) {
             c=imageFilter(d,dp);
         } else if (DRAW_OP==12) {

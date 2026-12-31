@@ -151,6 +151,8 @@ func glyphEdgesAnisotropic(outline tfont.GlyphOutline, origin pathPoint, scaleX,
 
 type glyphSampling struct {
 	batch         *glyphBatch
+	atlas         *glyphAtlas
+	key           glyphKey
 	quantizePaint bool
 	grid          int
 	levels        int // 独立分块切图用 8 位定点，画板内用归一化的 8 位通道。
@@ -229,6 +231,10 @@ func sampleGlyph(mask *image.Alpha, edges []pathEdge, sampling glyphSampling) er
 			for lo, hi := range glyphIntervals(xs, row, xSamples, mask.Rect.Dx(), sampling.regular) {
 				spans.add(float64(lo)/float64(xSamples), float64(hi)/float64(xSamples))
 			}
+		}
+		if sampling.atlas != nil {
+			spans.begin(spans.rows)
+			sampling.atlas.queue(pendingGlyph{sampling.key, mask.Rect.Size(), spans, float64(sampling.levels) / float64(ySamples)})
 		}
 		if batch := sampling.batch; batch != nil {
 			spans.begin(spans.rows)

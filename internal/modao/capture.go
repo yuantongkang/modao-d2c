@@ -272,7 +272,7 @@ func CapturePack(ctx context.Context, config Config, manifest Manifest, options 
 	)
 	goScreens := make(map[string]string)
 	if zbDoc != nil {
-		scene := kiwiScene{doc: zbDoc, scale: 1, config: config, auth: options.Auth, offline: options.Offline}
+		scene := kiwiScene{doc: zbDoc, scale: 1, config: config, auth: options.Auth, offline: options.Offline, noCache: options.NoCache}
 		var goDir string
 		needGPU := false
 		targetImageHashes = make(map[string][]string, len(manifest.Targets))

@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -257,6 +258,88 @@ func TestGoGPUTextBackdrop(t *testing.T) {
 				t.Fatalf("底板透明度 %d，超采样 %t，直绘命中 %t，最大差 %d，错误 %v", alpha, ssaa, part == nil, maxByteDiff(want.Pix, got.Pix), err)
 			}
 		}
+	}
+}
+
+func TestGoGPUClippedParagraph(t *testing.T) {
+	backend := activeGoGPU()
+	if backend == nil {
+		t.Skip("当前没有可用的图形设备")
+	}
+	scene := testTextScene(t, 2)
+	scene.remaining = 8 * maxRasterPixels
+	node := &KiwiNode{Type: "TEXT", Size: &KiwiVec2{X: 360, Y: 480}, FontSize: 16, FontName: &KiwiFontName{Family: "Go", Style: "Regular"},
+		TextData:   &KiwiTextData{Characters: strings.Repeat("A clipped block of glyphs 12345\n", 21)},
+		FillPaints: []KiwiPaint{{Type: "SOLID", Color: &KiwiColor{R: .7, G: .3, B: .2, A: .61}}}}
+	frame := image.Rect(-24, -30, 704, 601)
+	want, got := allocNRGBA(frame), allocNRGBA(frame)
+	defer releaseNRGBA(want)
+	defer releaseNRGBA(got)
+	fillRenderRect(want, frame, color.NRGBA{R: 222, G: 199, B: 77, A: 255}, true)
+	copy(got.Pix, want.Pix)
+	w := renderWindow{canvas: frame, backdrop: want, backdropOrigin: image.Pt(-7, 31), clip: image.Rect(13, 11, 587, 725), canExpand: true}
+	layer, err := scene.renderTextAt(t.Context(), node, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseNRGBA(layer)
+	area := layer.Rect.Add(w.backdropOrigin)
+	if err := scene.expandCanvasForBounds(want, area); err != nil {
+		t.Fatal(err)
+	}
+	compositePixelsClipped(want, layer, area, w.clip.Add(w.backdropOrigin))
+	checked := &checkedDrawGPU{goGPUBackend: backend, t: t}
+	goGPUEngine = checked
+	t.Cleanup(func() { goGPUEngine = backend })
+	w.backdrop = got
+	w.batch = acquireCanvasBatch(got, checked)
+	defer w.batch.release()
+	part, err := scene.renderTextLayer(t.Context(), node, w, true)
+	w.batch.flush()
+	if err != nil || part != nil || w.batch.failed || checked.calls[pixelGlyph].Load() != 1 {
+		t.Fatalf("长段落未单次直绘，提交 %d 次，错误 %v", checked.calls[pixelGlyph].Load(), err)
+	}
+	if got.Rect != want.Rect || !bytes.Equal(got.Pix, want.Pix) {
+		t.Fatalf("裁剪段落不一致，范围 %v / %v，最大差 %d", got.Rect, want.Rect, maxByteDiff(got.Pix, want.Pix))
+	}
+}
+
+// 模拟尚未完成的共享写入，强制触发下一层已准备好而上一层仍在执行的顺序。
+type pendingCanvasGPU struct {
+	goGPUBackend
+	resume chan struct{}
+}
+
+func (g *pendingCanvasGPU) CompositeCanvas(dst, src *image.NRGBA, area, sr image.Rectangle) error {
+	<-g.resume
+	copyNRGBARect(dst, src, area, sr.Min)
+	return nil
+}
+
+func TestGoGPUAsyncCanvasOrdering(t *testing.T) {
+	backend := activeGoGPU()
+	if backend == nil {
+		t.Skip("当前没有可用的图形设备")
+	}
+	device := &pendingCanvasGPU{goGPUBackend: backend, resume: make(chan struct{})}
+	goGPUEngine = device
+	t.Cleanup(func() { goGPUEngine = backend })
+	pool := &pixelPool{}
+	frame := image.Rect(0, 0, 640, 480)
+	dst, src := pool.allocNRGBA(frame), pool.allocNRGBA(frame)
+	src.SetNRGBA(20, 20, color.NRGBA{B: 255, A: 255})
+	b := canvasBatch{dst: dst, shared: true}
+	if !b.startOver(src, f64.Aff3{1, 0, 0, 0, 1, 0}, frame, pool) {
+		t.Fatal("共享画布未异步提交")
+	}
+	dst.Rect = frame.Sub(image.Pt(5, 5))
+	overlay := solidGoImage(2, 2, color.NRGBA{R: 255, A: 128})
+	queued := b.composite(overlay, f64.Aff3{1, 0, 15, 0, 1, 15}, dst.Rect)
+	dst.Rect = frame
+	close(device.resume)
+	b.flush()
+	if !queued || b.failed || b.pending != nil || src.Pix != nil || dst.NRGBAAt(20, 20) != (color.NRGBA{R: 128, B: 127, A: 255}) {
+		t.Fatalf("写入顺序、坐标或缓冲归还异常，结果 %v", dst.NRGBAAt(20, 20))
 	}
 }
 
@@ -522,6 +605,33 @@ func TestGoGPUDrawProduction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer releaseNRGBA(painted)
+	oval := &KiwiNode{Type: "ELLIPSE", Size: &KiwiVec2{X: 31, Y: 23}, FillPaints: []KiwiPaint{{Type: "GRADIENT_LINEAR", Stops: gradient.FillPaints[0].Stops}}}
+	scene.doc = goSceneFixture()
+	paint, err := scene.blurEllipsePaint(oval)
+	if err != nil || paint == nil {
+		t.Fatalf("模糊椭圆填充无效 %v", err)
+	}
+	p, stops := ellipseBlurInput(oval, paint, 1, painted.Rect, painted.Rect)
+	if !p.submit(colorPlane(painted, painted.Rect), pixelPlane{stops, len(stops), len(stops), 1}, pixelPlane{}) {
+		t.Fatal("GPU 椭圆输入生成失败")
+	}
+	for y := range painted.Rect.Dy() {
+		for x := range painted.Rect.Dx() {
+			want := blurEllipsePixel(oval, paint, x, y, image.Point{}, 1)
+			i := painted.PixOffset(x, y)
+			if diff := maxByteDiff(want[:], painted.Pix[i:i+4]); diff > 1 {
+				t.Fatalf("椭圆预乘颜色偏差 %d，坐标 %d,%d", diff, x, y)
+			}
+		}
+	}
+	result := image.NewNRGBA(painted.Rect)
+	if !gpuBlurEllipse(result, oval, paint, 1, 12, painted.Rect, painted.Rect, painted.Rect) {
+		t.Fatal("融合椭圆高斯管线未命中 GPU")
+	}
+	ref := image.NewNRGBA(painted.Rect)
+	if !gpuGaussianPixels(painted.Pix, painted.Stride, false, ref, painted.Rect, painted.Rect, 12, gaussianForeground) || !bytes.Equal(result.Pix, ref.Pix) {
+		t.Fatalf("融合与两阶段高斯模糊不一致，最大差 %d", maxByteDiff(result.Pix, ref.Pix))
+	}
 	batch := canvasBatch{dst: dst}
 	reference := image.NewNRGBA(dst.Rect)
 	copy(reference.Pix, dst.Pix)

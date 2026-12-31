@@ -118,7 +118,7 @@ func (input designInput) export(ctx context.Context, app *cli.App, config modao.
 	if err != nil {
 		return err
 	}
-	renderer := modao.SliceRenderer{Config: config}
+	renderer := modao.SliceRenderer{Config: config, NoCache: input.noCache}
 	result, err := renderer.ExportSlice(ctx, nil, &modao.ZeroBrowserDocResult{Doc: doc}, opts, true, app.Stderr)
 	if err != nil {
 		return err

@@ -93,6 +93,30 @@ func TestUnwrapPixsoFrameV1V2V3AndZSTD(t *testing.T) {
 	}
 }
 
+func TestExportFlatStrokeSVG(t *testing.T) {
+	line := &KiwiNode{
+		GUID: KiwiGUID{SessionID: 1, LocalID: 2}, Type: "VECTOR", Size: &KiwiVec2{X: 162},
+		StrokeGeometry: []KiwiPathRef{{BlobIndex: 0}},
+		StrokePaints: []KiwiPaint{{Type: "GRADIENT_LINEAR", Stops: []KiwiColorStop{
+			{Position: 0, Color: KiwiColor{R: 1, A: 1}},
+			{Position: 1, Color: KiwiColor{B: 1, A: 1}},
+		}}},
+	}
+	doc := BuildKiwiDoc("test", &KiwiMsg{Nodes: []*KiwiNode{line}})
+	// M 0 0 L 162 0
+	doc.Blobs = [][]byte{encodeRectPathBlob(0, 0, 162, 1)[:18]}
+	data, w, h, err := ExportNodeSVG(doc, line.ID())
+	if err != nil || w != 162 || h != 1 || !strings.Contains(string(data), `viewBox="0.00 -0.50 162.00 1.00"`) ||
+		!strings.Contains(string(data), `fill="none" stroke="url(#g1)" stroke-width="1.00"`) {
+		t.Fatalf("水平渐变描边导出异常：%s %v", data, err)
+	}
+	line.Type, line.Size, line.StrokeGeometry, line.StrokeCap = "LINE", &KiwiVec2{Y: 10}, nil, "ROUND"
+	data, w, h, err = ExportNodeSVG(doc, line.ID())
+	if err != nil || w != 1 || h != 11 || !strings.Contains(string(data), `stroke-linecap="round"`) {
+		t.Fatalf("竖直圆头描边导出异常：%s %v", data, err)
+	}
+}
+
 func TestDecodePathBlobAllCommands(t *testing.T) {
 	var buf bytes.Buffer
 	writeF32 := func(v float32) {

@@ -95,6 +95,38 @@ func (scene *kiwiScene) strokeGeometryEdges(ctx context.Context, refs []KiwiPath
 	return edges, nil
 }
 
+func strokeWidth(node *KiwiNode) float64 {
+	if !node.HasStrokeWeight && node.StrokeWeight == 0 {
+		return 1
+	}
+	return node.StrokeWeight
+}
+
+func flatStroke(node *KiwiNode) bool {
+	if node.Size == nil || (node.Type != "LINE" && node.Type != "VECTOR") {
+		return false
+	}
+	w, h := node.Size.X, node.Size.Y
+	return (w == 0 && isFinitePositive(h)) || (h == 0 && isFinitePositive(w))
+}
+
+func extendedCap(node *KiwiNode) bool {
+	return node.StrokeCap == "ROUND" || node.StrokeCap == "SQUARE"
+}
+
+// 直线的路径框有一条边为零，画笔宽度只补足该轴，不改变原始节点。
+func strokePaintSize(node *KiwiNode) (float64, float64) {
+	w, h := node.Size.X, node.Size.Y
+	if flatStroke(node) {
+		if w == 0 {
+			w = strokeWidth(node)
+		} else {
+			h = strokeWidth(node)
+		}
+	}
+	return w, h
+}
+
 func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *image.Alpha, left, top float64) (*image.Alpha, float64, float64, error) {
 	shapeMask := mask
 	shapeLeft, shapeTop := left, top
@@ -102,10 +134,7 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 	if mask != nil && len(node.DashPattern) > 0 && !dashedShapeFallback {
 		return nil, 0, 0, fmt.Errorf("%w：闭合形状虚线描边", ErrGoRenderUnsupported)
 	}
-	weight := node.StrokeWeight
-	if !node.HasStrokeWeight && weight == 0 {
-		weight = 1
-	}
+	weight := strokeWidth(node)
 	if !isFinitePositive(weight) || weight*scene.scale > 2048 {
 		return nil, 0, 0, errors.New("描边宽度无效")
 	}
@@ -200,8 +229,13 @@ func (scene *kiwiScene) strokeMask(ctx context.Context, node *KiwiNode, mask *im
 	}
 	left, top = bounds.min.x-weight/2, bounds.min.y-weight/2
 	right, bottom := bounds.max.x+weight/2, bounds.max.y+weight/2
-	if (node.Type == "LINE" || len(node.DashPattern) > 0) && node.Size.Y == 0 && node.StrokeCap != "ROUND" && node.StrokeCap != "SQUARE" {
-		left, right = 0, node.Size.X
+	// 平头描边沿路径方向没有端点外扩，竖线与横线采用相同规则。
+	if !extendedCap(node) && flatStroke(node) {
+		if node.Size.Y == 0 && bounds.min.y == bounds.max.y {
+			left, right = bounds.min.x, bounds.max.x
+		} else if node.Size.X == 0 && bounds.min.x == bounds.max.x {
+			top, bottom = bounds.min.y, bounds.max.y
+		}
 	}
 	width, height := math.Ceil((right-left)*scene.scale), math.Ceil((bottom-top)*scene.scale)
 	if !isFinitePositive(width) || !isFinitePositive(height) || width*height > maxRasterPixels {

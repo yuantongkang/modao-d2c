@@ -14,9 +14,9 @@ import (
 	"golang.org/x/image/math/f64"
 )
 
-const GoPNGRenderer = "go:kiwi-v11"
-const GoSVGRenderer = "go:svg-v1"
-const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v11"
+const GoPNGRenderer = "go:kiwi-v12"
+const GoSVGRenderer = "go:svg-v2"
+const GoEmbeddedSVGRenderer = "go:svg-embedded-png-v12"
 
 func canExportVector(doc *KiwiDoc, id string, depth int) bool {
 	node := doc.ByID[id]
@@ -69,9 +69,19 @@ type kiwiScene struct {
 	sharedRemaining *atomic.Int64
 	sharedNodes     *atomic.Int64
 	disableBatch    bool
+	prefetchWorker  bool
+	noCache         bool
+	singleUse       bool
+	document        string
+	update          *frameUpdate
+	tally           *layerTally
+	atlas           *glyphAtlas
 }
 
 func (scene *kiwiScene) incNodes(delta int) int {
+	for t := scene.tally; t != nil; t = t.parent {
+		t.nodes.Add(int64(delta))
+	}
 	if scene.sharedNodes != nil {
 		return int(scene.sharedNodes.Add(int64(delta)))
 	}
@@ -80,6 +90,9 @@ func (scene *kiwiScene) incNodes(delta int) int {
 }
 
 func (scene *kiwiScene) consumePixels(delta int) int {
+	for t := scene.tally; t != nil; t = t.parent {
+		t.pixels.Add(int64(delta))
+	}
 	if scene.sharedRemaining != nil {
 		return int(scene.sharedRemaining.Add(-int64(delta)))
 	}
@@ -121,6 +134,7 @@ func (scene *kiwiScene) forkWorker() *kiwiScene {
 		auth:            scene.auth,
 		offline:         scene.offline,
 		sharedImages:    scene.imageCache(),
+		fonts:           goFontCache{paths: scene.fonts.paths},
 		imagePaths:      scene.imagePaths,
 		imageLoads:      scene.imageLoads,
 		pool:            scene.pool,
@@ -129,6 +143,9 @@ func (scene *kiwiScene) forkWorker() *kiwiScene {
 		sharedRemaining: scene.sharedRemaining,
 		sharedNodes:     scene.sharedNodes,
 		disableBatch:    scene.disableBatch,
+		update:          scene.update,
+		tally:           scene.tally,
+		atlas:           scene.atlas,
 	}
 }
 
@@ -151,15 +168,48 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		// 小画框先在两倍画布合成文字与底色，最后统一缩小。场景缓存中的倍率保持独立。
 		window.supersampled = true
 		ssaa = true
-		scene = &kiwiScene{doc: doc, config: scene.config, auth: scene.auth, offline: scene.offline, scale: 2 * scale}
 	} else if scene.supersampleFullPNG(root, scale) {
 		// FusionCore 在 1× 导出时内部按 2× 采样再盒式降采样；Go 侧同步两倍栅格以对齐边缘与细节。
 		ssaa = true
-		scene = &kiwiScene{doc: doc, config: scene.config, auth: scene.auth, offline: scene.offline, scale: 2 * scale}
+	}
+	if ssaa {
+		scene = &kiwiScene{
+			doc: doc, config: scene.config, auth: scene.auth, offline: scene.offline, scale: 2 * scale,
+			noCache: scene.noCache, singleUse: scene.singleUse, document: scene.document, disableBatch: scene.disableBatch,
+			fonts: goFontCache{paths: scene.fonts.paths},
+		}
 	}
 	scene.nodes, scene.remaining = 0, 8*maxRasterPixels
 	scene.sharedNodes, scene.sharedRemaining = nil, nil
 	scene.ensureSharedCounters()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	matrix := root.Transform
+	rotate := matrix != nil && (matrix.M00 != 1 || matrix.M01 != 0 || matrix.M10 != 0 || matrix.M11 != 1)
+	// 一次性切图没有后续增量帧，跳过整棵树的摘要计算和常驻画布分配。
+	if !rotate && !scene.singleUse {
+		if u := scene.beginFrame(ctx, root, captureSize, ssaa); u != nil {
+			defer boards.put(u.frame)
+			if u.unchanged() {
+				f := u.frame
+				size := f.size
+				if ssaa {
+					size = size.Div(2)
+				}
+				return writeRenderedPNG(ctx, path, captureSize, root, bounds, scale, size, f.left, f.top, f.bands, nil, false)
+			}
+			scene.update = u
+			defer func() { scene.update = nil }()
+		}
+	}
+	if !scene.noCache && (scene.config.Paths.Home != "" || scene.config.Paths.Session != "") && activeGoGPU() != nil {
+		scene.atlas = newGlyphAtlas(nativeCacheHome(scene.config))
+		defer func() {
+			scene.atlas.release()
+			scene.atlas = nil
+		}()
+	}
 	if scene.offline {
 		scene.imagePaths = EnsureCachedImages(ctx, scene.config, scene.auth, CollectSubtreeImageHashes(doc, id), true)
 		if wait := scene.prefetchImages(ctx); wait != nil {
@@ -170,6 +220,8 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 	if errors.Is(err, errCanvasBatch) && ctx.Err() == nil {
 		// GPU 设备中途失效时丢弃尚未发布的画布，从头走逐操作回退路径。
 		retry := scene.forkWorker()
+		retry.update = nil
+		scene.update = nil
 		retry.disableBatch = true
 		retry.sharedNodes, retry.sharedRemaining = nil, nil
 		retry.remaining = 8 * maxRasterPixels
@@ -180,12 +232,21 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		return err
 	}
 	defer func() { scene.pool.releaseNRGBA(pixels) }()
-	matrix := root.Transform
-	rotate := matrix != nil && (matrix.M00 != 1 || matrix.M01 != 0 || matrix.M10 != 0 || matrix.M11 != 1)
-	var packed []byte
-	if !rotate {
-		packed = scene.sharedPNGRows(pixels, ssaa)
-		defer scene.pool.releaseBytes(packed)
+	if scene.atlas != nil && ctx.Err() == nil {
+		scene.atlas.flush()
+	}
+	var packed []pngBand
+	if scene.update != nil {
+		packed, err = scene.update.encode(ctx, scene, pixels, left, top)
+		if err != nil {
+			return err
+		}
+	}
+	if !rotate && packed == nil {
+		packed, err = scene.sharedPNGBands(ctx, pixels, ssaa)
+		if err != nil {
+			return err
+		}
 	}
 	filtered := false
 	if ssaa && packed == nil {
@@ -212,6 +273,11 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		scene.pool.releaseNRGBA(pixels)
 		pixels = nil
 	}
+	return writeRenderedPNG(ctx, path, captureSize, root, bounds, scale, size, left, top, packed, pixels, filtered)
+}
+
+func writeRenderedPNG(ctx context.Context, path, captureSize string, root *KiwiNode, bounds *SliceRenderBounds, scale float64, size image.Point, left, top float64, packed []pngBand, pixels *image.NRGBA, filtered bool) error {
+	var err error
 	// 切图使用可见区域，整板截图必须与画板本身同尺寸。
 	if captureSize != "" {
 		var width, height int
@@ -240,7 +306,7 @@ func (scene *kiwiScene) renderPNGWithBounds(ctx context.Context, id, path, captu
 		*bounds = SliceRenderBounds{OffsetX: left, OffsetY: top, Width: float64(size.X) / scale, Height: float64(size.Y) / scale}
 	}
 	if packed != nil {
-		err = encodePNGBands(ctx, file, size, nil, true, packed)
+		err = writePNGBands(ctx, file, size, packed)
 	} else {
 		err = encodeFinalPNG(ctx, file, pixels, filtered)
 	}
@@ -306,21 +372,46 @@ func (scene *kiwiScene) renderClipped(ctx context.Context, node *KiwiNode, depth
 	if err != nil {
 		return nil, 0, 0, err
 	}
+	return scene.renderResolved(ctx, node, depth, res, window)
+}
+
+func (scene *kiwiScene) rasterResolved(ctx context.Context, node *KiwiNode, depth int, res *resolvedNode, window renderWindow) (*image.NRGBA, float64, float64, error) {
+	var err error
 	if scene.incNodes(1) > 16384 {
 		return nil, 0, 0, fmt.Errorf("%w：图层结构、可见性或嵌套深度", ErrGoRenderUnsupported)
 	}
 	local := res.node
 	children := res.children
-	overrides = res.overrides
+	if depth == 0 && scene.update != nil {
+		children = scene.update.visible(children)
+	}
+	overrides := res.overrides
 	childScaleX, childScaleY := res.childScaleX, res.childScaleY
 	window.derivedInstance = res.derivedInstance
 	opacity := res.opacity
 	if res.emptyInstance {
-		mask, err := shapeMask(ctx, &local, scene.scale)
+		rect, err := validatedShapeRect(&local, scene.scale)
 		if err != nil {
 			return nil, 0, 0, err
 		}
-		return image.NewNRGBA(mask.Rect), 0, 0, nil
+		return scene.pool.allocNRGBA(rect), 0, 0, nil
+	}
+	// 大半径模糊椭圆在每个滤镜块内直接计算覆盖率，不再提前绘制一张会被丢弃的原图。
+	if local.Type == "ELLIPSE" && largeForegroundBlur(local.Effects, scene.scale) && len(children) == 0 {
+		paint, err := scene.blurEllipsePaint(&local)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if paint != nil {
+			source, err := validatedShapeRect(&local, scene.scale)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			if scene.consumePixels(source.Dx()*source.Dy()) < 0 {
+				return nil, 0, 0, fmt.Errorf("%w：合成总面积或填充层数超限", ErrGoRenderUnsupported)
+			}
+			return scene.renderBlurredEllipses(ctx, &local, source, nil, paint, window, opacity)
+		}
 	}
 	if layers := scene.ellipseLayers(&local, children, overrides, window); len(layers) > 0 && depth < 64 {
 		return scene.renderEllipseGroup(ctx, &local, layers, window, opacity)
@@ -744,6 +835,17 @@ func canSkipContainerMask(node *KiwiNode) bool {
 		return false
 	}
 	return true
+}
+
+func validatedShapeRect(node *KiwiNode, scale float64) (image.Rectangle, error) {
+	w, h, err := shapeDimensions(node, scale)
+	if err != nil {
+		return image.Rectangle{}, err
+	}
+	if _, err := shapeCorners(node, scale, w, h); err != nil {
+		return image.Rectangle{}, err
+	}
+	return image.Rect(0, 0, int(math.Ceil(w)), int(math.Ceil(h))), nil
 }
 
 func shapeRect(node *KiwiNode, scale float64) (image.Rectangle, error) {

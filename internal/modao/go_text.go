@@ -135,7 +135,7 @@ func (scene *kiwiScene) renderTextLayer(ctx context.Context, node *KiwiNode, win
 	regular := window.textInk && (scene.scale != 1 || baseSize > filterTileSize)
 	downsample := regular && baseSize <= 2*filterTileSize
 	if downsample {
-		scene = &kiwiScene{scale: scene.scale * 2}
+		scene = &kiwiScene{scale: scene.scale * 2, atlas: scene.atlas}
 		window.offset = pathPoint{x: window.offset.x * 2, y: window.offset.y * 2}
 		width, height = 2*width, 2*height
 	}
@@ -223,8 +223,20 @@ func (scene *kiwiScene) renderTextLayer(ctx context.Context, node *KiwiNode, win
 		// 超出图集容量的字形按 4×4 规则网格覆盖，绘制前先量化填充透明度。
 		samples = glyphSampling{grid: 2, levels: 256, regular: true, quantizePaint: true}
 	}
+	samples.atlas = scene.atlas
 	bounds := image.Rect(0, 0, width, height)
-	if direct && !window.textInk && len(runs) == 1 && drawTextOnBackdrop(window, bounds, lines, node, runs[0].style, scene.scale, samples) {
+	if direct && window.canExpand && window.backdrop != nil {
+		// 整数平移的文字框与离屏合成阶段使用同一外扩范围。先扩容，
+		// 后续只需光栅化裁剪框可见的字形，不再生成整段临时位图。
+		area := bounds.Add(window.backdropOrigin)
+		if !area.In(window.backdrop.Rect) {
+			window.batch.flush()
+			if err := scene.expandCanvasForBounds(window.backdrop, area); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if direct && !window.textInk && len(runs) == 1 && scene.drawTextOnBackdrop(window, bounds, lines, node, runs[0].style, scene.scale, samples) {
 		return nil, ctx.Err()
 	}
 	canvas := scene.pool.allocNRGBA(bounds)
@@ -1153,10 +1165,17 @@ func canBatchGlyphs(paints []KiwiPaint) bool {
 	return len(paints) == 1 && paints[0].Color != nil && (paints[0].Type == "SOLID" || paints[0].Type == "") && (!paints[0].HasVisible || paints[0].Visible) && activeGoGPU() != nil
 }
 
-func drawTextOnBackdrop(window renderWindow, bounds image.Rectangle, lines []goTextLine, node *KiwiNode, style goTextStyle, scale float64, samples glyphSampling) bool {
+func (scene *kiwiScene) drawTextOnBackdrop(window renderWindow, bounds image.Rectangle, lines []goTextLine, node *KiwiNode, style goTextStyle, scale float64, samples glyphSampling) bool {
 	area := bounds.Add(window.backdropOrigin)
-	if window.backdrop == nil || !area.In(window.backdrop.Rect) || !window.clip.Empty() && !bounds.In(window.clip) {
+	if window.backdrop == nil {
 		return false
+	}
+	visible := bounds.Intersect(window.backdrop.Rect.Sub(window.backdropOrigin))
+	if !window.clip.Empty() {
+		visible = visible.Intersect(window.clip)
+	}
+	if visible.Empty() {
+		return true
 	}
 	decoration := strings.ToUpper(style.decoration)
 	if strings.Contains(decoration, "UNDERLINE") || strings.Contains(decoration, "STRIKE") {
@@ -1169,14 +1188,17 @@ func drawTextOnBackdrop(window renderWindow, bounds image.Rectangle, lines []goT
 	if samples.quantizePaint {
 		paints = quantizedTextPaints(paints)
 	}
-	target := *window.backdrop.SubImage(area).(*image.NRGBA)
-	target.Rect = bounds
+	target := *window.backdrop.SubImage(visible.Add(window.backdropOrigin)).(*image.NRGBA)
+	target.Rect = visible
 	var batch glyphBatch
+	if window.textKey != nil {
+		batch.keys = make([]glyphKey, 0, 16)
+	}
 	for _, line := range lines {
 		x := textLineX(node, line, scale) + window.offset.x
 		hscale := lineScaleXValue(line)
 		for _, output := range line.runs {
-			if output.Face == nil || output.Size == 0 || len(batch.boxes)+len(output.Glyphs) > 128 {
+			if output.Face == nil || output.Size == 0 || len(batch.boxes)+len(output.Glyphs) > 4096 {
 				return false
 			}
 			var err error
@@ -1186,18 +1208,33 @@ func drawTextOnBackdrop(window renderWindow, bounds image.Rectangle, lines []goT
 			}
 		}
 	}
+	if !batch.drawOnBackdrop(&target, paints[0], window, area) {
+		return false
+	}
+	if window.textKey != nil && len(batch.keys) > 0 && len(batch.keys) == len(batch.boxes) {
+		ink := *paints[0].Color
+		paint := KiwiPaint{Color: &ink, Opacity: paints[0].Opacity, HasOpacity: paints[0].HasOpacity}
+		scene.update.saveText(*window.textKey, savedText{bounds, visible, batch.boxes, batch.keys, paint})
+	}
+	return true
+}
+
+func (batch *glyphBatch) drawOnBackdrop(target *image.NRGBA, paint KiwiPaint, window renderWindow, area image.Rectangle) bool {
 	// 透明背景和 SSAA 下先按原先的透明离屏层量化，再与目标像素合成。
 	// 普通 Over 不会把不透明像素变成半透明。透明底板则要先确认
 	// 待提交的图层是否已将整个文字区域覆盖为不透明。
-	isolated := window.supersampled
-	if !isolated && !target.Opaque() {
-		isolated = true
-		if b := window.batch; b != nil && b.bounds.Overlaps(area.Sub(window.backdrop.Rect.Min)) {
+	// 原离屏层按整个文字框判断底板是否可复制，超出画布时必须先在透明层量化。
+	isolated := window.supersampled || !area.In(window.backdrop.Rect)
+	if !isolated {
+		window.batch.wait()
+		backdrop := window.backdrop.SubImage(area).(*image.NRGBA)
+		isolated = !backdrop.Opaque()
+		if b := window.batch; isolated && b != nil && b.bounds.Overlaps(area.Sub(window.backdrop.Rect.Min)) {
 			b.flush()
-			isolated = !target.Opaque()
+			isolated = !backdrop.Opaque()
 		}
 	}
-	return batch.draw(&target, paints[0], isolated, window.batch, window.backdropOrigin)
+	return batch.draw(target, paint, isolated, window.batch, window.backdropOrigin)
 }
 
 func (batch *glyphBatch) collect(canvas *image.NRGBA, output shaping.Output, pen, baseline float64, paints []KiwiPaint, node *KiwiNode, scale, hscale float64, samples glyphSampling) (float64, error) {
@@ -1442,7 +1479,28 @@ func drawGlyphOutline(canvas *image.NRGBA, outline tfont.GlyphOutline, originX, 
 	if samples.regular {
 		quality = 4
 	}
-	edges, err := glyphEdgesAnisotropic(outline, pathPoint{originX - float64(left), originY - float64(top)}, scaleX, scale, quality)
+	box := image.Rect(left, top, right, bottom)
+	origin := pathPoint{originX - float64(left), originY - float64(top)}
+	if max(box.Dx(), box.Dy()) > atlasMaxSide {
+		samples.atlas = nil
+	}
+	if samples.atlas != nil {
+		samples.key = outlineKey(outline, origin, scaleX, scale, box.Size(), samples)
+		if samples.batch != nil && samples.batch.keys != nil {
+			samples.batch.keys = append(samples.batch.keys, samples.key)
+		}
+		if cell := samples.atlas.lookup(samples.key, box.Size()); cell.alpha != nil {
+			if samples.batch != nil {
+				samples.batch.atlas = samples.atlas.page.buffer
+				samples.batch.add(box, coverageSpans{data: cell.alpha[:0], atlasWord: cell.word}, 0)
+			} else {
+				mask := &image.Alpha{Pix: cell.alpha, Stride: box.Dx(), Rect: box.Sub(box.Min)}
+				drawTextMask(canvas, mask, box.Min, paints, node, sceneScale)
+			}
+			return nil
+		}
+	}
+	edges, err := glyphEdgesAnisotropic(outline, origin, scaleX, scale, quality)
 	if err != nil {
 		return err
 	}

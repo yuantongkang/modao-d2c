@@ -55,6 +55,10 @@ func (m *metalGoGPU) DrawPixels(p pixelParams, dst, src, mask pixelPlane) error 
 }
 
 func (m *metalGoGPU) drawPixels(p pixelParams, dst, src, mask pixelPlane) (int, error) {
+	return m.drawWithSurface(p, dst, src, mask, nil, nil)
+}
+
+func (m *metalGoGPU) drawWithSurface(p pixelParams, dst, src, mask pixelPlane, surface, atlas unsafe.Pointer) (int, error) {
 	data := func(plane pixelPlane) *C.uint8_t {
 		return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(plane.pix)))
 	}
@@ -74,9 +78,12 @@ func (m *metalGoGPU) drawPixels(p pixelParams, dst, src, mask pixelPlane) (int, 
 		if p.op == pixelBatch {
 			canvasOffset = 4 * int(p.color)
 			stride = int(p.x[0]) * 4
+		} else if p.op == pixelGlyph {
+			canvasOffset = 4 * int(p.srcHeight)
+			stride = int(p.x[0]) * 4
 		}
 		canvasEnd = canvasOffset + (dst.rows-1)*dst.stride + dst.rowBytes
-		if (p.op != pixelFill && p.op != pixelBatch) || canvasOffset < 0 || stride != dst.stride || canvasEnd > len(dst.pix) {
+		if (p.op != pixelFill && p.op != pixelBatch && p.op != pixelGlyph) || canvasOffset < 0 || stride != dst.stride || canvasEnd > len(dst.pix) {
 			return 0, errors.New("Metal 画布写入范围无效")
 		}
 	}
@@ -85,17 +92,59 @@ func (m *metalGoGPU) drawPixels(p pixelParams, dst, src, mask pixelPlane) (int, 
 		C.int32_t(passes[0].dispatchWidth()), C.int32_t(passes[0].dispatchHeight()), wavefront, C.int32_t(p.height),
 		data(dst), C.size_t(cap(dst.pix)), C.int32_t(dst.stride), C.int32_t(dst.rowBytes), C.size_t(canvasEnd),
 		data(src), C.size_t(cap(src.pix)), C.int32_t(src.stride), C.int32_t(src.rowBytes), C.int32_t(src.rows),
-		data(mask), C.size_t(cap(mask.pix)), C.int32_t(mask.stride), C.int32_t(mask.rowBytes))
+		data(mask), C.size_t(cap(mask.pix)), C.int32_t(mask.stride), C.int32_t(mask.rowBytes), surface, atlas)
 	if rc == -2 && canvasEnd != 0 {
 		// 外部提供的图像可能没有页对齐。此时尚未提交任何 GPU 写入。
 		dst.pix = dst.pix[canvasOffset:]
 		p.flags &^= pixelSharedTarget
-		return m.drawPixels(p, dst, src, mask)
+		return m.drawWithSurface(p, dst, src, mask, surface, atlas)
 	}
 	if rc < 0 {
 		return 0, fmt.Errorf("Metal 像素计算失败，操作 %d", p.op)
 	}
 	return int(rc), nil
+}
+
+type metalSurface struct {
+	gpu    *metalGoGPU
+	buffer unsafe.Pointer
+	pixels []byte
+}
+
+func (m *metalGoGPU) newSurface(n int) residentSurface {
+	var pixels *C.uint8_t
+	buffer := C.modao_metal_surface(m.ctx, C.size_t(n), &pixels)
+	if buffer == nil {
+		return nil
+	}
+	return &metalSurface{m, buffer, unsafe.Slice((*byte)(unsafe.Pointer(pixels)), n)}
+}
+
+func (s *metalSurface) bytes() []byte { return s.pixels }
+func (s *metalSurface) close()        { C.modao_metal_surface_release(s.buffer) }
+
+func (s *metalSurface) update(pixels *image.NRGBA, area image.Rectangle, rows int, dirty []bool) bool {
+	flags := make([]C.uint32_t, len(dirty))
+	args := [4]C.uint32_t{C.uint32_t(pixels.Stride / 4), C.uint32_t(area.Min.Y*pixels.Stride/4 + area.Min.X), C.uint32_t(area.Dx()), C.uint32_t(rows)}
+	rc := C.modao_metal_update(s.gpu.ctx, s.buffer, (*C.uint8_t)(unsafe.Pointer(&pixels.Pix[0])), C.size_t(cap(pixels.Pix)), &args[0], C.uint32_t(area.Dy()), &flags[0], C.size_t(len(flags)))
+	for i := range dirty {
+		// 设备提交后失败时可能已写入部分行，回退必须重新过滤全部分带。
+		dirty[i] = rc < 0 || flags[i] != 0
+	}
+	return rc > 0
+}
+
+func (s *metalSurface) upload() bool { return true }
+func (s *metalSurface) draw(p pixelParams, dst, src pixelPlane) bool {
+	_, err := s.gpu.drawWithSurface(p, dst, src, pixelPlane{}, nil, s.buffer)
+	return err == nil
+}
+
+func (s *metalSurface) filter(dst []byte, stride, y, h, factor, sourceWidth int) bool {
+	p := pixelParams{op: pixelPNG, mode: int32(1 + factor), flags: pixelDiscard,
+		width: int32(stride / 4), height: int32(h), srcWidth: int32(sourceWidth), srcHeight: int32(y * factor * sourceWidth)}
+	_, err := s.gpu.drawWithSurface(p, pixelPlane{dst, stride, stride, h}, pixelPlane{}, pixelPlane{}, s.buffer, nil)
+	return err == nil
 }
 
 func (m *metalGoGPU) Resample(src *image.NRGBA, dst []byte, width, height int, mode gpuImageMode) error {
@@ -197,6 +246,10 @@ func (m *metalGoGPU) GaussianOutput(inputPix []byte, inputStride, width, height 
 		maskPix = (*C.uint8_t)(unsafe.Pointer(&mask.Pix[0]))
 		maskStride = C.int32_t(mask.Stride)
 	}
+	var ellipseBytes C.size_t
+	if params.ellipse != nil {
+		ellipseBytes = C.size_t(unsafe.Sizeof(*params.ellipse))
+	}
 	rc := C.modao_metal_gaussian_output(
 		m.ctx,
 		(*C.uint8_t)(unsafe.Pointer(&inputPix[0])), C.int32_t(inputStride),
@@ -206,6 +259,7 @@ func (m *metalGoGPU) GaussianOutput(inputPix []byte, inputStride, width, height 
 		&hTaps[0], C.int32_t(len(hTaps)),
 		&vTaps[0], C.int32_t(len(vTaps)),
 		inputNRGBA, maskPix, maskStride, C.float(params.saturation),
+		unsafe.Pointer(params.ellipse), ellipseBytes,
 		(*C.uint8_t)(unsafe.Pointer(&dstPix[0])), C.int32_t(dstStride),
 		C.int32_t(outOffsetX), C.int32_t(outOffsetY),
 		C.int32_t(outW), C.int32_t(outH),

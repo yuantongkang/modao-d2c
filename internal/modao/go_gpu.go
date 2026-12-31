@@ -43,6 +43,8 @@ type goGPUTap struct {
 }
 
 type goGPUGaussianParams struct {
+	// 解析椭圆在设备内生成卷积源图。此时输入数据是色标表。
+	ellipse *pixelParams
 	// 原始 NRGBA 在首轮采样时预乘；背景模糊还会在输出时按遮罩合成。
 	inputNRGBA   bool
 	backdropMask *image.Alpha

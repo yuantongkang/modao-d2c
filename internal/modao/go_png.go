@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"image"
 	"io"
+	"os"
 	"runtime"
 	"sync"
 
@@ -72,29 +73,107 @@ func (scene *kiwiScene) resolvePNG(src *image.NRGBA, allowFilter bool) (*image.N
 	return downsampleText2(src), false
 }
 
-// Metal 在一遍中完成可选的 SSAA、Sub 和逐行插入过滤器字节。
-// 每行 4*w+1 字节，返回的缓冲归调用方所有，直到全部压缩任务完成。
-func (scene *kiwiScene) sharedPNGRows(src *image.NRGBA, ssaa bool) []byte {
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	p := pixelParams{op: pixelPNG, mode: 2, srcWidth: int32(w), srcHeight: int32(h)}
+func (band *pngBand) compress(data []byte, last bool) error {
+	band.length = len(data)
+	band.checksum = adler32.Checksum(data)
+	return flate.StatelessDeflate(&band.data, data, last, nil)
+}
+
+// Metal 生成下一组扫描行的同时，CPU 并行压缩上一组。保持原有 DEFLATE
+// 分带和输出顺序，至多占用两组共享缓冲。失败时原画布仍可用于普通编码。
+func (scene *kiwiScene) sharedPNGBands(ctx context.Context, src *image.NRGBA, ssaa bool) ([]pngBand, error) {
+	size := src.Rect.Size()
+	factor := 1
 	if ssaa {
-		w, h = w/2, h/2
-		p.mode = 3
+		size = size.Div(2)
+		factor = 2
 	}
-	stride := w*4 + 1
-	size := stride * h
-	if w <= 0 || h <= 0 || size < 256<<10 || size > 256<<20 {
-		return nil
+	stride := 4*size.X + 1
+	if size.X <= 0 || size.Y <= 0 || stride*size.Y < 256<<10 || stride*size.Y > 256<<20 {
+		return nil, nil
 	}
 	if gpu := activeGoGPU(); gpu == nil || gpu.Info().Backend != "metal" {
-		return nil
+		return nil, nil
 	}
-	buf := scene.pool.acquire(size, false)
-	if !p.submit(pixelPlane{buf, stride, stride, h}, colorPlane(src, src.Rect), pixelPlane{}) {
-		scene.pool.releaseBytes(buf)
-		return nil
+	return scene.compressBands(ctx, size, nil, nil, func(buf []byte, y, h int) bool {
+		return filterPNGBlock(src, buf, stride, y, h, factor)
+	})
+}
+
+// Sub 只依赖同行左邻，不同带可独立复用。更改末带时仍需写入 DEFLATE 结束位。
+func (scene *kiwiScene) compressBands(ctx context.Context, size image.Point, bands []pngBand, dirty []bool, filter func([]byte, int, int) bool) ([]pngBand, error) {
+	stride := 4*size.X + 1
+	rows := max(1, pngBandBytes/stride)
+	if bands == nil {
+		bands = make([]pngBand, (size.Y+rows-1)/rows)
 	}
-	return buf
+	const groupSize = 16
+	var worker sync.WaitGroup
+	var compressionErr error
+	for next := 0; next < len(bands); {
+		first := next
+		next++
+		if dirty != nil && !dirty[first] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			worker.Wait()
+			return nil, err
+		}
+		for next < min(first+groupSize, len(bands)) && (dirty == nil || dirty[next]) {
+			next++
+		}
+		end := next
+		y := first * rows
+		h := min(end*rows, size.Y) - y
+		buf := scene.pool.acquire(h*stride, false)
+		ok := filter(buf, y, h)
+		worker.Wait()
+		if !ok || compressionErr != nil {
+			scene.pool.releaseBytes(buf)
+			return nil, compressionErr
+		}
+		compress := func() {
+			defer scene.pool.releaseBytes(buf)
+			compressionErr = parallelRanges(end-first, func(start, limit int) error {
+				for i := start; i < limit; i++ {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					data := buf[i*rows*stride : min((i+1)*rows*stride, len(buf))]
+					bands[first+i].data.Reset()
+					if err := bands[first+i].compress(data, first+i == len(bands)-1); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+		if end == len(bands) {
+			compress()
+		} else {
+			worker.Go(compress)
+		}
+	}
+	worker.Wait()
+	return bands, compressionErr
+}
+
+func filterPNGBlock(src *image.NRGBA, buf []byte, stride, y, h, factor int) bool {
+	p := pixelParams{op: pixelPNG, mode: int32(1 + factor), srcWidth: int32(src.Rect.Dx())}
+	region := src.Rect
+	region.Min.Y += y * factor
+	region.Max.Y = region.Min.Y + h*factor
+	input := colorPlane(src, region)
+	if input.stride == input.rowBytes {
+		// 从分带前一个页边界开始映射。着色器跳过页内前缀，避免不对齐时逐行拷贝。
+		start := y * factor * src.Stride
+		prefix := start % os.Getpagesize()
+		length := prefix + input.rowBytes*input.rows
+		input = pixelPlane{src.Pix[start-prefix:], length, length, 1}
+		p.srcHeight = int32(prefix / 4)
+	}
+	return p.submit(pixelPlane{buf, stride, stride, h}, input, pixelPlane{})
 }
 
 func encodeScenePNG(ctx context.Context, output io.Writer, pixels *image.NRGBA) error {
@@ -113,11 +192,7 @@ func encodeScenePNG(ctx context.Context, output io.Writer, pixels *image.NRGBA) 
 }
 
 func encodePNGRows(ctx context.Context, output io.Writer, pixels *image.NRGBA, filtered bool) error {
-	return encodePNGBands(ctx, output, pixels.Rect.Size(), pixels, filtered, nil)
-}
-
-func encodePNGBands(ctx context.Context, output io.Writer, size image.Point, pixels *image.NRGBA, filtered bool, packed []byte) error {
-	width, height := size.X, size.Y
+	width, height := pixels.Rect.Dx(), pixels.Rect.Dy()
 	filter := byte(0)
 	if filtered {
 		filter = 1
@@ -127,19 +202,17 @@ func encodePNGBands(ctx context.Context, output io.Writer, size image.Point, pix
 	bands := make([]pngBand, (height+rows-1)/rows)
 	err := parallelRanges(len(bands), func(start, end int) error {
 		var buffer []byte
-		if packed == nil {
-			n := stride * min(rows, height)
-			if n <= pngBandBytes {
-				scratch := pngRows.Get().(*[pngBandBytes]byte)
-				defer pngRows.Put(scratch)
-				buffer = scratch[:n]
-			} else {
-				buffer = make([]byte, n)
-			}
-			// 上一次编码的行宽可能不同，重新写入每行的 PNG 过滤器字节。
-			for i := 0; i < n; i += stride {
-				buffer[i] = filter
-			}
+		n := stride * min(rows, height)
+		if n <= pngBandBytes {
+			scratch := pngRows.Get().(*[pngBandBytes]byte)
+			defer pngRows.Put(scratch)
+			buffer = scratch[:n]
+		} else {
+			buffer = make([]byte, n)
+		}
+		// 上一次编码的行宽可能不同，重新写入每行的 PNG 过滤器字节。
+		for i := 0; i < n; i += stride {
+			buffer[i] = filter
 		}
 		for index := start; index < end; index++ {
 			if err := ctx.Err(); err != nil {
@@ -147,20 +220,11 @@ func encodePNGBands(ctx context.Context, output io.Writer, size image.Point, pix
 			}
 			first := index * rows
 			lines := min(rows, height-first)
-			band := &bands[index]
-			band.length = lines * stride
-			var data []byte
-			if packed != nil {
-				data = packed[first*stride:][:band.length]
-			} else {
-				for row := range lines {
-					offset := (first + row) * pixels.Stride
-					copy(buffer[row*stride+1:], pixels.Pix[offset:offset+width*4])
-				}
-				data = buffer[:band.length]
+			for row := range lines {
+				offset := (first + row) * pixels.Stride
+				copy(buffer[row*stride+1:], pixels.Pix[offset:offset+width*4])
 			}
-			band.checksum = adler32.Checksum(data)
-			if err := flate.StatelessDeflate(&band.data, data, index == len(bands)-1, nil); err != nil {
+			if err := bands[index].compress(buffer[:lines*stride], index == len(bands)-1); err != nil {
 				return err
 			}
 		}
@@ -169,6 +233,11 @@ func encodePNGBands(ctx context.Context, output io.Writer, size image.Point, pix
 	if err != nil {
 		return err
 	}
+	return writePNGBands(ctx, output, pixels.Rect.Size(), bands)
+}
+
+func writePNGBands(ctx context.Context, output io.Writer, size image.Point, bands []pngBand) error {
+	width, height := size.X, size.Y
 	var header [13]byte
 	binary.BigEndian.PutUint32(header[:4], uint32(width))
 	binary.BigEndian.PutUint32(header[4:8], uint32(height))

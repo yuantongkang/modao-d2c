@@ -568,6 +568,7 @@ struct ModaoMetalCtx {
     id<MTLComputePipelineState> pGaussDown2;
     id<MTLComputePipelineState> pImageResample;
     id<MTLComputePipelineState> pDraw;
+    id<MTLComputePipelineState> pUpdate;
     id<MTLComputePipelineState> pUnfilter;
     id<MTLComputePipelineState> pGaussResizePad;
     id<MTLComputePipelineState> pGaussAxis;
@@ -824,6 +825,7 @@ ModaoMetalCtx* modao_metal_create(const char* draw_source, char* device_name_buf
         ctx->pGaussDown2 = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_downsample2", err_buf, err_len);
         ctx->pImageResample = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"image_resample", err_buf, err_len);
         ctx->pDraw = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"draw_pixels", err_buf, err_len);
+        ctx->pUpdate = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"update_resident", err_buf, err_len);
         ctx->pUnfilter = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"unfilter_wave", err_buf, err_len);
         ctx->pGaussResizePad = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_resize_pad", err_buf, err_len);
         ctx->pGaussAxis = make_pipeline_cached(dev, lib, archive, archiveLoaded, &archiveDirty, @"gauss_axis", err_buf, err_len);
@@ -860,6 +862,7 @@ void modao_metal_destroy(ModaoMetalCtx* ctx) {
         [ctx->pGaussDown2 release];
         [ctx->pImageResample release];
         [ctx->pDraw release];
+        [ctx->pUpdate release];
         [ctx->pUnfilter release];
         [ctx->pGaussResizePad release];
         [ctx->pGaussAxis release];
@@ -1030,10 +1033,55 @@ int modao_metal_backdrop_blur_composite(
     }
 }
 
+// 长驻画布由 Metal 拥有，Go 只在持有该画板的独占租约时访问 contents。
+void* modao_metal_surface(ModaoMetalCtx* ctx, size_t bytes, uint8_t** pixels) {
+    @autoreleasepool {
+        if (!ctx->unified || !bytes || bytes > ctx->device.maxBufferLength) return NULL;
+        id<MTLBuffer> buffer = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        *pixels = buffer.contents;
+        return (void*)buffer;
+    }
+}
+
+int modao_metal_update(ModaoMetalCtx* ctx, void* surface, const uint8_t* src, size_t capacity,
+                       const uint32_t* params, uint32_t height, uint32_t* flags, size_t count) {
+    @autoreleasepool {
+        id<MTLBuffer> canvas = (id<MTLBuffer>)surface;
+        if (!ctx->pUpdate || !height || !params[0] || !params[3] || !count) return 0;
+        size_t end = params[1] + (size_t)(height-1)*params[0] + params[2];
+        if (end > canvas.length/4 || (end-1)/params[0]/params[3] >= count) return 0;
+        id<MTLBuffer> input = borrow_pages(ctx,src,capacity,canvas.length);
+        if (!input) return 0;
+        id<MTLBuffer> dirty = acquire_buf(ctx,count*sizeof(uint32_t));
+        if (!dirty) { [input release]; return 0; }
+        memset(dirty.contents,0,count*sizeof(uint32_t));
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pUpdate];
+        [enc setBuffer:canvas offset:0 atIndex:0];
+        [enc setBuffer:input offset:0 atIndex:1];
+        [enc setBuffer:dirty offset:0 atIndex:2];
+        [enc setBytes:params length:4*sizeof(uint32_t) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(height,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        BOOL ok = enc && cmd.status == MTLCommandBufferStatusCompleted;
+        if (ok) memcpy(flags,dirty.contents,count*sizeof(uint32_t));
+        [input release];
+        release_buf(ctx,dirty);
+        return ok ? 1 : -1;
+    }
+}
+
+void modao_metal_surface_release(void* surface) {
+    [(id<MTLBuffer>)surface release];
+}
+
 int modao_metal_draw(ModaoMetalCtx* ctx, const void* params, size_t params_len, int32_t passes, int32_t swap, int32_t discard, int32_t grid_w, int32_t grid_h, int32_t wavefront, int32_t height,
                      uint8_t* dst, size_t dst_cap, int32_t dst_stride, int32_t dst_row, size_t canvas_end,
                      const uint8_t* src, size_t src_cap, int32_t src_stride, int32_t src_row, int32_t src_height,
-                     const uint8_t* mask, size_t mask_cap, int32_t mask_stride, int32_t mask_row) {
+                     const uint8_t* mask, size_t mask_cap, int32_t mask_stride, int32_t mask_row, void* surface, void* atlas) {
     @autoreleasepool {
         NSUInteger dstBytes = (NSUInteger)dst_row * height;
         NSUInteger srcBytes = (NSUInteger)src_row * src_height;
@@ -1048,7 +1096,8 @@ int modao_metal_draw(ModaoMetalCtx* ctx, const void* params, size_t params_len, 
             dstView = borrow_pages(ctx, dst, dst_cap, canvas_end);
             if (!dstView) return -2;
         }
-        id<MTLBuffer> srcView = !swap && src_stride == src_row ? borrow_pages(ctx, src, src_cap, srcBytes) : nil;
+        id<MTLBuffer> srcView = surface ? [(id<MTLBuffer>)surface retain] :
+            (!swap && src_stride == src_row ? borrow_pages(ctx, src, src_cap, srcBytes) : nil);
         id<MTLBuffer> maskView = mask_stride == mask_row ? borrow_pages(ctx, mask, mask_cap, maskBytes) : nil;
         id<MTLBuffer> output = dstView ?: acquire_buf(ctx, dstBytes);
         id<MTLBuffer> input = srcView ?: (src ? acquire_buf(ctx, srcBytes) : nil);
@@ -1061,6 +1110,10 @@ int modao_metal_draw(ModaoMetalCtx* ctx, const void* params, size_t params_len, 
             id<MTLCommandBuffer> cmd = [ctx->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
             [enc setComputePipelineState:(wavefront ? ctx->pUnfilter : ctx->pDraw)];
+            if (!wavefront) {
+                if (atlas) [enc setBuffer:(id<MTLBuffer>)atlas offset:0 atIndex:4];
+                else [enc setBytes:&rc length:sizeof(rc) atIndex:4];
+            }
             if (coverage) [enc setBuffer:coverage offset:0 atIndex:2];
             else [enc setBytes:&rc length:sizeof(rc) atIndex:2];
             for (int32_t pass = 0; pass < passes; ++pass) {
@@ -1144,6 +1197,7 @@ static int run_gaussian_pipeline(
     const ModaoMetalTap* v_taps, int32_t v_tap_count,
     int want_output_nrgba,
     int32_t input_nrgba, const uint8_t* mask, int32_t mask_stride, float saturation,
+    const void* ellipse, size_t ellipse_bytes,
     uint8_t* out, int32_t out_stride,
     int32_t out_offset_x, int32_t out_offset_y,
     int32_t out_w, int32_t out_h,
@@ -1176,12 +1230,23 @@ static int run_gaussian_pipeline(
             write_err(err_buf, err_len, "allocate MTLBuffer failed");
             return -1;
         }
-        copy_rows_in((uint8_t*)bufOrig.contents, input, input_stride, width * 4, height);
+        if (!ellipse) copy_rows_in((uint8_t*)bufOrig.contents, input, input_stride, width * 4, height);
         if (mask) copy_rows_in((uint8_t*)bufMask.contents, mask, mask_stride, width, height);
 
         id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
 
+        if (ellipse) {
+            // 色标和椭圆参数直接编码进同一个命令缓冲，预乘源图不经过主机。
+            [enc setComputePipelineState:ctx->pDraw];
+            [enc setBuffer:bufOrig offset:0 atIndex:0];
+            [enc setBytes:input length:input_stride atIndex:1];
+            [enc setBytes:&width length:sizeof(width) atIndex:2];
+            [enc setBytes:ellipse length:ellipse_bytes atIndex:3];
+            [enc setBytes:&width length:sizeof(width) atIndex:4];
+            dispatch_2d(enc, ctx->pDraw, width, height);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
         id<MTLBuffer> cur = bufOrig;
         int32_t curW = width;
         int32_t curH = height;
@@ -1292,7 +1357,7 @@ int modao_metal_gaussian_filter(
 ) {
     return run_gaussian_pipeline(ctx, input, input_stride, width, height, small_w, small_h,
         mode, first_channel, h_taps, h_tap_count, v_taps, v_tap_count,
-        0, 0, NULL, 0, 0, out, out_stride, 0, 0, 0, 0, err_buf, err_len);
+        0, 0, NULL, 0, 0, NULL, 0, out, out_stride, 0, 0, 0, 0, err_buf, err_len);
 }
 
 int modao_metal_gaussian_output(
@@ -1304,6 +1369,7 @@ int modao_metal_gaussian_output(
     const ModaoMetalTap* h_taps, int32_t h_tap_count,
     const ModaoMetalTap* v_taps, int32_t v_tap_count,
     int32_t input_nrgba, const uint8_t* mask, int32_t mask_stride, float saturation,
+    const void* ellipse, size_t ellipse_bytes,
     uint8_t* dst, int32_t dst_stride,
     int32_t out_offset_x, int32_t out_offset_y,
     int32_t out_w, int32_t out_h,
@@ -1311,7 +1377,7 @@ int modao_metal_gaussian_output(
 ) {
     return run_gaussian_pipeline(ctx, input, input_stride, width, height, small_w, small_h,
         mode, first_channel, h_taps, h_tap_count, v_taps, v_tap_count,
-        1, input_nrgba, mask, mask_stride, saturation, dst, dst_stride, out_offset_x, out_offset_y, out_w, out_h, err_buf, err_len);
+        1, input_nrgba, mask, mask_stride, saturation, ellipse, ellipse_bytes, dst, dst_stride, out_offset_x, out_offset_y, out_w, out_h, err_buf, err_len);
 }
 
 int modao_metal_composite_over(

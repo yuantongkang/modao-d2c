@@ -50,6 +50,31 @@ func tinyPNG(t *testing.T, depth, kind byte, beforeIDAT []byte, scanline []byte,
 	return append(out, pngChunk("IEND", nil)...)
 }
 
+func TestValidatedPNGRefresh(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reused.png")
+	raw := tinyPNG(t, 8, 2, nil, []byte{0, 11, 22, 33}, nil)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		snapshot, err := ReadValidatedPNG(path)
+		if err != nil || !snapshot.Info.Inflated || !snapshot.Info.CRC32Valid {
+			t.Fatalf("校验信息丢失 %v", err)
+		}
+		snapshot.Bytes[0] = 0
+	}
+	if decoded, err := ReadPNGSnapshot(path); err != nil || decoded.Image == nil {
+		t.Fatalf("无法重新解码 %v", err)
+	}
+	raw[len(raw)-1] ^= 1
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadValidatedPNG(path); err == nil {
+		t.Fatal("相同长度的损坏文件命中旧结果")
+	}
+}
+
 func TestPNGRejectsMalformedStreams(t *testing.T) {
 	rgb := []byte{0, 10, 20, 30}
 	valid := tinyPNG(t, 8, 2, nil, rgb, nil)
